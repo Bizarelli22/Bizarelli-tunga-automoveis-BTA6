@@ -1,0 +1,20 @@
+name: Sugestao de Otimizacao ou Melhoria
+description: Proponha uma otimizacao de desempenho, ajuste grafico ou melhoria para o BTA6.
+title: "[Sugestao] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Descricao da ideia / otimizacao
+      description: Explique o problema que resolve, o ganho esperado (FPS, RAM, VRAM, qualidade) e eventuais trade-offs.
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware alvo ou referencia tecnica (opcional)
+      placeholder: "Ex.: GPUs 8 GB RDNA 2 / RDNA 3 / NVIDIA RTX"
+    validations:
+      required: false

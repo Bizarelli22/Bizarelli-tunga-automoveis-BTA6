@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Guia de Instalacao e Configuracao do BTA6
+    url: https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6#como-instalar-e-configurar-passo-a-passo
+    about: Consulte o passo a passo de compilacao, Tiers automaticos e settings.ini antes de abrir uma issue.

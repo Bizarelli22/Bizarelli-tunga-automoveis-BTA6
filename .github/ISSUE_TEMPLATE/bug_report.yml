@@ -1,0 +1,60 @@
+name: Relatar Bug / Problema no BTA6
+description: Relate um crash, stutter, erro grafico ou problema de execucao no BTA6.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por testar o **BTA6**!
+        Antes de abrir a issue, verifique se esta usando a versao mais recente da branch `main` e o driver de video atualizado.
+        **Nao anexe arquivos do jogo, saves pessoais ou DLLs proprietarias.**
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware (GPU / VRAM / CPU / RAM)
+      placeholder: "Ex.: RX 6600 8 GB / Ryzen 7 5700X / 32 GB DDR4 / Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: Versao do Driver de Video
+      placeholder: "Ex.: AMD Adrenalin 26.x / NVIDIA 5xx.xx"
+    validations:
+      required: true
+
+  - type: input
+    id: profile
+    attributes:
+      label: Perfil / Launcher / Resolucao
+      placeholder: "Ex.: PLAY_BTA6.ps1 (Tier 2), series-s, 1366x768, FSR Ultra Quality + FG 2x"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: O que aconteceu e como reproduzir
+      description: Descreva o comportamento observado (crash, TDR, artefato grafico, stutter, erro de compilacao).
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Trecho do log / settings.ini (sem caminhos pessoais sensiveis)
+      description: Cole as linhas relevantes do log de erro ou das configuracoes graficas usadas.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: compliance
+    attributes:
+      label: Confirmacao de Escopo
+      options:
+        - label: Confirmo que este relato trata exclusivamente do runtime/driver e nao contem nem solicita arquivos proprietarios de terceiros.
+          required: true

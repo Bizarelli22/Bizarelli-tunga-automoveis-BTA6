@@ -1,0 +1,43 @@
+name: BTA6 Rust Lint & Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bta6-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  clippy-and-test:
+    name: Clippy & Unit Tests (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      # Native git clone negotiates both SHA-1 and SHA-256 repositories cleanly.
+      - name: Checkout repository
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${env:GH_TOKEN}@github.com/${{ github.repository }}.git" .
+          git checkout "${{ github.sha }}"
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (correctness lints)
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness -A clippy::not_unsafe_ptr_arg_deref
+
+      - name: Unit tests (larp-gpu)
+        shell: pwsh
+        run: cargo test -p larp-gpu --lib --locked
