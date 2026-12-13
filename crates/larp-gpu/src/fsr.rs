@@ -81,7 +81,7 @@ struct DispatchUpscale {
 
 /// `ffxConfigureDescUpscaleKeyValue` (`ffx_upscale.h:168-174`).
 /// Runtime FSR 3.1.x reads `*(float*)ptr` on PC (`ffx_fsr3upscaler.cpp:1546`),
-/// allowing zero-shader anti-ghosting tuning (`T-GRAAL-7`) without extra GPU passes.
+/// allowing zero-shader anti-ghosting tuning without extra GPU passes.
 #[repr(C)]
 struct ConfigureKeyValue {
     header: Header,
@@ -96,7 +96,7 @@ const KEY_SHADING_CHANGE_SCALE: u64 = 2;
 const KEY_ACCUMULATION_ADDED_PER_FRAME: u64 = 3;
 const KEY_MIN_DISOCCLUSION_ACCUMULATION: u64 = 4;
 
-/// Conservative clamps (`T-ANTI-DRIFT-8`) preventing thin-feature temporal flicker
+/// Conservative clamps preventing thin-feature temporal flicker
 /// warned by AMD's `ffx_upscale.h` when overriding FSR 3.1 temporal parameters.
 fn parse_clamped_f32(raw: &str, min: f32, max: f32) -> Option<f32> {
     let v = raw.trim().parse::<f32>().ok()?;
@@ -386,6 +386,33 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// Minimum wall-clock gap between consecutive 3D FSR dispatches that indicates
+/// a pause-menu / map / cutscene transition. Normal 30 FPS
+/// gameplay is ~33 ms and transient spikes stay <200 ms; real pauses are >=250 ms.
+const PAUSE_RESET_GAP_MS: u64 = 250;
+static LAST_DISPATCH_MS: AtomicU64 = AtomicU64::new(0);
+static PAUSE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PAUSE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// Opt-out toggle (`LARP_FSR_PAUSE_RESET`, default ON) for forcing a single-frame
+/// FSR 3.1 + FG temporal history reset and static BLAS dedup epoch bump after a
+/// pause/unpause gap.
+fn pause_reset_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_FSR_PAUSE_RESET", "FSR/FG temporal reset on unpause")
+}
+
+/// Monotonic epoch bumped whenever the 3D pipeline resumes from a pause gap.
+/// Consumed by `crate::rt::rehydrate_recipe_sig` so static
+/// BLAS deduplication refreshes once cleanly after pause transitions.
+pub(crate) fn pause_epoch() -> u64 {
+    PAUSE_EPOCH.load(Relaxed)
+}
+
+fn should_force_pause_reset(prev_ms: u64, now_ms: u64) -> bool {
+    prev_ms != 0 && now_ms.saturating_sub(prev_ms) >= PAUSE_RESET_GAP_MS
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -424,10 +451,25 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
+        let mut effective_reset = title.reset != 0;
         if missing.is_empty() {
+            let now_ms = crate::host::now_ms().max(1);
+            let prev_ms = LAST_DISPATCH_MS.swap(now_ms, Relaxed);
+            let forced_pause_reset = pause_reset_enabled() && should_force_pause_reset(prev_ms, now_ms);
+            if forced_pause_reset {
+                let epoch = PAUSE_EPOCH.fetch_add(1, Relaxed) + 1;
+                PAUSE_RESETS.fetch_add(1, Relaxed);
+                effective_reset = true;
+                tracing::debug!(
+                    gap_ms = now_ms.saturating_sub(prev_ms),
+                    epoch,
+                    "FSR: pause/resume gap detected; forcing 1-frame temporal reset and BLAS rehydrate epoch bump"
+                );
+            }
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
+            d.reset = u8::from(effective_reset);
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
@@ -479,7 +521,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset: effective_reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -532,5 +574,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ConfigureKeyValue, key), 0x10);
         assert_eq!(std::mem::offset_of!(ConfigureKeyValue, u64_val), 0x18);
         assert_eq!(std::mem::offset_of!(ConfigureKeyValue, ptr), 0x20);
+    }
+
+    #[test]
+    fn pause_reset_triggers_only_after_gap_and_not_first_frame() {
+        assert!(!should_force_pause_reset(0, 10_000));
+        assert!(!should_force_pause_reset(1_000, 1_033));
+        assert!(!should_force_pause_reset(1_000, 1_000 + PAUSE_RESET_GAP_MS - 1));
+        assert!(should_force_pause_reset(1_000, 1_000 + PAUSE_RESET_GAP_MS));
+        assert!(should_force_pause_reset(1_000, 15_000));
+        assert!(!should_force_pause_reset(5_000, 4_999));
     }
 }

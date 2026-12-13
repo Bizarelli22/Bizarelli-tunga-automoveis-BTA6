@@ -63,8 +63,11 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
-/// Let buffers made every frame keep reusing the spare under pressure.
+/// Let buffers made every frame keep reusing the spare under normal pressure.
 const SPARE_IDLE_MS: u64 = 5_000;
+/// Faster release hysteresis when card memory is actively over target (prevents
+/// `free_in_layer_heaps_mb` from stranding 400–700 MB across the WDDM cliff).
+const SPARE_IDLE_OVER_MS: u64 = 1_000;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
 /// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
@@ -470,7 +473,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card || retain {
+        if kind.on_card() || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
@@ -494,25 +497,48 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
-fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
-    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+fn spare_idle_for(empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
-/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
-/// The pool lock covers the age check and removal, so a racing allocation
-/// either gets the heap and clears its age or searches for another one.
+#[cfg(test)]
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    spare_idle_for(empty_since, now, SPARE_IDLE_MS)
+}
+
+/// Releases cold, fully empty card DEFAULT heaps (`Kind::Card` and
+/// `Kind::CardTilesFixed`) under local memory pressure, and releases the active
+/// `ownedslab` tail handle when card VRAM exceeds target.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    let Some(f) = crate::cardmem::figures() else { return };
+    if !crate::cardmem::tight_budget() || f.used < f.target() {
         return;
     }
+    let severe = f.used > f.target().saturating_add(128 << 20);
+    let idle_ms = if severe { SPARE_IDLE_OVER_MS } else { SPARE_IDLE_MS };
     let now = crate::host::now_ms();
-    let released = {
+    let mut released: Vec<(Kind, Heap)> = Vec::new();
+    {
         let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
-    };
-    release(Kind::Card, released);
+        for kind in [Kind::Card, Kind::CardTilesFixed] {
+            for slot in &mut pools[kind as usize].heaps {
+                if slot.as_ref().is_some_and(|h| h.empty() && spare_idle_for(h.empty_since, now, idle_ms)) {
+                    if let Some(h) = slot.take() {
+                        released.push((kind, h));
+                    }
+                    if !severe {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (kind, h) in released {
+        release(kind, Some(h));
+    }
+    if severe {
+        crate::ownedslab::drop_current_under_pressure();
+    }
 }
 
 #[cfg(test)]
@@ -578,6 +604,13 @@ mod tests {
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn severe_pressure_trims_empty_spares_after_one_second() {
+        assert!(!spare_idle_for(Some(1_000), 1_999, SPARE_IDLE_OVER_MS));
+        assert!(spare_idle_for(Some(1_000), 2_000, SPARE_IDLE_OVER_MS));
+        assert!(!spare_idle_for(None, 10_000, SPARE_IDLE_OVER_MS));
     }
 }
 

@@ -995,7 +995,7 @@ struct Structure {
     decoded_indices: Option<Arc<DecodedIndices>>,
     /// Full deterministic BLAKE3 fingerprint of an immutable static `rehydrated()` BLAS recipe
     /// (flags, geometry descriptors, VB/IB host addresses, decode/position sources, and exact
-    /// 48-byte transform matrices) for safe idempotent rehydrate deduplication (`T-GRAAL-1a`).
+    /// 48-byte transform matrices) for safe idempotent rehydrate deduplication.
     rehydrate_sig: Option<u64>,
 }
 
@@ -2619,6 +2619,7 @@ fn rehydrate_recipe_sig(
         return None;
     }
     let mut h = blake3::Hasher::new();
+    h.update(&crate::fsr::pause_epoch().to_le_bytes());
     h.update(&(flags & !0x20).to_le_bytes());
     h.update(&count.to_le_bytes());
     h.update(&(geometries.len() as u64).to_le_bytes());
@@ -2721,7 +2722,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
                     if n == 1 || n % 256 == 0 {
                         tracing::info!(
                             skipped = n,
-                            "host ray tracing: deduplicated idempotent static BLAS rehydrates (T-GRAAL-1a)"
+                            "host ray tracing: deduplicated idempotent static BLAS rehydrates"
                         );
                     }
                     continue;

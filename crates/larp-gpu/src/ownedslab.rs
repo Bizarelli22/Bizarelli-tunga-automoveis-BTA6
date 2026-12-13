@@ -34,14 +34,19 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
 };
 
-/// The bytes of a heap.
+/// The bytes of a heap under normal VRAM headroom (`card_mb <= target_mb`).
 const HEAP: u64 = 16 << 20;
-/// The largest copy placed: one heap holds 16 of them at least.
+/// Smaller heap used ONLY on tight-budget (`<= 8 GB`) cards once `card_mb`
+/// exceeds `target_mb`, avoiding extra `CreateHeap`/committed fallbacks during
+/// world load while still halving slab pinning under sustained VRAM pressure.
+const HEAP_PRESSURE: u64 = 8 << 20;
+/// The largest copy placed: one heap holds at least 8 copies even under pressure.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
-/// What the heaps kept may hold past twice the copies alive.
+/// What the heaps kept may hold past the live-copy multiplier.
 const SLACK: u64 = 64 << 20;
+const SLACK_PRESSURE: u64 = 32 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -60,11 +65,12 @@ static COUNTS: Counts = Counts {
 /// and the heap's turn as the one placed in are over.
 struct Book {
     counts: &'static Counts,
+    heap_bytes: u64,
 }
 
 impl Drop for Book {
     fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
+        self.counts.kept.fetch_sub(self.heap_bytes, Relaxed);
     }
 }
 
@@ -81,30 +87,51 @@ impl Drop for Placed {
     }
 }
 
-/// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
+/// Where in a heap of `heap_bytes` whose next free offset is `next` a buffer of
+/// `size` bytes goes (the offset, and the next free one after it); `None` if it
 /// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+fn fit_in(next: u64, size: u64, heap_bytes: u64) -> Option<(u64, u64)> {
     let at = next.checked_next_multiple_of(ALIGN)?;
     let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
+    (end <= heap_bytes).then_some((at, end))
 }
 
-/// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
+#[cfg(test)]
+fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+    fit_in(next, size, HEAP)
+}
+
+/// Whether one more heap of `heap_bytes` may be made for a copy of `size` bytes,
+/// with `live` bytes of copies alive and `kept` bytes of heaps kept.
+fn may_grow_with(live: u64, kept: u64, size: u64, heap_bytes: u64, under_pressure: bool) -> bool {
+    let total_live = live.saturating_add(size);
+    if under_pressure {
+        // Under active VRAM pressure on <=8 GB cards, cap slab overhead to 1.5x live + 32 MiB.
+        let cap = total_live.saturating_add(total_live / 2).saturating_add(SLACK_PRESSURE);
+        kept.saturating_add(heap_bytes) <= cap
+    } else {
+        kept.saturating_add(heap_bytes) <= total_live.saturating_mul(2).saturating_add(SLACK)
+    }
+}
+
+#[cfg(test)]
 fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
+    may_grow_with(live, kept, size, HEAP, false)
 }
 
-/// The heap placed in now, and its next free offset.
+/// The heap placed in now, its size, and its next free offset.
 struct Now<H> {
     heap: H,
+    size: u64,
     next: u64,
     book: Arc<Book>,
+}
+
+/// Returned from [`Slabs::place_with_gone`]: the placement plus any replaced
+/// heap to drop **outside** the `SLABS` mutex (vodka-rdna #78 / larp #6276).
+struct Placing<H> {
+    placed: Option<(H, u64, Placed)>,
+    gone: Option<H>,
 }
 
 /// The heaps copies are placed in, of `H` (a host heap; a stand-in in the
@@ -118,14 +145,22 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    fn place_with_gone(
+        &mut self,
+        size: u64,
+        heap_bytes: u64,
+        tight: bool,
+        allow_new_heap: bool,
+        make: impl FnOnce(u64) -> Option<H>,
+    ) -> Placing<H> {
+        let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
-            return None;
+            return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_in(n.next, bytes, n.size)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -133,17 +168,22 @@ impl<H: Clone> Slabs<H> {
                 book: n.book.clone(),
                 bytes,
             };
-            return Some((n.heap.clone(), at, placed));
+            out.placed = Some((n.heap.clone(), at, placed));
+            return out;
         }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+        // The last heap is let go outside the lock: the copies in it still hold it.
+        out.gone = self.now.take().map(|n| n.heap);
+        if !allow_new_heap || !may_grow_with(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_bytes, tight) {
+            return out;
         }
-        let heap = make()?;
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
+        let Some(heap) = make(heap_bytes) else {
+            return out;
+        };
+        counts.kept.fetch_add(heap_bytes, Relaxed);
+        let book = Arc::new(Book { counts, heap_bytes });
+        let Some((at, end)) = fit_in(0, bytes, heap_bytes) else {
+            return out;
+        };
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -151,10 +191,17 @@ impl<H: Clone> Slabs<H> {
         };
         self.now = Some(Now {
             heap: heap.clone(),
+            size: heap_bytes,
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        out.placed = Some((heap, at, placed));
+        out
+    }
+
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_with_gone(size, HEAP, false, true, |_| make()).placed
     }
 }
 
@@ -163,20 +210,48 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
 });
 
+/// Whether owned-copy slab placement is enabled (`LARP_COPY_SLAB`, default on).
+fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")
+}
+
+/// Releases the currently active partial slab handle under heavy VRAM pressure
+/// so once its remaining live copies expire, its entire D3D12Heap is freed.
+pub(crate) fn drop_current_under_pressure() {
+    let gone = SLABS.lock().unwrap_or_else(|e| e.into_inner()).now.take().map(|n| n.heap);
+    drop(gone);
+}
+
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
+    if !enabled() {
+        return None;
+    }
+    let tight = crate::cardmem::tight_budget();
+    let figures = if tight { crate::cardmem::figures() } else { None };
+    // Only tighten slab size/slack when card VRAM is actively above target so
+    // world-load and normal gameplay keep full 16 MiB batching with zero extra
+    // kernel CreateHeap/CreateCommittedResource calls on the render thread.
+    let under_pressure = figures.is_some_and(|f| f.used > f.target());
+    let heap_bytes = if under_pressure { HEAP_PRESSURE } else { HEAP };
+    // Under severe VRAM oversubscription (> target + 256 MiB), stop creating new
+    // multi-MiB bump slabs so surviving small copies never pin extra VRAM.
+    let allow_new_heap = !figures.is_some_and(|f| f.used > f.target().saturating_add(256 << 20));
+    let out = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place_with_gone(size, heap_bytes, under_pressure, allow_new_heap, make);
+    drop(out.gone);
+    out.placed
 }
 
-fn make() -> Option<ID3D12Heap> {
+fn make(heap_bytes: u64) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_bytes,
         Properties: D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -198,7 +273,8 @@ fn make() -> Option<ID3D12Heap> {
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = (COUNTS.kept.load(Relaxed) + heap_bytes) >> 20,
+        heap_mb = heap_bytes >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -324,5 +400,32 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn pressure_mode_uses_smaller_slab_and_returns_replaced_heap_off_lock() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let first = slabs.place_with_gone(LARGEST, HEAP_PRESSURE, true, true, |_| Some(10));
+        assert!(first.placed.is_some());
+        assert_eq!(first.gone, None);
+        assert_eq!(c.kept.load(Relaxed), HEAP_PRESSURE);
+        // Fill remaining 7 MiB of the 8 MiB pressure slab.
+        let mut live = vec![first.placed.unwrap()];
+        for _ in 0..7 {
+            let p = slabs.place_with_gone(LARGEST, HEAP_PRESSURE, true, true, |_| unreachable!());
+            assert!(p.placed.is_some());
+            assert_eq!(p.gone, None);
+            live.push(p.placed.unwrap());
+        }
+        // Next placement overflows 8 MiB slab -> returns replaced heap `Some(10)` off-lock.
+        let overflow = slabs.place_with_gone(LARGEST, HEAP_PRESSURE, true, false, |_| unreachable!());
+        assert_eq!(overflow.gone, Some(10));
+        assert!(overflow.placed.is_none());
+        // Pressure growth cap: 1.5x live + 32 MiB slack vs 2x + 64 MiB default.
+        assert!(may_grow_with(0, 24 << 20, ALIGN, HEAP_PRESSURE, true));
+        assert!(!may_grow_with(0, 32 << 20, ALIGN, HEAP_PRESSURE, true));
+        drop(live);
+        assert_eq!(c.kept.load(Relaxed), 0);
     }
 }

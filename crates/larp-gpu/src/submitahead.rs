@@ -169,6 +169,7 @@ fn push(work: Work) {
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
         let began = Instant::now();
+        let _wait = crate::stall::doing(crate::stall::Doing::SubmitAheadDrain, u64::MAX);
         while line.queue.len() >= MOST_QUEUED {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
@@ -213,6 +214,7 @@ fn wait_all(why: Drain) {
     if line.done >= target {
         return;
     }
+    let _wait = crate::stall::doing(crate::stall::Doing::SubmitAheadDrain, why as u64);
     while line.done < target {
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }

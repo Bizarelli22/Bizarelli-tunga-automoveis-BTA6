@@ -212,7 +212,7 @@ function Select-Bta6TierProfile {
                 Tier            = 2
                 Label           = "Tier 2 (8 GB VRAM - Sweet-Spot RDNA 2 / 8 GB)"
                 Console         = "series-s"
-                CardBudgetMb    = 5900
+                CardBudgetMb    = 5400
                 StreamBudgetMb  = 2048
                 ArenaKeep       = 32
                 DStorageWorkers = [math]::Min(6, $halfCores)

@@ -26,6 +26,7 @@ mod console_insn;
 mod crash;
 mod detour;
 pub mod ps5_rumble;
+pub mod range_allocator;
 pub mod vehicle_notch;
 mod hooks;
 pub mod prepare;

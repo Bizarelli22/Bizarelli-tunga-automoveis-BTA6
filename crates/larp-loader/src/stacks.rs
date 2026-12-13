@@ -87,7 +87,19 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    eprintln!("larp: stacks of {} threads", ids.len());
+    let mut log_file = std::env::var_os("LARP_DATA_DIR").and_then(|dir| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::path::Path::new(&dir).join("stalls.log"))
+            .ok()
+    });
+    let header = format!("larp: stacks of {} threads", ids.len());
+    eprintln!("{header}");
+    if let Some(ref mut f) = log_file {
+        use std::io::Write;
+        let _ = writeln!(f, "{header}");
+    }
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -101,13 +113,23 @@ pub fn dump_stacks() {
             continue;
         }
         let (frames, (priority, base)) = frames_of(thread);
-        eprintln!(
+        let tline = format!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
             name_of(thread),
             locate(start_of(thread))
         );
+        eprintln!("{tline}");
+        if let Some(ref mut f) = log_file {
+            use std::io::Write;
+            let _ = writeln!(f, "{tline}");
+        }
         for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+            let fline = format!("    #{i:<2} {}", locate(pc as usize));
+            eprintln!("{fline}");
+            if let Some(ref mut f) = log_file {
+                use std::io::Write;
+                let _ = writeln!(f, "{fline}");
+            }
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
