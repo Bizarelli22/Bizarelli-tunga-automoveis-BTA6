@@ -738,8 +738,7 @@ impl Module {
                 self.fold_quad_derivatives();
             }
         }
-        if self.fast_fp
-            && self.allow_fmad_contract
+        if self.allow_fmad_contract
             && passes & (FOLD | DEAD) == (FOLD | DEAD)
         {
             self.contract_non_strict_fmad();

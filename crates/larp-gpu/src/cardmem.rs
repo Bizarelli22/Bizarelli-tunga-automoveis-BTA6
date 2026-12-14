@@ -169,6 +169,38 @@ fn look() -> (Option<Figures>, u64) {
     (l.figures, l.heaps)
 }
 
+/// Opt-out toggle (`LARP_AUTO_CARD_HEADROOM`, default ON) for reserving safe
+/// WDDM anti-paging headroom from `DXGI_QUERY_VIDEO_MEMORY_INFO.Budget` when
+/// `--card-budget` is not explicitly specified, preventing 8–12 GB GPUs from
+/// crossing the PCIe paging cliff out-of-the-box.
+fn auto_card_headroom_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_AUTO_CARD_HEADROOM", "adaptive DXGI WDDM anti-paging headroom")
+}
+
+/// Computes a safe effective budget from the OS-reported DXGI budget `system`
+/// when no explicit `--card-budget` was provided (DXVK-inspired safety reserve):
+/// - <= 8.5 GiB (6–8 GB cards): reserve `max(15%, 768 MiB)` (clamped >= 4 GiB if system >= 4 GiB)
+/// - 8.5..=13 GiB (10–12 GB cards): reserve `512 MiB`
+/// - > 13 GiB (16–24+ GB cards): reserve `256 MiB`
+fn auto_effective_budget(system: u64) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if !auto_card_headroom_enabled() || system == 0 {
+        return system;
+    }
+    if system <= (85 * GIB) / 10 {
+        let by_pct = (system / 100) * 85;
+        let by_fixed = system.saturating_sub(768 * MIB);
+        let floor = system.min(4096 * MIB);
+        by_pct.min(by_fixed).max(floor)
+    } else if system <= 13 * GIB {
+        system.saturating_sub(512 * MIB)
+    } else {
+        system.saturating_sub(256 * MIB)
+    }
+}
+
 fn refresh_look(l: &mut Look) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
@@ -176,7 +208,7 @@ fn refresh_look(l: &mut Look) {
     }
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: if asked == 0 { auto_effective_budget(system) } else { system.min(asked) },
         system,
         used,
     });
@@ -656,7 +688,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.budget < f.system {
+            if ASKED.load(Relaxed) != 0 { " (--card-budget)" } else { " (auto-headroom)" }
+        } else {
+            ""
+        },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -800,5 +836,20 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn auto_effective_budget_scales_safely_from_8gb_to_24gb_cards() {
+        const MIB: u64 = 1 << 20;
+        // 8 GB card (DXGI reports ~6.5–7.1 GiB): lands safely around 5.4–6.0 GiB without manual flags.
+        let b8_low = auto_effective_budget(6500 * MIB);
+        assert!(b8_low >= 5400 * MIB && b8_low <= 5600 * MIB, "6500 MB -> {} MB", b8_low >> 20);
+        let b8_hi = auto_effective_budget(7100 * MIB);
+        assert!(b8_hi >= 5900 * MIB && b8_hi <= 6100 * MIB, "7100 MB -> {} MB", b8_hi >> 20);
+        // 12 GB card (DXGI ~11 GiB): keeps 10.5 GiB (-512 MiB WDDM headroom).
+        assert_eq!(auto_effective_budget(11 * GIB), 11 * GIB - 512 * MIB);
+        // 16 GB & 24 GB enthusiast cards: keeps almost full budget (-256 MiB).
+        assert_eq!(auto_effective_budget(15 * GIB), 15 * GIB - 256 * MIB);
+        assert_eq!(auto_effective_budget(23 * GIB), 23 * GIB - 256 * MIB);
     }
 }

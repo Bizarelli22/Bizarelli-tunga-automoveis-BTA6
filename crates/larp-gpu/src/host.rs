@@ -674,6 +674,7 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    crate::allocators::trim_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -1849,10 +1850,10 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
-        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+        if larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                "safe hardware float intrinsics enabled (LARP_HOST_FLOAT: FMax/FMin, legacy_mul, med3/saturate, f16, trig, non-strict FMad)"
             );
         }
         let amd = adapter

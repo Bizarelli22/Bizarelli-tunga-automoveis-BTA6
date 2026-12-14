@@ -108,8 +108,11 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
+        Some(f) if f.budget >= 10 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
             BLOCK_STREAMING
+        }
+        Some(f) if f.budget >= 5 << 30 && f.target().saturating_sub(f.used) >= 2 << 30 => {
+            BLOCK
         }
         Some(_) => BLOCK_COMPACT,
         None => BLOCK,
@@ -493,17 +496,20 @@ mod tests {
 
     #[test]
     fn streaming_blocks_require_budget_and_headroom() {
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
-        let small = card(5 << 30, 0);
-        let roomy = card(7 << 30, 1 << 30);
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: budget });
+        let small = card(4 << 30, 0);
+        let mid8g = card(6 << 30, 1 << 30);
+        let mid8g_tight = card(6 << 30, 5 << 30);
+        let roomy12g = card(11 << 30, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
+        assert_eq!(select_block_size(None, mid8g), BLOCK);
+        assert_eq!(select_block_size(None, mid8g_tight), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, roomy12g), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(11 << 30, 8 << 30)), BLOCK);
+        assert_eq!(select_block_size(Some(" 8 "), roomy12g), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("257"), roomy12g), BLOCK_STREAMING);
     }
 }

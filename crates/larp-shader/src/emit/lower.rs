@@ -70,10 +70,11 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
 #[cfg(test)]
 #[test]
 fn host_float_bits_gating_and_legacy_mul_shortcut() {
-    assert_eq!(resolve_host_float_bits(0b111, false), 0);
-    assert_eq!(resolve_host_float_bits(0b111, true), 0b111);
+    assert_eq!(resolve_host_float_bits(0b11_1111, false), 0b11_1111);
+    assert_eq!(resolve_host_float_bits(0b11_1111, true), 0b11_1111);
     assert_eq!(resolve_host_float_bits(0b101, true), 0b101);
-    assert_eq!(resolve_host_float_bits(0xff, true), 0b111);
+    assert_eq!(resolve_host_float_bits(0xff, false), HOST_FLOAT_ALL);
+    assert_eq!(resolve_host_float_bits(0, true), 0);
 
     let prev = set_test_host_float_bits(Some(0b010));
     let mut m = Module::default();
@@ -2911,17 +2912,27 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
-pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+/// Full mask of NaN-safe multi-vendor hardware float intrinsics (`T-GRAAL-10`):
+/// - bit 0 (1): `FMax`/`FMin` hardware ops (NaN-suppressing on RDNA/NVIDIA/Intel)
+/// - bit 1 (2): `legacy_mul` single-compare constant-factor shortcut (bit-exact)
+/// - bit 2 (4): `med3` clamp / `[0,1]` `Saturate` hardware ops (NaN-safe)
+/// - bit 3 (8): `f16_bits` 1-op hardware `legacyF32ToF16` (vs 19–24 op software path)
+/// - bit 4 (16): `trig_turns` direct `Sin`/`Cos`
+/// - bit 5 (32): non-strict `FMad` contraction (outside `SV_Position`/`SV_Depth`, no `nnan/ninf`)
+pub(crate) const HOST_FLOAT_ALL: u32 = 0b11_1111;
+
+pub(crate) fn resolve_host_float_bits(raw_bits: u32, _is_nvidia: bool) -> u32 {
+    raw_bits & HOST_FLOAT_ALL
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// Bitmask of enabled NaN-safe hardware float intrinsics (`HOST_FLOAT_ALL` by default
+/// across AMD, NVIDIA and Intel; opt-out via `LARP_HOST_FLOAT=0` or custom mask `1..=63`).
+/// Keeps `LLVM fast (0x1f nnan/ninf)` and `FAST_MUL_LEGACY` strictly governed by
+/// `amd_strict_fp()` so AMD RX 6000/7000 stays immune to NaN/Inf indirect-light patches.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & HOST_FLOAT_ALL;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -2932,12 +2943,12 @@ pub fn host_float_bits() -> u32 {
                 if s == "0" || s.eq_ignore_ascii_case("off") {
                     Some(0)
                 } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                    Some(0b111)
+                    Some(HOST_FLOAT_ALL)
                 } else {
-                    s.parse::<u32>().ok().map(|b| b & 0b111)
+                    s.parse::<u32>().ok().map(|b| b & HOST_FLOAT_ALL)
                 }
             })
-            .unwrap_or(0)
+            .unwrap_or(HOST_FLOAT_ALL)
     });
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -5858,7 +5869,7 @@ impl<'a> Lower<'a> {
     /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() {
+        if self.fast_fp() || host_float_bits() & 0b00_1000 != 0 {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -6149,7 +6160,11 @@ impl<'a> Lower<'a> {
                 && !x.is_nan()
                 && !y.is_nan()
             {
-                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                let ((lo, lo_f), (hi, hi_f)) =
+                    if x.total_cmp(&y).is_le() { ((k1, x), (k2, y)) } else { ((k2, y), (k1, x)) };
+                if lo_f == 0.0 && hi_f == 1.0 {
+                    return self.unary(7, v);
+                }
                 let raised = self.binary(35, v, lo);
                 return self.binary(36, raised, hi);
             }
@@ -6298,7 +6313,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
-        if self.fast_fp() {
+        if self.fast_fp() || host_float_bits() & 0b01_0000 != 0 {
             let k = self.s.m.f32(TWO_PI.to_bits());
             let angle = self.s.m.bin(c, Bin::Mul, part, k);
             return self.unary(if cosine { 12 } else { 13 }, angle);

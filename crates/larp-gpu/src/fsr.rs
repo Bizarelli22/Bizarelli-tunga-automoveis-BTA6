@@ -387,22 +387,31 @@ fn once_failed(what: &str, result: u32) {
 }
 
 /// Minimum wall-clock gap between consecutive 3D FSR dispatches that indicates
-/// a pause-menu / map / cutscene transition. Normal 30 FPS
-/// gameplay is ~33 ms and transient spikes stay <200 ms; real pauses are >=250 ms.
+/// a pause-menu / alt-tab / loading transition.
 const PAUSE_RESET_GAP_MS: u64 = 250;
+/// In-game pause/map menus keep dispatching FSR at 60 FPS (~80-300 draws/frame),
+/// so wall-clock gap stays ~16 ms. Detect menu exit by a sustained low-draw streak
+/// returning to full 3D world draw density.
+const PAUSE_LOW_DRAWS: u64 = 350;
+const PAUSE_WORLD_DRAWS: u64 = 800;
+const PAUSE_LOW_STREAK_MIN: u32 = 10;
 static LAST_DISPATCH_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_DISPATCH_DRAWN: AtomicU64 = AtomicU64::new(0);
+static LOW_DRAW_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PAUSE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static PAUSE_RESETS: AtomicU64 = AtomicU64::new(0);
 
-/// Opt-out toggle (`LARP_FSR_PAUSE_RESET`, default ON) for forcing a single-frame
-/// FSR 3.1 + FG temporal history reset and static BLAS dedup epoch bump after a
-/// pause/unpause gap.
+/// Opt-out toggle (`LARP_FSR_PAUSE_RESET`, default ON) for bumping the static
+/// BLAS dedup epoch (`PAUSE_EPOCH`) after a pause/unpause transition so mirrors,
+/// glass, and static RT geometry rehydrate cleanly without forcing an FSR 3.1
+/// `reset = 1` (which resets FSR internal auto-exposure and causes a ~1s white
+/// exposure flash on unpause).
 fn pause_reset_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_FSR_PAUSE_RESET", "FSR/FG temporal reset on unpause")
+    crate::perf_flags::env_bool(&ON, "LARP_FSR_PAUSE_RESET", "static BLAS rehydrate epoch bump on unpause")
 }
 
-/// Monotonic epoch bumped whenever the 3D pipeline resumes from a pause gap.
+/// Monotonic epoch bumped whenever the 3D pipeline resumes from a pause transition.
 /// Consumed by `crate::rt::rehydrate_recipe_sig` so static
 /// BLAS deduplication refreshes once cleanly after pause transitions.
 pub(crate) fn pause_epoch() -> u64 {
@@ -411,6 +420,26 @@ pub(crate) fn pause_epoch() -> u64 {
 
 fn should_force_pause_reset(prev_ms: u64, now_ms: u64) -> bool {
     prev_ms != 0 && now_ms.saturating_sub(prev_ms) >= PAUSE_RESET_GAP_MS
+}
+
+/// Tracks low-draw pause-menu frames and returns `true` on the first full-world
+/// 3D frame after leaving a sustained menu (`>= PAUSE_LOW_STREAK_MIN` frames).
+fn check_draw_menu_exit(prev_drawn: u64, drawn_now: u64, streak: &mut u32) -> bool {
+    if prev_drawn == 0 {
+        *streak = 0;
+        return false;
+    }
+    let frame_draws = drawn_now.saturating_sub(prev_drawn);
+    if frame_draws < PAUSE_LOW_DRAWS {
+        *streak = streak.saturating_add(1);
+        false
+    } else if frame_draws >= PAUSE_WORLD_DRAWS {
+        let exited = *streak >= PAUSE_LOW_STREAK_MIN;
+        *streak = 0;
+        exited
+    } else {
+        false
+    }
 }
 
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
@@ -451,19 +480,30 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
-        let mut effective_reset = title.reset != 0;
+        let effective_reset = title.reset != 0;
         if missing.is_empty() {
             let now_ms = crate::host::now_ms().max(1);
             let prev_ms = LAST_DISPATCH_MS.swap(now_ms, Relaxed);
-            let forced_pause_reset = pause_reset_enabled() && should_force_pause_reset(prev_ms, now_ms);
+            let drawn_now = crate::draw::drawn();
+            let prev_drawn = LAST_DISPATCH_DRAWN.swap(drawn_now, Relaxed);
+            let gap_reset = should_force_pause_reset(prev_ms, now_ms);
+            let mut streak = LOW_DRAW_STREAK.load(Relaxed);
+            let draw_reset = check_draw_menu_exit(prev_drawn, drawn_now, &mut streak);
+            LOW_DRAW_STREAK.store(streak, Relaxed);
+            let forced_pause_reset = pause_reset_enabled() && (gap_reset || draw_reset);
             if forced_pause_reset {
                 let epoch = PAUSE_EPOCH.fetch_add(1, Relaxed) + 1;
                 PAUSE_RESETS.fetch_add(1, Relaxed);
-                effective_reset = true;
-                tracing::debug!(
+                // Keep `effective_reset` aligned with `title.reset`: forcing FSR 3.1
+                // `d.reset = 1` discards FSR internal auto-exposure history and causes
+                // a ~1s white exposure flash on unpause, while bumping `PAUSE_EPOCH`
+                // alone cleanly rehydrates static BLAS / reflections / glass.
+                tracing::info!(
+                    reason = if draw_reset { "menu_exit" } else { "wall_gap" },
                     gap_ms = now_ms.saturating_sub(prev_ms),
+                    frame_draws = drawn_now.saturating_sub(prev_drawn),
                     epoch,
-                    "FSR: pause/resume gap detected; forcing 1-frame temporal reset and BLAS rehydrate epoch bump"
+                    "FSR: pause/resume transition detected; bumping static BLAS rehydrate epoch (preserving FSR exposure history)"
                 );
             }
             let mut d = title;
@@ -584,5 +624,37 @@ mod tests {
         assert!(should_force_pause_reset(1_000, 1_000 + PAUSE_RESET_GAP_MS));
         assert!(should_force_pause_reset(1_000, 15_000));
         assert!(!should_force_pause_reset(5_000, 4_999));
+    }
+
+    #[test]
+    fn draw_menu_exit_fires_once_after_sustained_pause_menu() {
+        let mut streak = 0u32;
+        let mut total = 10_000u64;
+        // First dispatch never fires.
+        assert!(!check_draw_menu_exit(0, total, &mut streak));
+        // Brief dip below PAUSE_LOW_DRAWS (< PAUSE_LOW_STREAK_MIN) never fires.
+        for _ in 0..(PAUSE_LOW_STREAK_MIN - 1) {
+            let prev = total;
+            total += 86;
+            assert!(!check_draw_menu_exit(prev, total, &mut streak));
+        }
+        let prev = total;
+        total += 3_000;
+        assert!(!check_draw_menu_exit(prev, total, &mut streak));
+        assert_eq!(streak, 0);
+        // Sustained pause menu (>= 10 frames at ~86 draws) followed by world return fires once.
+        for _ in 0..PAUSE_LOW_STREAK_MIN {
+            let prev = total;
+            total += 86;
+            assert!(!check_draw_menu_exit(prev, total, &mut streak));
+        }
+        let prev = total;
+        total += 4_200;
+        assert!(check_draw_menu_exit(prev, total, &mut streak));
+        assert_eq!(streak, 0);
+        // Subsequent world frame does not fire again.
+        let prev = total;
+        total += 4_500;
+        assert!(!check_draw_menu_exit(prev, total, &mut streak));
     }
 }

@@ -46,6 +46,8 @@ struct Pooled {
     /// An exclusive native recording. Check busy allocators without
     /// acquiring their lease-state locks.
     recording: AtomicBool,
+    /// Last presented frame when this allocator returned to [`FREE`].
+    freed_frame: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -121,8 +123,59 @@ fn free(pooled: Arc<Pooled>) {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+    pooled.freed_frame.store(crate::queue::presented(), Relaxed);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+}
+
+/// Warm steady-state floor kept per queue kind (`DIRECT`, `COPY`, `COMPUTE`)
+/// so trimming never forces allocator churn during normal gameplay.
+const WARM_KEEP: [usize; 3] = [8, 4, 4];
+/// Minimum presented frames an excess allocator must sit unused at the bottom
+/// of the LIFO [`FREE`] stack before being dropped to release inflated D3D12
+/// command-buffer backing pages (e.g. after 10k+ draw peaks).
+const TRIM_IDLE_FRAMES: u64 = 600;
+/// Maximum excess allocators dropped per queue kind per periodic trim tick.
+const TRIM_MAX_PER_KIND: usize = 2;
+
+/// Opt-out toggle (`LARP_ALLOCATOR_TRIM`, default ON) for releasing excess
+/// idle D3D12 command allocators above [`WARM_KEEP`].
+fn allocator_trim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_ALLOCATOR_TRIM", "idle command allocator trimming")
+}
+
+fn should_trim_entry(len: usize, warm_keep: usize, freed_frame: u64, now_frame: u64) -> bool {
+    len > warm_keep && now_frame.saturating_sub(freed_frame) >= TRIM_IDLE_FRAMES
+}
+
+/// Drops up to [`TRIM_MAX_PER_KIND`] stale excess allocators per queue kind
+/// from the cold bottom of the LIFO [`FREE`] stack (outside the lock) so
+/// command-allocator pages inflated by draw spikes are returned to D3D12.
+pub(crate) fn trim_idle() {
+    if !allocator_trim_enabled() {
+        return;
+    }
+    let now = crate::queue::presented();
+    let mut dropped: Vec<Arc<Pooled>> = Vec::new();
+    {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for (kind, stack) in free.iter_mut().enumerate() {
+            let mut taken = 0usize;
+            while taken < TRIM_MAX_PER_KIND
+                && stack.first().is_some_and(|p| {
+                    should_trim_entry(stack.len(), WARM_KEEP[kind], p.freed_frame.load(Relaxed), now)
+                })
+            {
+                dropped.push(stack.remove(0));
+                taken += 1;
+            }
+        }
+    }
+    if !dropped.is_empty() {
+        COUNTS[TRIMMED].fetch_add(dropped.len() as u64, Relaxed);
+        drop(dropped);
+    }
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -155,6 +208,15 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
+    }
+
+    #[test]
+    fn allocator_trim_respects_warm_floor_and_idle_window() {
+        use super::{TRIM_IDLE_FRAMES, WARM_KEEP, should_trim_entry};
+        assert!(!should_trim_entry(WARM_KEEP[0], WARM_KEEP[0], 100, 100 + TRIM_IDLE_FRAMES + 100));
+        assert!(!should_trim_entry(WARM_KEEP[0] + 1, WARM_KEEP[0], 100, 100 + TRIM_IDLE_FRAMES - 1));
+        assert!(should_trim_entry(WARM_KEEP[0] + 1, WARM_KEEP[0], 100, 100 + TRIM_IDLE_FRAMES));
+        assert!(!should_trim_entry(WARM_KEEP[0] + 4, WARM_KEEP[0], 500, 400));
     }
 }
 
@@ -251,7 +313,13 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                recording: AtomicBool::new(false),
+                freed_frame: AtomicU64::new(0),
+                state: Mutex::default(),
+            })
         }
     };
     lock(&pooled).taken = taken;
@@ -287,11 +355,12 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const TRIMMED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and excess idle allocators trimmed.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -315,7 +384,7 @@ pub(crate) fn sent_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, trimmed] = [USED, RESET, LISTS, SKIPPED, TRIMMED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -326,7 +395,7 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free ({trimmed} excess trimmed); host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,

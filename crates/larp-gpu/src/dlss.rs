@@ -143,15 +143,16 @@ fn asked_for() -> u64 {
 
 /// The scale asked for, as the console can take it: the title asserts
 /// (`+0x2219650`) on a Series S rendering at the output's size (Native /
-/// DLAA), so there a native scale is answered as Quality (0.667).
+/// DLAA), so there a native scale is answered as Ultra Quality (0.77),
+/// the highest scale Series S accepts without asserting.
 fn asked_scale() -> f32 {
     let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
     if scale >= NATIVE && crate::console::current() == crate::console::Console::SeriesS {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::warn!("upscaler: Native / DLAA is not supported on Series S; Quality (0.667) is used instead");
+            tracing::warn!("upscaler: Native / DLAA is not supported on Series S; Ultra Quality (0.77) is used instead");
         }
-        return 2.0 / 3.0;
+        return 0.77;
     }
     scale
 }

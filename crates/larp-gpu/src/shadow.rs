@@ -2034,29 +2034,163 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Opt-out toggle (`LARP_COPIES_LRU_EVICT`, default ON) for pressure-triggered
+/// LRU eviction of cold mirrored `Pool::Copies` buffers (`CARDED`) and faster
+/// idle reclamation of GPU-mapped `LOOSE` windows when local VRAM exceeds target.
+fn copies_lru_evict_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_COPIES_LRU_EVICT", "cold Pool::Copies VRAM LRU eviction")
+}
+
+/// Idle threshold (ms) for GPU-mapped `LOOSE` windows while local VRAM is over target.
+const MAPPED_VRAM_IDLE_MS: u64 = 3_000;
+/// Cold window (ms & frames) before a mirrored `CARDED` copy may be evicted under VRAM pressure.
+const COLD_CARD_IDLE_MS: u64 = 15_000;
+const COLD_CARD_IDLE_FRAMES: u64 = 300;
+/// Per-tick DXVK-style pacing caps so VRAM reclamation never causes frame hitches.
+const COLD_CARD_MAX_PER_TICK: usize = 4;
+const COLD_CARD_MAX_BYTES_PER_TICK: u64 = 64 << 20;
+
+/// Cold `CARDED` copies evicted under VRAM pressure since start: (count, bytes).
+static CARD_EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Pure pacing gate for cold `CARDED` eviction batching.
+fn card_evict_accepts(taken_count: usize, taken_bytes: u64, candidate_bytes: u64) -> bool {
+    if taken_count >= COLD_CARD_MAX_PER_TICK {
+        return false;
+    }
+    taken_count == 0 || taken_bytes.saturating_add(candidate_bytes) <= COLD_CARD_MAX_BYTES_PER_TICK
+}
+
+/// Evicts genuinely cold, unreferenced, clean mirrored `CARDED` copies from
+/// `BUFFERS` when local VRAM exceeds target, retiring them fence-safely via
+/// `crate::host::retire` so `heaps::trim_idle_card_spare` can return freed
+/// VRAM heaps to the OS.
+fn evict_cold_card_copies(vram_over: bool) {
+    if !vram_over || !copies_lru_evict_enabled() {
+        return;
+    }
+    let candidates: Vec<Arc<Shadow>> = {
+        let Ok(mut carded) = CARDED.try_lock() else {
+            return;
+        };
+        let mut picked = Vec::new();
+        let mut bytes = 0u64;
+        carded.retain(|weak| {
+            let Some(s) = weak.upgrade() else {
+                return false;
+            };
+            if picked.len() < COLD_CARD_MAX_PER_TICK
+                && !s.owned
+                && !s.taken
+                && !s.fed
+                && !s.window
+                && s.uploaded.is_none()
+                && s.readback.is_none()
+                && s.card.as_ref().is_some_and(|c| {
+                    !c.has_dirty.load(Ordering::Acquire) && !c.has_sent.load(Ordering::Acquire)
+                })
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), COLD_CARD_IDLE_MS, COLD_CARD_IDLE_FRAMES)
+                && Arc::strong_count(&s) == 2
+                && crate::host::references(&s.buffer) == 1
+                && !s.writes_pending()
+                && !crate::host::flights_write(s.start as usize, (s.start + s.len) as usize)
+            {
+                let sz = s.card.as_ref().map_or(s.len, |c| c.size);
+                if card_evict_accepts(picked.len(), bytes, sz) {
+                    bytes = bytes.saturating_add(sz);
+                    picked.push(s);
+                }
+            }
+            true
+        });
+        picked
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let mut evicted: Vec<(Arc<Shadow>, u64)> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        for s in candidates {
+            let (start, len) = s.span();
+            if s.writes_pending()
+                || crate::host::flights_write(start as usize, (start + len) as usize)
+                || crate::host::references(&s.buffer) != 1
+                || s.card.as_ref().is_none_or(|c| {
+                    c.has_dirty.load(Ordering::Acquire) || c.has_sent.load(Ordering::Acquire)
+                })
+            {
+                continue;
+            }
+            let Some(entry) = map
+                .range_mut((start, 0)..=(start, usize::MAX))
+                .map(|(_, entry)| entry)
+                .find(|entry| entry.shadow.as_ref().is_some_and(|sh| Arc::ptr_eq(sh, &s)))
+            else {
+                continue;
+            };
+            // Only `entry.shadow` + our local `s` hold this copy: no list or pass names it.
+            if Arc::strong_count(&s) != 2 {
+                continue;
+            }
+            let sz = s.card.as_ref().map_or(len, |c| c.size);
+            if let Some(old) = entry.shadow.take() {
+                crate::descriptor::stage::changed(start, entry.end);
+                evicted.push((old, sz));
+            }
+        }
+    }
+    if evicted.is_empty() {
+        return;
+    }
+    let batch_count = evicted.len() as u64;
+    let batch_bytes: u64 = evicted.iter().map(|(_, sz)| *sz).sum();
+    let prev_count = CARD_EVICTED[0].fetch_add(batch_count, Ordering::Relaxed);
+    let total_count = prev_count + batch_count;
+    let total_bytes = CARD_EVICTED[1].fetch_add(batch_bytes, Ordering::Relaxed) + batch_bytes;
+    for (old, _) in evicted {
+        crate::host::retire(old);
+    }
+    if prev_count == 0 || (total_count / 4) > (prev_count / 4) {
+        tracing::info!(
+            batch_count,
+            batch_mb = batch_bytes >> 20,
+            total_count,
+            total_mb = total_bytes >> 20,
+            "copies LRU: evicted cold mirrored card buffers under VRAM pressure"
+        );
+    }
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    let vram_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    let lru_on = copies_lru_evict_enabled();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+            let mapped_idle_ms = if vram_over && lru_on { idle_ms.min(MAPPED_VRAM_IDLE_MS) } else { idle_ms };
+            let idle: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(_, s)| {
+                    // A window of memory the GPU owns holds its bytes alone:
+                    // kept.
+                    let limit_ms = if s.mapped { mapped_idle_ms } else { idle_ms };
+                    !s.owned
+                        && Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            idle.into_iter().filter_map(|key| map.remove(&key)).collect()
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -2071,6 +2205,7 @@ pub(crate) fn let_go_idle() {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    evict_cold_card_copies(vram_over);
     // Periodically reap dropped Weak<Shadow> entries from CARDED even when
     // card_dirty takes its lock-free O(1) fast path (LarpCity #5646).
     if let Ok(mut carded) = CARDED.try_lock() {
@@ -2160,7 +2295,7 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || self.card.is_some() {
             crate::host::note_used(&self.used);
         }
     }
@@ -4739,6 +4874,7 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
                             copy: std::rc::Rc::new(shadow.clone()),
                         });
                     }
+                    shadow.used_again();
                     note_small(shadow);
                     return Some((shadow.clone(), from, until, entry.end));
                 }
@@ -5289,6 +5425,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
                     _ => {
+                        shadow.used_again();
                         note_small(shadow);
                         return Some(shadow.clone());
                     }
@@ -6905,5 +7042,17 @@ mod wide_chunk_tests {
         let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
         assert!((last + 1) * 4 <= super::HEAP_TABLE_BYTES);
         assert!(super::HEAP_TABLE_BYTES > super::NULL_PAGE);
+    }
+
+    #[test]
+    fn copies_lru_evict_respects_count_and_byte_pacing_caps() {
+        const MIB: u64 = 1 << 20;
+        // First item always allowed even if larger than 64 MiB (avoids starvation on 128 MiB buffers).
+        assert!(super::card_evict_accepts(0, 0, 96 * MIB));
+        // Subsequent items stay within 64 MiB and 4-item tick cap.
+        assert!(super::card_evict_accepts(1, 32 * MIB, 32 * MIB));
+        assert!(!super::card_evict_accepts(1, 32 * MIB, 33 * MIB));
+        assert!(super::card_evict_accepts(3, 48 * MIB, 16 * MIB));
+        assert!(!super::card_evict_accepts(super::COLD_CARD_MAX_PER_TICK, 16 * MIB, 1 * MIB));
     }
 }
