@@ -432,7 +432,9 @@ fn check_source(
     };
 
     let has_pkg = asset.is_some();
-    let launcher_outdated = has_pkg && (version_newer || launcher_hash_differs);
+    let launcher_outdated = has_pkg
+        && (launcher_hash_differs
+            || (launcher_remote_sha256.is_none() && version_newer));
     let engine_outdated = has_pkg
         && (!engine_exists
             || engine_hash_differs
