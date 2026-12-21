@@ -37,6 +37,8 @@ mod hudless;
 mod poolheap;
 mod ownedslab;
 mod smallslab;
+mod copyheaps;
+mod memory_saver;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]

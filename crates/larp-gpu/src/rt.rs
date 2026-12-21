@@ -476,6 +476,11 @@ impl Runs {
         Runs(BTreeMap::from([(0, len)]))
     }
 
+    /// Whether a free run of `len` bytes is there.
+    fn can_fit(&self, len: u64) -> bool {
+        self.0.values().any(|&free| free >= len)
+    }
+
     /// The first free run of `len` bytes.
     fn take(&mut self, len: u64) -> Option<u64> {
         let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
@@ -1762,16 +1767,76 @@ fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
 
 // ---- the prebuilt structures' buffers ----
 
-/// The size of a [`Slab`]. Structures are ranges of it on 256 bytes, so a structure costs its
-/// own bytes and not the 64 KiB a buffer of its own is placed on; one slab is one piece of a heap of
-/// `crate::heaps` (made and released without the kernel's allocation). Not measured: the sizes
-/// of the prebuilt structures alive (the report gives their bytes against the slabs').
+/// The size of a [`Slab`] on a card of 10 GiB or more. Structures are ranges of it on 256
+/// bytes, so a structure costs its own bytes and not the 64 KiB a buffer of its own is placed
+/// on; one slab is one piece of a heap of `crate::heaps` (made and released without the kernel's
+/// allocation). Not measured: the sizes of the prebuilt structures alive (the report gives
+/// their bytes against the slabs').
 const SLAB: u64 = 4 << 20;
 
-/// A structure over this many bytes has a slab of its own, of its size: one over half a slab
-/// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
-/// a large buffer a buffer of its own).
+/// The slab size on a card of under 10 GiB: a half-empty slab holds 2 MiB less, and two share
+/// one fixed 4 MiB heap of `crate::heaps` (`Kind::CardTilesFixed`).
+const TIGHT_SLAB: u64 = 2 << 20;
+
+/// Legacy constant kept for unit tests (`SLAB / 2`).
+#[cfg(test)]
 const SLAB_OWN: u64 = SLAB / 2;
+
+/// Whether the card has under 10 GiB of its own memory (by its physical size, which does not
+/// move with other processes): its slabs are [`TIGHT_SLAB`]. A card whose size cannot be asked
+/// keeps [`SLAB`].
+fn tight_vram() -> bool {
+    static TIGHT: OnceLock<bool> = OnceLock::new();
+    *TIGHT.get_or_init(|| host().is_some_and(|h| tight_vram_for(h.adapter_memory())))
+}
+
+fn tight_vram_for(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < 10 << 30
+}
+
+/// The size of a new shared slab: `LARP_RT_SLAB_MB` (1, 2 or 4) if set, else [`TIGHT_SLAB`] on
+/// a tight card and [`SLAB`] otherwise.
+fn slab_size() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let set = std::env::var("LARP_RT_SLAB_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let bytes = match set {
+            Some(mb @ (1 | 2 | 4)) => mb << 20,
+            _ => slab_size_for(tight_vram()),
+        };
+        tracing::info!(
+            slab_mb = bytes >> 20,
+            segregate = segregate_slabs(),
+            "host ray tracing: shared BLAS slab size configured (LARP_RT_SLAB_MB / LARP_RT_COMPACT_SEGREGATE)"
+        );
+        bytes
+    })
+}
+
+fn slab_size_for(tight: bool) -> u64 {
+    if tight { TIGHT_SLAB } else { SLAB }
+}
+
+/// A structure over half a slab has a slab of its own, of its size: one over half a slab would
+/// leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half a large
+/// buffer a buffer of its own). Returns `(aligned_len, slab_bytes, is_own)`.
+fn slab_layout(size: u64, regular: u64) -> (u64, u64, bool) {
+    let len = size.max(1).next_multiple_of(256);
+    let own = len > regular / 2;
+    (len, if own { len } else { regular }, own)
+}
+
+/// Whether compacted structures (both title compaction copies and async static compactions) are
+/// segregated into [`COMPACTED_SLABS`] and packed into the busiest slab of each pool so quieter
+/// transient slabs empty and release (`LARP_RT_COMPACT_SEGREGATE`, default ON).
+fn segregate_slabs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rt_default_on(std::env::var("LARP_RT_COMPACT_SEGREGATE").ok().as_deref()))
+}
+
+fn rt_default_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
 
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
@@ -1823,7 +1888,7 @@ fn rt_slab_4m_enabled() -> bool {
 }
 
 fn slab_heap_kind(size: u64, enabled: bool) -> crate::heaps::Kind {
-    if enabled && size == SLAB {
+    if enabled && matches!(size, SLAB | TIGHT_SLAB | 0x10_0000) {
         crate::heaps::Kind::CardTilesFixed
     } else {
         crate::heaps::Kind::Card
@@ -1864,12 +1929,16 @@ fn enqueue_static_compact(dest: u64) {
 /// uncompacted slabs drain completely to 0 bytes; dedicated own-slab BLASes
 /// (`> SLAB_OWN`) move only when compaction saves at least 64 KiB.
 fn should_compact_static(orig_size: u64, compacted_size: u64) -> bool {
+    should_compact_static_for(orig_size, compacted_size, slab_size())
+}
+
+fn should_compact_static_for(orig_size: u64, compacted_size: u64, regular: u64) -> bool {
     if compacted_size == 0 || compacted_size > orig_size {
         return false;
     }
     let orig_aligned = orig_size.max(1).next_multiple_of(256);
     let comp_aligned = compacted_size.max(1).next_multiple_of(256);
-    if orig_aligned <= SLAB_OWN {
+    if orig_aligned <= regular / 2 {
         true
     } else {
         comp_aligned.saturating_add(64 << 10) <= orig_aligned
@@ -2066,17 +2135,27 @@ impl Lease {
     }
 
     fn take_from(pool: &Mutex<Slabs>, compacted_pool: bool, size: u64, label: &'static str) -> Option<Lease> {
-        let len = size.max(1).next_multiple_of(256);
+        let regular = slab_size();
+        let (len, whole, own) = slab_layout(size, regular);
         let mut s = pool.lock().unwrap_or_else(|e| e.into_inner());
-        let found = if len > SLAB_OWN {
+        let found = if own {
             None
+        } else if segregate_slabs() {
+            // Fill holes in the busiest shared slab first so quieter slabs can drain to zero and release.
+            let best = s
+                .by_id
+                .iter()
+                .filter(|(_, b)| b.len == regular && b.len - b.used >= len)
+                .filter(|(_, b)| b.free.can_fit(len))
+                .max_by_key(|(_, b)| b.used)
+                .map(|(&id, _)| id);
+            best.and_then(|id| s.by_id.get_mut(&id)?.free.take(len).map(|at| (id, at)))
         } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            s.by_id.iter_mut().filter(|(_, b)| b.len == regular).find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
         };
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, label, false)?;
                 crate::host::name(&resource, || format!("host {label}"));
                 // SAFETY: a live buffer.
@@ -2126,7 +2205,8 @@ impl Drop for Lease {
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
     let c = compacted_slabs();
-    let own = s.by_id.values().chain(c.by_id.values()).filter(|b| b.len != SLAB).count();
+    let regular = slab_size();
+    let own = s.by_id.values().chain(c.by_id.values()).filter(|b| b.len != regular).count();
     let bytes: u64 = s.by_id.values().chain(c.by_id.values()).map(|b| b.len).sum();
     (s.leases + c.leases, s.leased + c.leased, s.by_id.len() + c.by_id.len(), bytes, own)
 }
@@ -3224,7 +3304,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let (resource, gpu, span, lease) = match placement {
         Placement::Block(block, span) => (block, dest, span, None),
         Placement::Slab => {
-            let Some(lease) = Lease::take(size).map(Arc::new) else {
+            let lease = if compact.is_some() && segregate_slabs() {
+                Lease::take_compacted(size)
+            } else {
+                Lease::take(size)
+            };
+            let Some(lease) = lease.map(Arc::new) else {
                 map().as_mut().and_then(|m| gone(m, dest));
                 return;
             };
@@ -7338,25 +7423,50 @@ mod triangles_shader_tests {
 
     #[test]
     fn static_compaction_policy_drains_shared_slabs_and_filters_large_own_slabs() {
-        use super::{SLAB_OWN, should_compact_static};
+        use super::{SLAB, SLAB_OWN, should_compact_static_for};
         // Invalid or not-yet-written post-build sizes never compact.
-        assert!(!should_compact_static(64 << 10, 0));
-        assert!(!should_compact_static(64 << 10, (64 << 10) + 256));
+        assert!(!should_compact_static_for(64 << 10, 0, SLAB));
+        assert!(!should_compact_static_for(64 << 10, (64 << 10) + 256, SLAB));
         // Shared-slab BLASes (<= SLAB_OWN) always drain into the dedicated compacted pool.
-        assert!(should_compact_static(64 << 10, 32 << 10));
-        assert!(should_compact_static(64 << 10, 64 << 10));
-        assert!(should_compact_static(SLAB_OWN, SLAB_OWN - 256));
+        assert!(should_compact_static_for(64 << 10, 32 << 10, SLAB));
+        assert!(should_compact_static_for(64 << 10, 64 << 10, SLAB));
+        assert!(should_compact_static_for(SLAB_OWN, SLAB_OWN - 256, SLAB));
         // Dedicated own-slab BLASes (> SLAB_OWN) only copy when saving >= 64 KiB.
-        assert!(!should_compact_static(SLAB_OWN + (256 << 10), SLAB_OWN + (256 << 10) - (32 << 10)));
-        assert!(should_compact_static(SLAB_OWN + (256 << 10), SLAB_OWN + (256 << 10) - (64 << 10)));
+        assert!(!should_compact_static_for(SLAB_OWN + (256 << 10), SLAB_OWN + (256 << 10) - (32 << 10), SLAB));
+        assert!(should_compact_static_for(SLAB_OWN + (256 << 10), SLAB_OWN + (256 << 10) - (64 << 10), SLAB));
     }
 
     #[test]
-    fn rt_slab_heap_kind_isolates_exact_4m_slabs_only() {
-        use super::{SLAB, slab_heap_kind};
+    fn rt_slab_heap_kind_isolates_shared_slabs_only() {
+        use super::{SLAB, TIGHT_SLAB, slab_heap_kind};
         assert_eq!(slab_heap_kind(SLAB, true), crate::heaps::Kind::CardTilesFixed);
+        assert_eq!(slab_heap_kind(TIGHT_SLAB, true), crate::heaps::Kind::CardTilesFixed);
+        assert_eq!(slab_heap_kind(1 << 20, true), crate::heaps::Kind::CardTilesFixed);
         assert_eq!(slab_heap_kind(SLAB, false), crate::heaps::Kind::Card);
         assert_eq!(slab_heap_kind(SLAB + 256, true), crate::heaps::Kind::Card);
-        assert_eq!(slab_heap_kind(SLAB / 2, true), crate::heaps::Kind::Card);
+        assert_eq!(slab_heap_kind(3 << 20, true), crate::heaps::Kind::Card);
+    }
+
+    #[test]
+    fn slab_size_and_segregation_follow_physical_vram_and_opt_out() {
+        use super::{Runs, SLAB, TIGHT_SLAB, rt_default_on, slab_layout, slab_size_for, tight_vram_for};
+        let gib = 1u64 << 30;
+        for (dedicated, mib) in [(0, 4), (8 * gib, 2), (10 * gib - 1, 2), (10 * gib, 4), (12 * gib, 4)] {
+            let regular = slab_size_for(tight_vram_for(dedicated));
+            assert_eq!(regular, mib << 20);
+            let half = regular / 2;
+            assert_eq!(slab_layout(1, regular), (256, regular, false));
+            assert_eq!(slab_layout(half, regular), (half, regular, false));
+            assert_eq!(slab_layout(half + 1, regular), (half + 256, half + 256, true));
+        }
+        assert_eq!(2 * TIGHT_SLAB, SLAB);
+        assert!(rt_default_on(None) && rt_default_on(Some("1")));
+        assert!(!rt_default_on(Some("0")) && !rt_default_on(Some("off")));
+        let mut runs = Runs::new(1024);
+        assert!(runs.can_fit(1024) && !runs.can_fit(1025));
+        let a = runs.take(512).unwrap();
+        let _b = runs.take(256).unwrap();
+        runs.give(a, 512);
+        assert!(runs.can_fit(512) && !runs.can_fit(513));
     }
 }

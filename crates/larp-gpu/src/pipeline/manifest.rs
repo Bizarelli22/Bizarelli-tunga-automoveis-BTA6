@@ -52,7 +52,16 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 95] = [
+const RUNTIME_ONLY: [&str; 104] = [
+    "LARP_RT_COMPACT_SEGREGATE",
+    "LARP_RT_SLAB_MB",
+    "LARP_PACK_COPIES",
+    "LARP_MEMORY_SAVER",
+    "LARP_MIP_EARLY",
+    "LARP_SMART_TRIM",
+    "LARP_VIEW_RESIDENCY",
+    "LARP_VIEW_UNSEEN_FRAMES",
+    "LARP_VIEW_KEEP_LEVELS",
     "LARP_RAIN_FIX",
     "LARP_SECONDARY_MIP_BIAS",
     "LARP_SECONDARY_BIAS",

@@ -268,6 +268,22 @@ pub(crate) fn prioritize_high(device: &ID3D12Device, resource: &ID3D12Resource) 
     }
 }
 
+/// Marks a placed buffer heap (e.g. `crate::copyheaps`) with elevated residency
+/// priority (between `NORMAL` and `HIGH`) so WDDM evicts cold streamed textures
+/// before active shader-written buffer heaps.
+pub(crate) fn prioritize_heap_elevated(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if !residency_priority_enabled() {
+        return;
+    }
+    let dev1 = PRIORITY_DEVICE.get_or_init(|| device.cast::<ID3D12Device1>().ok());
+    let Some(dev1) = dev1 else { return };
+    let Ok(pageable) = heap.cast::<ID3D12Pageable>() else { return };
+    let obj = Some(pageable);
+    let prio = D3D12_RESIDENCY_PRIORITY(0x9800_0000_u32 as i32);
+    // SAFETY: `obj` and `prio` are valid 1-element pointers for the duration of the call.
+    let _ = unsafe { dev1.SetResidencyPriority(1, &obj, &prio) };
+}
+
 /// Count of critical resources tagged `D3D12_RESIDENCY_PRIORITY_HIGH`.
 pub(crate) fn high_priority_count() -> u64 {
     HIGH_PRIORITY_COUNT.load(Ordering::Relaxed)

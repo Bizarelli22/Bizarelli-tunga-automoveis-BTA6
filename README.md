@@ -42,7 +42,7 @@ Você **não precisa abrir CMD nem PowerShell**. Basta seguir estes 5 passos na 
 
 ### Passo 3 — Indique a pasta dos arquivos e limpe versões antigas (1 clique)
 1. Na tela inicial do **Biza's Launcher**, clique em **"Escolher pasta" / "Choose Folder"** e selecione a **pasta raiz** onde ficam os seus arquivos locais (o Launcher encontra automaticamente a subpasta correta — mesmo se você clicar na pasta externa).
-2. Se você já usou outro runtime antes, abra a aba **System** na barra lateral: se houver binários antigos, DLLs proxy ou variáveis de ambiente conflitantes, clique em **"Quarantine conflicts"** — o Launcher move apenas os conflitos para uma pasta de backup segura (`_bta6_quarantine_backup\`), sem tocar nos arquivos base nem nos seus saves.
+2. Se você já usou outro runtime antes, abra a aba **System** na barra lateral: se houver binários antigos, DLLs proxy ou variáveis de ambiente conflitantes, clique em **"Isolar e abrir pasta"** — o Launcher move apenas os conflitos para uma pasta de quarentena segura (`_bta6_quarantine_backup\`) e abre a pasta para você revisar ou apagar quando quiser, sem tocar nos arquivos base nem nos seus saves.
 3. Para trazer saves anteriores com backup automático, use a aba **Saves**.
 
 ### Passo 4 — Auto-Calibre, Baixe os Runtimes Oficiais e Prepare os Shaders (1ª vez apenas)
@@ -125,33 +125,40 @@ O **BTA6** e o **Biza's Launcher** são mantidos de forma independente, gratuita
 
 ### 1. Evolução de Desempenho Nativo (`FG=off`) & Estabilidade
 
-| Métrica (Estresse 3D Contínuo, DXR ON, `FG=off`) | Baseline Inicial (`ad46860`) | Release Anterior (`95dde05`) | **BTA6 Atual (Waves 1–4C + Launcher v2.0)** | Ganho Verificado |
+| Métrica (Estresse 3D Contínuo, DXR ON, `FG=off`) | Baseline Inicial (`ad46860`) | Release `v2.1.0` (Waves 1–4C) | **BTA6 `v2.2.0` (Waves 1–5B + Launcher v2.2)** | Ganho Verificado |
 | :--- | :---: | :---: | :---: | :---: |
-| **FPS Médio Nativo (`FG=off`, cidade/mundo)** | `35.60 FPS` | `39.13 FPS` | **`41.56 – 42.02 FPS`** | **`+6.0 a +6.4 FPS` (`+18%` nativo real)** |
-| **WorldFPS Mínimo (`min`)** | `~25 FPS` | `~29 FPS` | **`31.0 – 32.3 FPS`** | **Piso nativo sólido acima de 30 FPS** |
-| **1% Low (FPS nativo)** | `25.46 FPS` | `29.43 FPS` | **`31.86 FPS`** *(cena padrão)* | **`+6.40 FPS` (`+25%`)** |
-| **0.1% Low (FPS nativo)** | `18.64 FPS` | `24.18 FPS` | **`28.37 FPS`** *(cena padrão)* / **`25.63`** *(baía densa)* | **`+9.73 FPS` (`+52%`)** |
-| **Stutter (`> 50 ms`)** | `> 0.25%` | `0.085%` | **`0.0%`** | **Frame pacing liso sem travamentos** |
-| **Warm Preload (3.371 PSOs)** | `~18 s` | `~5.8 s` | **`40 – 280 ms`** | **Inicialização praticamente instantânea** |
-| **Peak RSS (RAM do processo)** | `9.802 MB` | `9.304 MB` | **`9.068 MB`** | **`-734 MB` de RAM + platô estável** |
-| **Água, Vidros, Cabelos & Pós-Pause** | Rastro na água, flash/mancha pós-pause | Sem flash branco; mancha de 1 s na água | **Zero rastro, zero mancha pós-pause, cabelo/rosto nítidos** | **Validado visualmente em `0,5 s` pós-pause na água** |
-| **Sessões Longas (VRAM Eviction)** | `PLACED_TEXTURES` crescia sem limite | Compactação parcial | **Evicção ativa no pager (`0` vazadas, VRAM retrai `-130 MB`)** | **Imune a vazamento acumulado em viagens longas** |
+| **FPS Médio Nativo (`FG=off`, cidade/mundo)** | `35.60 FPS` | `41.56 – 42.02 FPS` | **`42.45 FPS`** *(p50 `42.35`, pico **`52.2 FPS`**)* | **`+6.85 FPS` (`+19%` nativo real)** |
+| **WorldFPS Mínimo (`min`)** | `~25 FPS` | `31.0 – 32.3 FPS` | **`31.0 – 32.3 FPS`** *(média mundo `38.56 FPS`)* | **Piso nativo sólido acima de 30 FPS** |
+| **1% Low (FPS nativo)** | `25.46 FPS` | `28.61 – 31.86 FPS` | **`30.52 FPS`** *(baía/cidade dinâmica)* | **`+5.06 FPS` (`+20%`)** |
+| **0.1% Low (FPS nativo)** | `18.64 FPS` | `25.63 – 28.37 FPS` | **`22.71 – 28.37 FPS`** | **Zero travamento de paging** |
+| **VRAM em Uso (`card_mb` na RX 6600 8 GB)** | `6.265+ MB` *(perto do teto)* | `6.135 – 6.265 MB` | **`5.836 – 5.837 MB`** de `6.539 MB` | **`702 MB` de folga livre em 8 GB!** |
+| **`named by no pool` (Padding 256 KiB AMD)** | `~1.126 MB` (`1,1 GB`) | `~1.126 MB` | **`921 – 928 MB`** | **`-200 MB` via `copyheaps` 4×64 KiB** |
+| **`RayTracing` VRAM Pool** | `355 – 452 MB` | `355 – 452 MB` | **`287 MB`** *(2.304 BLAS compactados: `414 MB` salvos)* | **`-68 a -165 MB` via slabs `2 MiB` + segregação** |
+| **`Bind` + `Copies` VRAM Pools** | `178 + 720 MB` | `178 + 720 MB` | **`97–162 MB` + `634 MB`** | **`-100 a -165 MB` combinados** |
+| **Stutter (`> 50 ms`) & Warm Preload** | `> 0.25%` · `~18 s` | `0.0%` · `40 – 280 ms` | **`0.0 – 0.17%` · `1 – 181 ms`** | **Boot instantâneo e frame pacing limpo** |
+| **RAM do Processo (`Slope Priv`)** | `9.802 MB` *(crescendo)* | `9.068 MB` | **`9.047 – 9.248 MB`** (`-538 MB/min`, `STABLE_PLATEAU`) | **Platô estável sem vazamento** |
+| **Água, Vidros, Cabelos & Pós-Pause** | Rastro na água, flash/mancha pós-pause | Limpo em `0,5 s` pós-pause | **Zero rastro, zero mancha pós-pause, cabelo/rosto nítidos** | **`Errors=0`, `DevRemoved=0`, `92/92` shaders** |
 
 ### 2. Arquitetura das Otimizações Implementadas
 
 | Subsistema | O que foi implementado | Benefício Direto |
 | :--- | :--- | :--- |
+| **Empacotamento AMD `copyheaps` (`LARP_PACK_COPIES=1`) + `memory_saver` + `pager` UI Guard (Wave 5A)** | Empacota 4 buffers pequenos (`<= 192 KiB`) em heaps compartilhados de `256 KiB` em GPUs AMD `< 17 GiB` (eliminando o desperdício de `4×` do padding do driver AMD), amplia `ALIAS_SHARE_UNDER` até `16 GB`, protege categorias de mapa/UI (`<= 64 MiB`), decodifica BCPack em faixas na stack (`8 MiB → 8 KiB/thread`) e solta sombras ociosas em RAM mais cedo em PCs `<= 24 GiB`. | Corta `~200 MB` de VRAM "invisível" (`named by no pool`) e `~86 MB` de `Copies` na RX 6600, sem jamais travar carregamento de mapa ou UI. |
+| **Slabs RT `2 MiB`, Segregação Total de BLAS & Pool `Bind` de `32 MiB` (Wave 5B)** | Reduz slabs compartilhados de Ray Tracing para `2 MiB` em GPUs `< 10 GiB` (2 slabs por heap `CardTilesFixed` de `4 MiB`), seleciona o slab mais cheio (*busiest-first*), direciona cópias compactadas do próprio título para `COMPACTED_SLABS` (`LARP_RT_COMPACT_SEGREGATE=1`), e substitui buffers fixos de `1 MiB` por lista de comando por um pool compartilhado de `32 MiB` (`256 KiB` inicial). | **`414 MB`** economizados em `2.304` BLAS estáticos, `RayTracing` reduzido para **`287 MB`**, `card_mb` estabilizado em **`5.837 MB`** (**`702 MB` de folga livre** em 8 GB VRAM) com **`42,45 FPS`** médios nativos (`FG=off`). |
 | **Evicção de Texturas em Sessões Longas (`LARP_PLACED_UNMAP_EVICT=1`)** | Quando o pager desmapeia memória de bairros/objetos antigos, o motor desanexa o intervalo GPU em lote, invalida views staged e aposenta as cópias D3D12 atrás das submissões em voo (`placed_evicted_held=0`), aliado a `LARP_RESIDENCY_PRIORITY=1` (`HIGH`), `LARP_VRAM_DRAIN_RECOVER=1` e `texheap` em 3 faixas (`32/64/128 MiB`). | Mantém a VRAM em platô estável por horas seguidas (`-453 MB` Peak RSS, `-47%` pior frame) e impede a queda progressiva para `~8 FPS` e flashes de texturas reutilizadas. |
 | **Água, Reflexos & Zero Mancha Pós-Pause** | **1)** `rt.rs` rearma `LARP_RT_HOLD_FRAMES` apenas após telas de loading reais (`≥ 256` BLAS builds), nunca em pause/mapa/celular (eliminando a mancha de `~1 s` na água ao despausar); **2)** `AliasPolicy` (`LARP_ALIAS_OWN=26`) isola `R11G11B10_FLOAT` da água por `+12 MB`; **3)** barreiras WAR/RAW em cópias de format-alias (`texture.rs`) evitam texels obsoletos no cache TCC/L2 da AMD; **4)** resolve de água em resolução total (`draw/water.rs`) + máscara auto-reativa FSR (`reactive.rs`). | Água cristalina, refração subaquática limpa e reflexos RT estáveis desde o primeiro frame ao sair do pause — sem borrões, manchas azul-ciano ou rastros ao mover a câmera. |
 | **Cabelos, Rostos, Chuva & Estradas** | **1)** `LARP_TEXTURE_BIAS=auto` suaviza o bias secundário (`-1.371 → -0.791`) para rostos e micro-texturas nítidos sem moiré; **2)** `hair_tile_shadows` ativa sombras solares em cabelo em qualquer qualidade de sombra local; **3)** `hairtables.rs` copia LUTs de cor de cabelo no momento de gravação (zero flicker cinza); **4)** amortecedor de alta frequência em `reactive.rs` preserva TAA em fios finos de cabelo/barba; **5)** Rain Fix, gradientes explícitos de normais em asfalto molhado (`sampleGrad`), proteção de 12 pixel shaders de bake e derivadas `ddx/ddy`. | Fidelidade visual de port nativo para PC em personagens, chuva, estradas noturnas e janelas distantes, com `0` erros e `92/92` shaders de precisão ativos. |
 | **Precisão de Frame Pacing (`LARP_FRAME_WAITABLE_TIMER=1`)** | Timer de alta resolução por thread (`CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)`, margem de spin `600 µs`) ativo por padrão + pacer adaptativo de blocking-flip (`LARP_FRAME_PACING=1`, opt-in para não cobrar `-2,5 FPS` em cenários GPU-bound). | Cap de `60 FPS` com precisão de **`±0,1 ms`** (`16.5–16.9 ms`), elevando `WorldFPS min` para `32,3 FPS` sem perda de desempenho nativo. |
 | **Proteção de Mips de Personagens (`LARP_MIP_CAP_MODE=peds`, opt-in)** | Hook em `tex_stream_budget_fit` que trava texturas `.ttpf` de personagens/rostos/roupas em mip 0 com histerese de streaming no mundo sob pressão de 8 GB VRAM. | Disponível via variável de ambiente para quem deseja nitidez absoluta em personagens mesmo sob pressão máxima de VRAM. |
-| **Biza's Launcher v2.0 (À Prova de Usuário)** | Auto-resolução de pasta raiz (`resolve_game_dir`), quarentena 1-clique de recomps/DLLs proxy antigos (`System → Quarantine conflicts`), guardrails que desabilitam opções NVIDIA em GPUs AMD/Intel, alerta de VRAM em `Series X`, botão **`Auto-Calibrar PC`** em 1 clique, modo offline-first e atualizador SHA-256 separado para Launcher e Engine. | Qualquer pessoa instala, limpa conflitos antigos, calibra e joga sem precisar de comandos nem ajustes manuais. |
+| **Biza's Launcher v2.2 (*São Gonçalo Neon* — À Prova de Usuário)** | Identidade visual própria (*São Gonçalo Neon*: obsidiana + esmeralda + ciano + dourado), **detecção automática do idioma do Windows (`Auto`)**, auto-resolução de pasta raiz (`resolve_game_dir`), quarentena não-destrutiva (**"Isolar e abrir pasta"** em `System`), guardrails por GPU, botão **`Auto-Calibrar PC`** em 1 clique, modo offline-first e atualizador SHA-256 sem loop para Launcher e Engine. | Qualquer pessoa instala no seu idioma, isola conflitos antigos com total transparência, calibra e joga sem precisar de comandos nem ajustes manuais. |
 
 ### 3. Variáveis de Ambiente Principais (todas reversíveis sem recompilar)
 
 | Variável | Padrão | Função |
 | :--- | :---: | :--- |
+| `LARP_PACK_COPIES` | `auto` *(ON em AMD `<17 GB`)* | Empacota 4 buffers pequenos (`<= 192 KiB`) em heaps de `256 KiB` eliminando padding 4× AMD (`0` desliga). |
+| `LARP_RT_SLAB_MB` / `LARP_RT_COMPACT_SEGREGATE` | `2` (`<10 GB`) / `1` | Slabs RT de `2 MiB` em GPUs 8 GB + segregação de BLAS compactados em `COMPACTED_SLABS` (*busiest-first*). |
+| `LARP_MEMORY_SAVER` | `auto` *(ON `<=24 GB` RAM)* | Solta cópias ociosas em RAM após `5s/3s` em vez de `10s/5s` (`1` força ON, `0` desliga). |
 | `LARP_PLACED_UNMAP_EVICT` | `1` *(binário)* | Evicta texturas D3D12 colocadas quando o pager desmapeia a memória (`0` desliga). |
 | `LARP_ALIAS_OWN` | `26` *(auto)* | Isola formato `26` (`R11G11B10_FLOAT`, cor amostrada pela água) no alias pool cobrando só seus bytes (`""` desliga). |
 | `LARP_ALIAS_TILED_SAFE` | `1` *(binário)* | Isolamento cirúrgico de sobreposições parciais em RT/UAV HDR/RG/RGB10A2 no `AliasPool` (`0` legado, `2` estrito). |

@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "bizas-launcher"
-version = "2.0.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",

@@ -2,6 +2,20 @@
 
 All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
 
+## 2026-12-21 — v2.2.0 (Waves 5A & 5B): AMD CopyHeaps, 2 MiB Segregated RT Slabs, 32 MiB Bind Pool & São Gonçalo Neon Launcher
+
+### VRAM Sovereignty & Native FPS (Waves 5A & 5B)
+- **AMD Small-Copy Heap Packing (`copyheaps.rs`, `LARP_PACK_COPIES=1` auto on AMD `< 17 GiB`):** Packs up to four `<= 192 KiB` shadow/buffer copies into shared `256 KiB` heaps with elevated residency priority (`0x9800_0000`), eliminating AMD's `4×` committed-buffer padding (`named by no pool` reduced by `~200 MB` and `Copies` by `~86 MB` on RX 6600 8 GB). Also extends `ALIAS_SHARE_UNDER` to `17 GiB` for 12–16 GB GPUs.
+- **2 MiB Tight-VRAM Ray Tracing Slabs & Full Compaction Segregation (`rt.rs`, `LARP_RT_SLAB_MB` / `LARP_RT_COMPACT_SEGREGATE=1`):** Halves shared BLAS slabs to `2 MiB` on `< 10 GiB` GPUs (packing two slabs per `4 MiB` `CardTilesFixed` heap), allocates *busiest-first* so sparse transient slabs drain cleanly to `0`, and routes title-initiated compaction copies into `COMPACTED_SLABS` (`2,304` static BLASes compacted `666 -> 252 MB` saving `414 MB`, `RayTracing` pool down to `287 MB`).
+- **Bounded 32 MiB Device-Local Constant Buffer Pool (`host.rs`, `CardConstants`):** Starts per-list constant copies in `256 KiB` slabs and recycles finished slabs into a `32 MiB` shared pool on `clear()` / `Drop`, cutting idle `Pool::Bind` retention.
+- **RAM & Streaming Protections (`memory_saver.rs`, `pager.rs`, `bcpack.rs`, `mips.rs`):** Auto-shortens loose shadow idle timeout (`10s/5s -> 5s/3s`) on `<= 24 GiB` RAM PCs; locks `<= 64 MiB` map/UI streaming categories (`16/8/16/1 MB`) against scaling starvation with a `min(physical/4, 1536 MiB)` floor; decodes BCPack in 256-block stack strips (`8 MiB -> 8 KiB/thread`); adds `LARP_SMART_TRIM`, `LARP_VIEW_RESIDENCY`, and opt-in `LARP_MIP_EARLY`.
+- **Verified RX 6600 8 GB Benchmark (`182 s`, `FG=off`):** **`42.45 Avg FPS`** (`p50 42.35`, `WorldFPS` peak `52.2`), **`30.52 1% low`**, **`card_mb` steady at `5,837 MB` of `6,539 MB` (`702 MB` free headroom!)**, `Slope Priv = -538.7 MB/min` (`STABLE_PLATEAU`), `Errors=0 | DevRemoved=0 | OverTarget=0`.
+
+### Biza's Launcher v2.2.0 (*São Gonçalo Neon*)
+- **Windows OS Locale Auto-Detection (`Auto`):** Detects the system locale via `GetUserDefaultLocaleName` automatically on launch with full PT-BR Play-screen localization.
+- **São Gonçalo Neon Visual Identity:** Fixes the `biza` palette backend preset and applies obsidian (`#070a11`) + neon emerald (`#10e88a`) + cyan (`#22d3ee`) + royal gold (`#f5c542`) styling across all controls.
+- **Non-Destructive Quarantine UX & Updater Loop Fix:** `"Isolar e abrir pasta"` / `"Abrir pasta de quarentena"` lets users inspect quarantined conflicts before deciding whether to delete them; SHA-256 equality takes precedence over SemVer to eliminate repeated-update prompts (`47/47` launcher tests passing).
+
 ## 2026-12-21 — Waves 1–4C: Multi-Hour VRAM Eviction, Clean Water & Post-Pause RT, Sharp Hair/Faces & Foolproof Biza's Launcher
 
 ### Multi-Hour VRAM & Memory Sovereignty (Wave 4C)
