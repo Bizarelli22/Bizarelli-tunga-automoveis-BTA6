@@ -1,5 +1,6 @@
 export type Values = Record<string, string>
 export type Language =
+  | 'auto'
   | 'en'
   | 'zh-CN'
   | 'zh-TW'
@@ -20,7 +21,7 @@ export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders'
 export type PresetId = 'biza' | 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
-export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
+export type BackendPresetId = 'biza' | 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
 
 export interface Paths {
   gameDir: string
@@ -88,6 +89,7 @@ export interface Definition {
 
 export interface Bootstrap {
   appVersion: string
+  systemLanguage: Exclude<Language, 'auto'>
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions

@@ -30,7 +30,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
-import { LAUNCHER_LANGUAGES, setLanguage, t } from './i18n'
+import { LAUNCHER_LANGUAGES, setLanguage, setSystemLanguage, t } from './i18n'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -1259,10 +1259,10 @@ function renderQuickGraphicsInner(): string {
   return `
     <div class="quick-grid">
       ${row(
-        'Console profile',
+        t('Console profile'),
         vramGiB() > 0 && vramGiB() < 10.5
           ? `Sua GPU tem ${vramGiB().toFixed(1)} GB VRAM — Series S evita vazamento de VRAM.`
-          : 'Which Xbox the game runs as. Series S asks less of the GPU.',
+          : t('Which Xbox the game runs as. Series S asks less of the GPU.'),
         renderSegmentedHtml('option', 'console', config.launch.console, consoleProfileOptions()),
       )}
       ${row(t('Resolution'), t('Size of the game window.'), renderResolutionSelectHtml('quick-resolution'))}
@@ -1278,13 +1278,13 @@ function renderQuickGraphicsInner(): string {
           ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
           : !fgOff && gen === 'fsr'
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
-            : 'Inserts generated frames between rendered ones.',
+            : t('Inserts generated frames between rendered ones.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, frameGeneratorOptions(), fgOff),
       )}
       ${row(
-        'FPS cap',
-        'Highest frame rate the game runs at.',
+        t('FPS cap'),
+        t('Highest frame rate the game runs at.'),
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
     </div>
@@ -1382,13 +1382,13 @@ function renderPlay(): string {
 
       <section class="quick-card" aria-label="Quick graphics settings">
         <div class="section-head">
-          <h2 class="section-title">Quick settings</h2>
+          <h2 class="section-title">${esc(t('Quick settings'))}</h2>
           <div class="quick-head-actions">
-            <button type="button" class="btn sm primary" data-action="apply-best-preset" title="Aplica perfil seguro otimizado para sua GPU e VRAM (FPS nativo, zero regressão)">
-              ${icons.spark}<span>Auto-Calibrar PC</span>
+            <button type="button" class="btn sm btn-calibrate" data-action="apply-best-preset" title="Aplica perfil seguro otimizado para sua GPU e VRAM (FPS nativo, zero regressão)">
+              ${icons.spark}<span>${esc(t('Auto-Calibrate PC'))}</span>
             </button>
             <button type="button" class="link-btn" data-jump-settings="graphics">
-              <span>All settings</span>${icons.arrowRight}
+              <span>${esc(t('All settings'))}</span>${icons.arrowRight}
             </button>
           </div>
         </div>
@@ -4777,6 +4777,7 @@ async function main(): Promise<void> {
   mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
+  setSystemLanguage(boot.systemLanguage)
   setLanguage(config.language)
   syncShellTranslations()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))

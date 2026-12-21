@@ -41,6 +41,7 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
     app_version: String,
+    system_language: String,
     config: Config,
     config_path: PathBuf,
     default_launch: LaunchOptions,
@@ -56,6 +57,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     };
     Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
+        system_language: config::detect_windows_language().to_owned(),
         config,
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),

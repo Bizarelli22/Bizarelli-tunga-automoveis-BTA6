@@ -125,12 +125,72 @@ impl Default for Theme {
     }
 }
 
+pub fn map_locale_to_launcher_language(locale: &str) -> &'static str {
+    let lower = locale.trim().replace('_', "-").to_ascii_lowercase();
+    if lower.starts_with("pt") {
+        "pt-BR"
+    } else if lower.starts_with("zh-tw")
+        || lower.starts_with("zh-hk")
+        || lower.starts_with("zh-mo")
+        || lower.contains("hant")
+    {
+        "zh-TW"
+    } else if lower.starts_with("zh") {
+        "zh-CN"
+    } else if lower.starts_with("es") {
+        "es"
+    } else if lower.starts_with("fr") {
+        "fr"
+    } else if lower.starts_with("de") {
+        "de"
+    } else if lower.starts_with("ru") {
+        "ru"
+    } else if lower.starts_with("it") {
+        "it"
+    } else if lower.starts_with("pl") {
+        "pl"
+    } else if lower.starts_with("tr") {
+        "tr"
+    } else if lower.starts_with("ko") {
+        "ko"
+    } else {
+        "en"
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_windows_language() -> &'static str {
+    unsafe extern "system" {
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+    let mut buf = [0u16; 85];
+    // SAFETY: valid writable UTF-16 buffer of length `buf.len()`.
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 1 {
+        let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+        return map_locale_to_launcher_language(&locale);
+    }
+    "en"
+}
+
+#[cfg(not(windows))]
+pub fn detect_windows_language() -> &'static str {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = env::var(key)
+            && !val.trim().is_empty()
+        {
+            return map_locale_to_launcher_language(&val);
+        }
+    }
+    "en"
+}
+
 fn default_language() -> String {
-    "pt-BR".into()
+    "auto".into()
 }
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
-    "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ko",
+    "auto", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ko",
 ];
 
 pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
@@ -626,6 +686,22 @@ mod tests {
         assert_eq!(resolve_game_dir(&game), Some(game.clone()));
         assert_eq!(resolve_game_dir(&exe), Some(game.clone()));
         validate_path("gameDir", dir.path()).unwrap();
+    }
+
+    #[test]
+    fn windows_locale_maps_to_supported_launcher_languages() {
+        assert_eq!(map_locale_to_launcher_language("pt-BR"), "pt-BR");
+        assert_eq!(map_locale_to_launcher_language("pt-PT"), "pt-BR");
+        assert_eq!(map_locale_to_launcher_language("en-US"), "en");
+        assert_eq!(map_locale_to_launcher_language("es-MX"), "es");
+        assert_eq!(map_locale_to_launcher_language("zh-TW"), "zh-TW");
+        assert_eq!(map_locale_to_launcher_language("zh-Hant-HK"), "zh-TW");
+        assert_eq!(map_locale_to_launcher_language("zh-CN"), "zh-CN");
+        assert_eq!(map_locale_to_launcher_language("fr-FR"), "fr");
+        assert_eq!(map_locale_to_launcher_language("de-DE"), "de");
+        assert_eq!(map_locale_to_launcher_language("ru-RU"), "ru");
+        assert_eq!(map_locale_to_launcher_language("ko-KR"), "ko");
+        assert_eq!(map_locale_to_launcher_language("ja-JP"), "en");
     }
 
     #[test]
