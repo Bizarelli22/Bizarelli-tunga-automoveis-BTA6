@@ -375,11 +375,12 @@ pub fn promote_bindings_enabled() -> bool {
     !PROMOTE_CBVS_DISABLED.with(|c| c.get()) && global_promote_bindings_enabled()
 }
 
-/// Off in vodka-rdna whatever `LARP_PROMOTE_BINDINGS` says: `larp-gpu` here does not
-/// yet bind promoted root parameters, so a promoted shader would read unbound slots.
-/// Every other pass of the translator runs as upstream VODKA 0.8.1 has it.
+/// Global toggle for promoted direct root-signature bindings
+/// (`LARP_PROMOTE_BINDINGS`: default on; `0`/`off` disables all promoted
+/// CBVs, SRVs, table SRVs, samplers, table UAVs, and packed shifts).
 pub(super) fn global_promote_bindings_enabled() -> bool {
-    false
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
 }
 
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
@@ -5744,6 +5745,31 @@ impl<'a> Lower<'a> {
         self.user_at(index)
     }
 
+    /// `row` plus a dword the host sets to 0 on NVIDIA graphics stages
+    /// (`USER_ZERO`, #2811 / #3894); `row` itself elsewhere.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        match self.row_zero() {
+            Some(zero) => self.s.m.bin(at, Bin::Add, row, zero),
+            None => row,
+        }
+    }
+
+    fn row_zero(&mut self) -> Option<V> {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return None;
+        }
+        Some(match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        })
+    }
+
     /// User-data dword `index`, loaded in the entry block.
     fn user_at(&mut self, index: u32) -> V {
         self.s.user_data = self.s.user_data.max(index + 1);
@@ -5758,21 +5784,7 @@ impl<'a> Lower<'a> {
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
         // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -10503,7 +10515,8 @@ impl<'a> Lower<'a> {
         // A promoted static table constant view: native root CBV
         // (`b<b_reg>` in `ROOT_CBV_SPACE`, `cbufferLoadLegacy` -> hardware constant cache).
         // Otherwise a table's constant view reads through `SLOT_TABLES` (`t252`) + `heap_view_slot`.
-        let h = if let Some(b_reg) = self.promoted_cbv_reg(src) {
+        let promoted = self.promoted_cbv_reg(src);
+        let h = if let Some(b_reg) = promoted {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             self.s.root_cbv_handle(b_reg)
         } else if let Some((h, at)) = self.table_constants(src)? {
@@ -10545,6 +10558,7 @@ impl<'a> Lower<'a> {
                         Some(&r) => r,
                         None => {
                             let ri = self.s.m.i32(byte >> 4);
+                            let ri = if promoted.is_some() { self.unknown_row(c, ri) } else { ri };
                             let r = self.s.op(
                                 c,
                                 "cbufferLoadLegacy.i32",

@@ -2,6 +2,27 @@
 
 All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
 
+## 2026-12-21 — v2.4.0 (Waves 7C & 8A–8E): D3D12 Root-Signature Binding Promotion (`LARP_PROMOTE_BINDINGS`), Top-4 Compute Shaders `cs_6_6`, `ViewShadow`, `PLACED_SHARDS` 64-Way & `Pool::Bind` Spare Cap
+
+### Root-Signature Binding Promotion & Top-4 Compute Shaders (Issue #1 — Waves 8A–8C)
+- **D3D12 Root-Signature Binding Promotion (`LARP_PROMOTE_BINDINGS=1`, default ON, reversible via `=0`):** Promotes static CBVs, constant-offset read-only SRVs, 1-DWORD descriptor-table views, contiguous descriptor bundles, and sampler tables directly into D3D12 Root Signatures with dual `VSH1`/`VSH2` cache codec (`shader_cache.rs`), NVIDIA `#3894` guard (`unknown_row`), and sun-tile lean fallback guard (`2f03a2df`, `9991e29f`).
+- **Top-4 Promoted Compute Shaders (`cs_6_6`, `96` usable / `0` refused):** Compiled and bundled `2dc364df5d3278b8`, `34fb51b8a0312e82`, `940c2635dc1312f4`, and `f0c91b4d2578f5bf` alongside their 16 `.cbvs/.srvs/.tsrvs/.tuavs` sidecars.
+- **Spec-Compliant `ViewShadow` & ABI Soundness:** Added a CPU-only descriptor shadow heap (`descriptor/host.rs`, `stage.rs`) so `CopyDescriptors` bundle assembly never reads from shader-visible heaps on AMD, NVIDIA, Intel, or VKD3D-Proton; packed `SHIFT_PACK_SHIFT` bits for `LARP_PACKED_SHIFTS` (`draw.rs`); preserved unpromoted `user_data` base ABI for replaced shaders (`pipeline.rs`).
+
+### CPU Hot-Path, `2D → 2DArray` Adaptation & `Pool::Bind` VRAM Cap (Waves 7C, 8D & 8E)
+- **64-Way `PLACED_SHARDS` & Pure-Texture Barrier Isolation (Wave 7C):** Replaced global `PLACED_TEXTURES` mutex with 64-way page-sharded locks (`(addr >> 16) & 63`) in `resource.rs` and restricted `bump_indirect_epoch()` in `barriers.rs` to buffer/indirect barriers.
+- **Zero-Alloc Promoted Draw Path (`draw.rs`):** Replaced per-draw heap `Vec` keys with stack `[u32; 48]` + `FlatBundleCache`, added 256-set 2-way `StagedMemo`, `Seen::sync_now` + `ready_synced`, `CachedCbv` cross-epoch revalidation for CPU-only CBVs, `fed_srv_pad_cache`/`const_raw_srv`, and `array_view()` 1-slice `Texture2D → Texture2DArray` adaptation (`514/514` `larp-gpu` unit tests passing).
+- **Tight-Budget `Pool::Bind` Spare Cap (`host.rs`):** Reduced `SPARE_MOST` from `128 MiB` to `64 MiB` (`32 MiB` on `<= 8 GB` GPUs), `CARD_CONSTANT_SPARE_MOST_TIGHT = 16 MiB`, and added `trim_idle_bind_spares()` under VRAM pressure — cutting `Pool::Bind` from `241–245 MB` down to **`130–159 MB`** (`-16` to `-30 MB` below `v2.3.0`) and `no_room` from `3,821` down to **`509`**.
+
+### Verified 5-Biome 6-Gate Benchmark (RX 6600 8 GB, `FG=off`, Zero Manual Overrides)
+- **Downtown Day (`415 peds / 679 vehs`):** **`40.11 FPS`** (`1% low 29.93 FPS`, `6,112 MB` VRAM) — first time breaking 40 FPS natively (`+1.24 FPS` vs `v2.3.0`).
+- **Downtown Night Storm:** **`45.73 FPS`** (`1% low 37.74 FPS`), VRAM **`6,217 MB`** (`-28 MB` vs `v2.3.0`), **`FLIP = 0.0162` (`PERCEPTUALLY_SAFE`)**.
+- **Bay Water:** **`39.55 FPS`** (`1% low 34.18 FPS` — new all-time record in both avg & 1% low), VRAM **`5,641 MB`** (`Bind 146 MB`).
+- **Post-7-Hop Stress (`416 peds / 610 vehs`):** **`34.94 FPS`**, **`Bind 148 MB` (`-16 MB` vs `v2.3.0`)**, **`FLIP = 0.0349`**, `Errors=0 | DevRemoved=0 | OverTarget=0`.
+
+### Biza's Launcher v2.4.0
+- Bumped to `v2.4.0` so `check_version_change()` clears pre-`VSH2` `shaders/` + `pipelines/` caches once on upgrade from `v2.3.0` (preserving `dstorage/` and saves) for immediate `LARP_PROMOTE_BINDINGS=1` acceleration.
+
 ## 2026-12-21 — v2.3.0 (Waves 6A–6D-2): Native SM 6.2 FP16, D3D12 Tight Alignment Tier 1, WDDM Idle Residency, 3× BLAS Compaction & Lock-Free Hot Paths
 
 ### Native FPS & Shader Math (Waves 6A & 6B)

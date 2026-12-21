@@ -1466,7 +1466,7 @@ fn current_target(
     if !made_for_views(this) {
         return Some((this, None));
     }
-    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let map = placed_shard(address).read().unwrap_or_else(|e| e.into_inner());
     let entry = map.get(&address)?.values().find(|entry| entry.get() == Some(this))?;
     Some((this, Some(entry.clone())))
 }
@@ -2267,22 +2267,26 @@ pub(crate) fn is_target_capable(flags: u32) -> bool {
 /// Live placed descriptions in the lookup table, for the memory line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn placed_textures() -> u64 {
-    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
-    map.values().map(|entries| entries.len() as u64).sum()
+    PLACED_SHARDS
+        .iter()
+        .map(|shard| {
+            let map = shard.read().unwrap_or_else(|e| e.into_inner());
+            map.values().map(|entries| entries.len() as u64).sum::<u64>()
+        })
+        .sum()
 }
 
-/// The textures made for placed views ([`PLACED_TEXTURES`]) still mapped:
+/// The textures made for placed views ([`PLACED_SHARDS`]) still mapped:
 /// how many, how many of them have a host copy, and those copies' bytes by
 /// the title's footprint. For the card memory summary, in every build:
 /// entries leave the table when the pager unmaps their memory
 /// (`LARP_PLACED_UNMAP_EVICT`), else it only grows.
 pub(crate) fn placed_census() -> [u64; 3] {
-    let placed: Vec<Arc<Placed>> = PLACED_TEXTURES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .flat_map(|entries| entries.values().cloned())
-        .collect();
+    let mut placed: Vec<Arc<Placed>> = Vec::new();
+    for shard in &PLACED_SHARDS {
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        placed.extend(map.values().flat_map(|entries| entries.values().cloned()));
+    }
     let mut out = [0, 0, 0];
     for entry in placed {
         let Some(p) = entry.get() else { continue };
@@ -3389,10 +3393,43 @@ impl Placed {
 
 type Descriptions = crate::host::FastMap<[u32; 14], Arc<Placed>>;
 type PlacedTable = std::collections::BTreeMap<u64, Descriptions>;
-static PLACED_TEXTURES: RwLock<PlacedTable> = RwLock::new(PlacedTable::new());
+const PLACED_SHARD_BITS: usize = 6;
+const PLACED_SHARD_COUNT: usize = 1 << PLACED_SHARD_BITS;
+const PLACED_SHARD_MASK: usize = PLACED_SHARD_COUNT - 1;
+const PLACED_SHARD_SHIFT: u32 = 16; // 64 KiB page granularity
+static PLACED_SHARDS: [RwLock<PlacedTable>; PLACED_SHARD_COUNT] =
+    [const { RwLock::new(PlacedTable::new()) }; PLACED_SHARD_COUNT];
+
+#[inline]
+fn placed_shard_idx(address: u64) -> usize {
+    ((address >> PLACED_SHARD_SHIFT) as usize) & PLACED_SHARD_MASK
+}
+
+#[inline]
+fn placed_shard(address: u64) -> &'static RwLock<PlacedTable> {
+    &PLACED_SHARDS[placed_shard_idx(address)]
+}
+
+fn placed_shard_mask_for_range(at: u64, len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let end = at.saturating_add(len).saturating_sub(1);
+    let first_page = at >> PLACED_SHARD_SHIFT;
+    let last_page = end >> PLACED_SHARD_SHIFT;
+    let span = last_page.saturating_sub(first_page);
+    if span >= (PLACED_SHARD_COUNT as u64 - 1) {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    for p in first_page..=last_page {
+        mask |= 1u64 << ((p as usize) & PLACED_SHARD_MASK);
+    }
+    mask
+}
 
 fn placed_at(address: u64) -> Vec<Arc<Placed>> {
-    let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let map = placed_shard(address).read().unwrap_or_else(|e| e.into_inner());
     map.get(&address).map_or_else(Vec::new, |v| v.values().cloned().collect())
 }
 
@@ -3480,9 +3517,25 @@ impl PlacedEvicted {
         if ranges.is_empty() || !self.enabled {
             return;
         }
-        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let mut mask = 0u64;
         for &(at, len) in ranges {
-            self.take_from(&mut map, at, len);
+            mask |= placed_shard_mask_for_range(at, len);
+            if mask == u64::MAX {
+                break;
+            }
+        }
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let mut map = PLACED_SHARDS[idx].write().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                continue;
+            }
+            for &(at, len) in ranges {
+                if (placed_shard_mask_for_range(at, len) & (1u64 << idx)) != 0 {
+                    self.take_from(&mut map, at, len);
+                }
+            }
         }
     }
 
@@ -3637,11 +3690,12 @@ fn texture_at_table_with(
     desc: &[u32; 14],
     mut make: impl FnMut() -> Option<This>,
 ) -> Option<Arc<Placed>> {
+    let shard = placed_shard(address);
     for _ in 0..3 {
-        let found = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner())
+        let found = shard.read().unwrap_or_else(|e| e.into_inner())
             .get(&address).and_then(|entries| entries.get(desc)).cloned();
         let entry = found.unwrap_or_else(|| {
-            let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
             map.entry(address).or_default().entry(*desc).or_default().clone()
         });
         let initialized = entry.initialize(address, &mut make);
@@ -3654,7 +3708,7 @@ fn texture_at_table_with(
             return Some(entry);
         }
         // Refusal is retryable. Never remove a newer mapping of the same key.
-        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entries) = map.get_mut(&address)
             && entries.get(desc).is_some_and(|current| Arc::ptr_eq(current, &entry))
         {
@@ -4040,7 +4094,7 @@ pub(crate) mod placed_unmap_tests {
         let mut target = DESC;
         target[12] = 1;
         let old = Arc::new(Placed::default());
-        PLACED_TEXTURES.write().unwrap().entry(at).or_default().insert(target, old.clone());
+        placed_shard(at).write().unwrap().entry(at).or_default().insert(target, old.clone());
         cleanup(at);
         let fresh = texture_at_table(at, &target).unwrap();
         assert!(!old.initialize(at, || panic!("evicted entry attempted creation")));
@@ -4057,7 +4111,7 @@ pub(crate) mod placed_unmap_tests {
         let mut target = DESC;
         target[12] = 1;
         let old = Arc::new(Placed::default());
-        PLACED_TEXTURES.write().unwrap().entry(at).or_default().insert(target, old.clone());
+        placed_shard(at).write().unwrap().entry(at).or_default().insert(target, old.clone());
         assert!(old.initialize(at, || {
             cleanup(at);
             let fresh = texture_at_table(at, &target).unwrap();

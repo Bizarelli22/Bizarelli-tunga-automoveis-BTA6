@@ -177,6 +177,7 @@ impl<T> std::ops::Deref for Apart<T> {
 struct Heap {
     /// Held for its slots.
     _heap: ID3D12DescriptorHeap,
+    shadow: super::host::ViewShadow,
     cpu: usize,
     step: usize,
     /// The heap's slot of staging slot 0 (the region's first slot in the
@@ -220,9 +221,11 @@ pub(crate) fn use_region(
     base: u32,
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
+    shadow: &super::host::ViewShadow,
 ) {
     let made = REGION.set(Heap {
         _heap: heap.clone(),
+        shadow: shadow.clone(),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
@@ -995,8 +998,12 @@ impl Drop for Kept {
         if self.staged.resource.is_some()
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
-            super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
+            let index = heap.base + self.staged.slot;
+            let src = heap.shadow.at(index);
+            let shape = super::host::null_for(&self.view, src);
+            super::host::publish_view_descriptor(cpu(heap, self.staged.slot), src);
+            super::host::write_shift(heap.shifts.as_deref(), index, 0);
+            super::host::write_slot_shape(heap.shifts.as_deref(), index, shape);
         }
     }
 }
@@ -1982,7 +1989,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         count(N::Direct);
         return Err(Got::Direct(view));
     };
-    let at = cpu(heap, slot);
+    let index = heap.base + slot;
+    let at = heap.shadow.at(index);
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
@@ -1998,19 +2006,23 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // the heap's table of shifts, and for buffer views the already-resolved
     // host copy (avoids a duplicate `shadow::found` table lookup).
     let (resource, resolved) = match super::host::make_resolved(&view, at, if buffer { range } else { None }) {
-        Some((resource, shift, resolved)) => {
-            super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+        Some((resource, shift, shape, resolved)) => {
+            super::host::publish_view_descriptor(cpu(heap, slot), at);
+            super::host::write_shift(heap.shifts.as_deref(), index, shift);
+            super::host::write_slot_shape(heap.shifts.as_deref(), index, shape);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
-                crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
+                crate::host::shown_after_let_go(resource, index, "a staged view");
             }
             (resource, resolved)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
-            super::host::null_for(&view, at);
-            super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+            let shape = super::host::null_for(&view, at);
+            super::host::publish_view_descriptor(cpu(heap, slot), at);
+            super::host::write_shift(heap.shifts.as_deref(), index, 0);
+            super::host::write_slot_shape(heap.shifts.as_deref(), index, shape);
             (None, None)
         }
         None => {
@@ -2230,12 +2242,16 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift, resolved)) = super::host::make_resolved(&view, cpu(heap, slot), Some(range)) else {
+        let index = heap.base + slot;
+        let at = heap.shadow.at(index);
+        let Some((resource, shift, shape, resolved)) = super::host::make_resolved(&view, at, Some(range)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
-        super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+        super::host::publish_view_descriptor(cpu(heap, slot), at);
+        super::host::write_shift(heap.shifts.as_deref(), index, shift);
+        super::host::write_slot_shape(heap.shifts.as_deref(), index, shape);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");

@@ -1666,7 +1666,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             } else {
                 list.note_gpu_barrier_work();
             }
-            list.bump_indirect_epoch();
+            if !read.kept.is_empty() || read.orders_indirect {
+                list.bump_indirect_epoch();
+            }
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);

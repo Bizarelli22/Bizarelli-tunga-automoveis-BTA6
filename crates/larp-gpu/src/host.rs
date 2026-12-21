@@ -699,6 +699,7 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    trim_idle_bind_spares();
     crate::allocators::trim_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -2983,8 +2984,10 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them.
-const SPARE_MOST: u64 = 128 << 20;
+/// The most bytes of chunks kept while no list holds them (halved on <=8 GB
+/// GPUs so promoted CBV/table scratch never hoards 128 MiB of GPU_UPLOAD VRAM).
+const SPARE_MOST: u64 = 64 << 20;
+const SPARE_MOST_TIGHT: u64 = 32 << 20;
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3064,6 +3067,7 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 const CARD_CONSTANT_FIRST: u64 = 256 << 10;
 const CARD_CONSTANT_LIMIT: u64 = 1 << 20;
 const CARD_CONSTANT_SPARE_MOST: u64 = 32 << 20;
+const CARD_CONSTANT_SPARE_MOST_TIGHT: u64 = 16 << 20;
 static CARD_CONSTANT_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
 
 #[derive(Default)]
@@ -3105,11 +3109,16 @@ impl CardConstants {
     }
 
     fn recycle(self) {
+        let cap = if crate::cardmem::tight_budget() {
+            CARD_CONSTANT_SPARE_MOST_TIGHT
+        } else {
+            CARD_CONSTANT_SPARE_MOST
+        };
         for (buffer, size) in self.slabs {
             let excess = CARD_CONSTANT_SPARE
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .give(buffer, size, CARD_CONSTANT_SPARE_MOST);
+                .give(buffer, size, cap);
             drop(excess);
         }
     }
@@ -3150,11 +3159,16 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let cap = if crate::cardmem::tight_budget() {
+        SPARE_MOST_TIGHT
+    } else {
+        SPARE_MOST
+    };
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, cap) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -3169,6 +3183,57 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// Releases oldest idle `Pool::Bind` scratch chunks and `CardConstants` slabs
+/// when VRAM is near/over target so transient bursts (loading / biome hops) do
+/// not stay pinned in `Pool::Bind` on 8 GB GPUs.
+fn trim_idle_bind_spares() {
+    let tight = crate::cardmem::tight_budget();
+    let pressure = crate::cardmem::is_draining() || !crate::cardmem::may_grow(0);
+    if !tight && !pressure {
+        return;
+    }
+    let scratch_floor = if tight && pressure {
+        16 << 20
+    } else if tight {
+        SPARE_MOST_TIGHT
+    } else {
+        32 << 20
+    };
+    let mut freed_chunks = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        // `Spare::take` pops from the back (MRU); drain oldest idle chunks from the front.
+        while spare.bytes > scratch_floor && !spare.kept.is_empty() {
+            let (chunk, size) = spare.kept.remove(0);
+            spare.bytes -= size;
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+            freed_chunks.push(chunk);
+        }
+    }
+    drop(freed_chunks);
+
+    let const_floor = if tight && pressure {
+        8 << 20
+    } else if tight {
+        CARD_CONSTANT_SPARE_MOST_TIGHT
+    } else {
+        16 << 20
+    };
+    let mut freed_consts = Vec::new();
+    {
+        let mut spare = CARD_CONSTANT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.bytes > const_floor && !spare.kept.is_empty() {
+            let (buf, size) = spare.kept.remove(0);
+            spare.bytes -= size;
+            freed_consts.push(buf);
+        }
+    }
+    drop(freed_consts);
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -12469,6 +12534,123 @@ impl HostList {
             Some((buffer.clone(), at))
         }
     }
+
+    /// Copies `copy_len` bytes from `shadow` at `address` into a private
+    /// `CardConstants` slab of `need` bytes (`need <= 65536`), zero-padding
+    /// the tail `need - copy_len` bytes on the GPU so an unbounded promoted
+    /// root SRV never reads stale tail bytes.
+    pub(crate) fn card_srv_padded(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        copy_len: u64,
+        need: u64,
+    ) -> Option<u64> {
+        let host = host()?;
+        if need == 0 || need > 0x1_0000 || copy_len > need {
+            return None;
+        }
+        let offset = if copy_len > 0 {
+            let off = shadow.offset_in(address)?;
+            if shadow.left(address) < copy_len {
+                return None;
+            }
+            off
+        } else {
+            0
+        };
+        let pad_len = need - copy_len;
+        let zeros_src = if pad_len > 0 {
+            Some(zeros_copy_source(host)?)
+        } else {
+            None
+        };
+        let room = need.next_multiple_of(256);
+        self.mark_dirty(DIRTY_CARD_CONSTANTS | DIRTY_CARD_READS);
+        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        let (buffer, at) = c.reserve(host, room)?;
+        let constants = if self.compute {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
+        self.note_gpu_work();
+        // SAFETY: an open list; all buffer ranges verified above.
+        unsafe {
+            if at != 0 {
+                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            if copy_len > 0 {
+                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+                self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, copy_len);
+                self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    std::ptr::from_ref(shadow) as usize,
+                    address as usize,
+                    (address + copy_len) as usize,
+                ));
+            }
+            if let Some(zeros) = zeros_src {
+                self.list.CopyBufferRegion(buffer, at + copy_len, &zeros, 0, pad_len);
+            }
+            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            Some(buffer.GetGPUVirtualAddress() + at)
+        }
+    }
+}
+
+/// Shared 64 KiB zero-filled upload buffer used as the GPU copy source for
+/// zero-padding truncated promoted root SRVs (`HostList::card_srv_padded`).
+fn zeros_copy_source(host: &Host) -> Option<ID3D12Resource> {
+    use std::sync::OnceLock;
+    static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 0x1_0000,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut resource: Option<ID3D12Resource> = None;
+            // SAFETY: valid upload buffer description; mapped once and zeroed.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut resource,
+                    )
+                    .ok()?;
+                let resource = resource?;
+                let mut mapped = std::ptr::null_mut();
+                let empty = D3D12_RANGE { Begin: 0, End: 0 };
+                resource.Map(0, Some(&empty), Some(&mut mapped)).ok()?;
+                std::ptr::write_bytes(mapped.cast::<u8>(), 0, 0x1_0000);
+                resource.Unmap(0, None);
+                Some(resource)
+            }
+        })
+        .clone()
+}
+
+impl HostList {
 
     /// [`copy_late`], at a title buffer copy the submission's plan takes to
     /// the card: both copies' ranges brought up to date, the destination's

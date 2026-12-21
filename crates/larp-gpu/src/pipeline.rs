@@ -69,6 +69,9 @@ pub(crate) struct Shader {
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement.
     unreplaced: OnceLock<Option<Translated>>,
+    /// Unpromoted (`lean`) translations `[base, quad]`, made only for the
+    /// sun-tile guard or root-signature budget fallback.
+    unpromoted: [OnceLock<Option<Translated>>; 2],
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// Draws the title's shadows, by its program's name (`crate::cullfirst::shadow_container`).
@@ -113,15 +116,20 @@ fn shed_dxil_enabled() -> bool {
 }
 /// Reloads translated DXIL from the on-disk shader cache for `container`.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    let reloaded = if quad {
-        crate::shader_cache::host_shader_quad_masked(container)
-    } else {
-        crate::shader_cache::host_shader(container)
+    reload_dxil_variant(container, quad, false)
+}
+
+fn reload_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option<Arc<[u8]>> {
+    let reloaded = match (quad, unpromoted) {
+        (true, true) => crate::shader_cache::host_shader_quad_unpromoted(container),
+        (false, true) => crate::shader_cache::host_shader_unpromoted(container),
+        (true, false) => crate::shader_cache::host_shader_quad_masked(container),
+        (false, false) => crate::shader_cache::host_shader(container),
     };
     match reloaded {
         Ok(host) => Some(Arc::from(host.dxil)),
         Err(e) => {
-            tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
+            tracing::warn!(error = %e, quad, unpromoted, "shader: shed DXIL could not be reloaded from shader cache");
             None
         }
     }
@@ -175,6 +183,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
+                unpromoted: [OnceLock::new(), OnceLock::new()],
                 quad: OnceLock::new(),
                 shadow: crate::cullfirst::shadow_container(bytes),
             })
@@ -242,6 +251,21 @@ impl Shader {
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
         self.dxil_bytes_with(quad, fallback, &reload_dxil)
     }
+    /// Like [`Self::dxil_bytes`], also selecting the unpromoted (`lean`)
+    /// translation when `lean` is true.
+    pub(crate) fn dxil_bytes_for(&self, quad: bool, fallback: bool, lean: bool) -> Option<Arc<[u8]>> {
+        if !lean {
+            return self.dxil_bytes(quad, fallback);
+        }
+        let t = self.unpromoted_translated(quad)?;
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        if t.replaced || self.container.is_empty() {
+            return None;
+        }
+        reload_dxil_variant(&self.container, quad, true)
+    }
     fn dxil_bytes_with(&self, quad: bool, fallback: bool, reload: &dyn Fn(&[u8], bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
         let t = if quad { self.quad_translated()? } else if fallback && self.translated().is_some_and(|t| t.replaced) { self.unreplaced_translated()? } else { self.translated()? };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -289,8 +313,13 @@ impl Shader {
             &self.translated,
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
+                // Hand-written shader replacements (including promoted-sidecar compute
+                // shaders) expect the full unpromoted user_data / table layout before
+                // `shader_replace::apply` overlays their declared sidecar bindings.
+                let unpromoted = crate::shader_replace::has(&self.hash, self.stage)
+                    && !crate::shader_cache::postfx_strips(&self.container).any();
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                let mut done = translate(&self.container, false, unpromoted, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -439,7 +468,7 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, false, false, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -449,6 +478,55 @@ impl Shader {
                         hash = %self.hash,
                         error = %e,
                         "shader: unreplaced fallback does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// Translation with promoted bindings disabled and no replacement,
+    /// used by the sun-tile compute guard and root-signature budget retries.
+    #[inline(always)]
+    pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
+        let cell = &self.unpromoted[usize::from(quad)];
+        if let Some(t) = cell.get() {
+            return t.as_ref();
+        }
+        self.unpromoted_translated_slow(quad)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unpromoted_translated_slow(&self, quad: bool) -> Option<&Translated> {
+        timed(&self.unpromoted[usize::from(quad)], || {
+            if self.container.is_empty() {
+                return None;
+            }
+            if quad && self.stage != "pixel" {
+                return None;
+            }
+            let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
+            let zone = larp_tracy::zone!(
+                "shader translation (unpromoted fallback)",
+                "{} {}",
+                self.stage,
+                self.hash
+            );
+            let done = translate(&self.container, quad, true, spill_cell);
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.store_dxil();
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        quad,
+                        error = %e,
+                        "shader: unpromoted fallback does not translate"
                     );
                     None
                 }
@@ -488,7 +566,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                let done = translate(&self.container, true, false, None);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -613,6 +691,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         builder_spilled: OnceLock::new(),
         translated,
         unreplaced: OnceLock::new(),
+        unpromoted: [OnceLock::new(), OnceLock::new()],
         quad: OnceLock::new(),
         shadow: first.shadow,
     }))
@@ -640,10 +719,12 @@ fn untranslated(
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
+/// (`larp_shader::emit::translate_quad_masked`). With `unpromoted`, promoted
+/// bindings are disabled.
 fn translate(
     container: &[u8],
     quad_masked: bool,
+    unpromoted: bool,
     builder_spilled: Option<&OnceLock<bool>>,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
@@ -657,10 +738,11 @@ fn translate(
     if let Some(cell) = builder_spilled {
         let _ = cell.set(programs.iter().any(larp_shader::spill::is_spilled));
     }
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match (quad_masked, unpromoted) {
+        (true, true) => crate::shader_cache::host_shader_quad_unpromoted(container)?,
+        (false, true) => crate::shader_cache::host_shader_unpromoted(container)?,
+        (true, false) => crate::shader_cache::host_shader_quad_masked(container)?,
+        (false, false) => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }
@@ -1329,7 +1411,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock, shadow: false }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), unpromoted: [OnceLock::new(), OnceLock::new()], quad: quad_lock, shadow: false }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

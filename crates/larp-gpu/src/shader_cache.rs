@@ -247,6 +247,25 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// Unpromoted translation of a console shader container (used for the sun-tile
+/// compute guard and root-signature budget fallbacks).
+pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, "shader-replace-base.dxil", translate)
+}
+
+/// Unpromoted quad mask variant of a pixel program's translation.
+pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate_quad_masked(c))
+            .map_err(|e| e.to_string())
+    };
+    translation(container, "shader-quad-mask-lean.dxil", translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
@@ -494,6 +513,7 @@ fn cached(
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC_V2: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -529,9 +549,20 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
-/// Little-endian words and length-prefixed lists.
+/// Little-endian words and length-prefixed lists. Writes `VSH1` when no
+/// promoted bindings are present (preserving full backwards compatibility
+/// with existing shader caches) and `VSH2` when any promoted binding metadata
+/// is populated.
 fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let has_promoted = !s.promoted_cbvs.is_empty()
+        || !s.promoted_srvs.is_empty()
+        || !s.promoted_table_srvs.is_empty()
+        || s.promoted_bundle != 0
+        || !s.promoted_samplers.is_empty()
+        || !s.promoted_table_uavs.is_empty()
+        || s.packed_shifts
+        || s.raw_uav_shift_base != 0;
+    let mut out = if has_promoted { MAGIC_V2.to_vec() } else { MAGIC.to_vec() };
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -604,6 +635,45 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    if has_promoted {
+        word(&mut out, s.promoted_cbvs.len() as u32);
+        for &(b_reg, slot, entry) in &s.promoted_cbvs {
+            word(&mut out, u32::from(b_reg));
+            word(&mut out, u32::from(slot));
+            word(&mut out, entry);
+        }
+        word(&mut out, s.promoted_srvs.len() as u32);
+        for &(t_reg, slot, entry, max_bytes) in &s.promoted_srvs {
+            word(&mut out, u32::from(t_reg));
+            word(&mut out, u32::from(slot));
+            word(&mut out, entry);
+            word(&mut out, max_bytes);
+        }
+        word(&mut out, s.promoted_table_srvs.len() as u32);
+        for &(t_reg, slot, entry, shape) in &s.promoted_table_srvs {
+            word(&mut out, u32::from(t_reg));
+            word(&mut out, u32::from(slot));
+            word(&mut out, entry);
+            word(&mut out, u32::from(shape));
+        }
+        word(&mut out, u32::from(s.promoted_bundle));
+        word(&mut out, s.promoted_samplers.len() as u32);
+        for &(s_reg, slot, first, count) in &s.promoted_samplers {
+            word(&mut out, u32::from(s_reg));
+            word(&mut out, u32::from(slot));
+            word(&mut out, first);
+            word(&mut out, u32::from(count));
+        }
+        word(&mut out, s.promoted_table_uavs.len() as u32);
+        for &(u_reg, slot, entry, shape) in &s.promoted_table_uavs {
+            word(&mut out, u32::from(u_reg));
+            word(&mut out, u32::from(slot));
+            word(&mut out, entry);
+            word(&mut out, u32::from(shape));
+        }
+        word(&mut out, u32::from(s.packed_shifts));
+        word(&mut out, u32::from(s.raw_uav_shift_base));
+    }
     out
 }
 
@@ -624,9 +694,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
     }
     let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
+    let magic = r.take(4)?;
+    let v2 = if magic == MAGIC_V2 {
+        true
+    } else if magic == MAGIC {
+        false
+    } else {
         return None;
-    }
+    };
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
     let n = r.word()? as usize;
@@ -689,6 +764,81 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let (
+        promoted_cbvs,
+        promoted_srvs,
+        promoted_table_srvs,
+        promoted_bundle,
+        promoted_samplers,
+        promoted_table_uavs,
+        packed_shifts,
+        raw_uav_shift_base,
+    ) = if v2 {
+        let n = r.word()? as usize;
+        let mut promoted_cbvs = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            promoted_cbvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+            ));
+        }
+        let n = r.word()? as usize;
+        let mut promoted_srvs = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            promoted_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+                r.word()?,
+            ));
+        }
+        let n = r.word()? as usize;
+        let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            promoted_table_srvs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+                u8::try_from(r.word()?).ok()?,
+            ));
+        }
+        let promoted_bundle = u8::try_from(r.word()?).ok()?;
+        let n = r.word()? as usize;
+        let mut promoted_samplers = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            promoted_samplers.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+                u8::try_from(r.word()?).ok()?,
+            ));
+        }
+        let n = r.word()? as usize;
+        let mut promoted_table_uavs = Vec::with_capacity(n.min(64));
+        for _ in 0..n {
+            promoted_table_uavs.push((
+                u8::try_from(r.word()?).ok()?,
+                u8::try_from(r.word()?).ok()?,
+                r.word()?,
+                u8::try_from(r.word()?).ok()?,
+            ));
+        }
+        let packed_shifts = r.word()? != 0;
+        let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
+        (
+            promoted_cbvs,
+            promoted_srvs,
+            promoted_table_srvs,
+            promoted_bundle,
+            promoted_samplers,
+            promoted_table_uavs,
+            packed_shifts,
+            raw_uav_shift_base,
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), 0, Vec::new(), Vec::new(), false, 0)
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -704,20 +854,75 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
-        promoted_cbvs: Vec::new(),
-        promoted_srvs: Vec::new(),
-        promoted_table_srvs: Vec::new(),
-        promoted_bundle: 0,
-        promoted_samplers: Vec::new(),
-        promoted_table_uavs: Vec::new(),
-        raw_uav_shift_base: 0,
-        packed_shifts: false,
+        promoted_cbvs,
+        promoted_srvs,
+        promoted_table_srvs,
+        promoted_bundle,
+        promoted_samplers,
+        promoted_table_uavs,
+        raw_uav_shift_base,
+        packed_shifts,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_cache_vsh1_and_vsh2_promoted_roundtrip() {
+        let base = HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2, 3, 4],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![0],
+            root_srvs: vec![1],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        };
+        let b1 = encode(&base);
+        assert_eq!(&b1[..4], MAGIC);
+        let d1 = decode(&b1).expect("VSH1 decode");
+        assert!(d1.promoted_cbvs.is_empty() && !d1.packed_shifts);
+
+        let promoted = HostShader {
+            promoted_cbvs: vec![(128, 0, 2)],
+            promoted_srvs: vec![(128, 0, 5, 4096)],
+            promoted_table_srvs: vec![(0, 1, 3, 2)],
+            promoted_bundle: 1,
+            promoted_samplers: vec![(0, 2, 4, 2)],
+            promoted_table_uavs: vec![(0, 1, 16, 2)],
+            raw_uav_shift_base: 4,
+            packed_shifts: true,
+            ..base
+        };
+        let b2 = encode(&promoted);
+        assert_eq!(&b2[..4], MAGIC_V2);
+        let d2 = decode(&b2).expect("VSH2 decode");
+        assert_eq!(d2.promoted_cbvs, vec![(128, 0, 2)]);
+        assert_eq!(d2.promoted_srvs, vec![(128, 0, 5, 4096)]);
+        assert_eq!(d2.promoted_table_srvs, vec![(0, 1, 3, 2)]);
+        assert_eq!(d2.promoted_bundle, 1);
+        assert_eq!(d2.promoted_samplers, vec![(0, 2, 4, 2)]);
+        assert_eq!(d2.promoted_table_uavs, vec![(0, 1, 16, 2)]);
+        assert_eq!(d2.raw_uav_shift_base, 4);
+        assert!(d2.packed_shifts);
+    }
 
     #[test]
     fn only_a_stripped_program_gets_a_key_of_its_own() {
