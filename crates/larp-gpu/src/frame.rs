@@ -10,16 +10,20 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+mod framepace;
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// Only this event is the blocking flip before Present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -28,6 +32,96 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
 /// frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Final spin when reusing a Windows high-resolution waitable timer (`600 us`).
+const TIMER_MARGIN: Duration = Duration::from_micros(600);
+
+#[cfg(any(windows, test))]
+fn timer_request(coarse: Duration) -> Option<(i64, u32)> {
+    let ticks = i64::try_from(coarse.as_nanos().div_ceil(100)).ok()?;
+    let timeout = u32::try_from(coarse.as_millis()).ok()?.checked_add(50)?;
+    (ticks != 0 && timeout != u32::MAX).then_some((-ticks, timeout))
+}
+
+#[cfg(windows)]
+mod waitable {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+        SYNCHRONIZATION_SYNCHRONIZE, SetWaitableTimer, TIMER_MODIFY_STATE, WaitForSingleObject,
+    };
+
+    thread_local! {
+        static TIMER: Option<OwnedHandle> = open();
+    }
+
+    pub(super) fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let on = !matches!(
+                std::env::var("LARP_FRAME_WAITABLE_TIMER").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "false" | "OFF" | "FALSE")
+            );
+            if on {
+                tracing::info!(
+                    spin_us = TIMER_MARGIN.as_micros() as u64,
+                    "frame pacing: per-thread high-res waitable timers enabled (LARP_FRAME_WAITABLE_TIMER)"
+                );
+            }
+            on
+        })
+    }
+
+    fn open() -> Option<OwnedHandle> {
+        // SAFETY: unnamed, auto-reset high-resolution waitable timer.
+        let raw = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: unique owner, closed at TLS teardown.
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    pub(super) fn sleep_until(wake: Instant) -> bool {
+        let result = TIMER
+            .try_with(|timer| {
+                let Some(timer) = timer else {
+                    return WAIT_FAILED;
+                };
+                let coarse = wake.saturating_duration_since(Instant::now());
+                if coarse.is_zero() {
+                    return WAIT_OBJECT_0;
+                }
+                let Some((due, timeout)) = timer_request(coarse) else {
+                    return WAIT_FAILED;
+                };
+                let handle = timer.as_raw_handle();
+                // SAFETY: private thread-local handle; kernel copies `due` synchronously.
+                unsafe {
+                    if SetWaitableTimer(handle, &due, 0, None, std::ptr::null(), 0) == 0 {
+                        return WAIT_FAILED;
+                    }
+                    WaitForSingleObject(handle, timeout)
+                }
+            })
+            .unwrap_or(WAIT_FAILED);
+        if result == WAIT_TIMEOUT {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                tracing::warn!("frame pacing: waitable timer timed out, using fallback wait")
+            });
+        }
+        result == WAIT_OBJECT_0
+    }
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -42,8 +136,7 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     }
 }
 
-/// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
-/// `wait` is zero.
+/// Hybrid high-resolution waitable timer (or coarse sleep fallback) + spin tail.
 fn sleep_then_spin(wait: Duration) {
     if wait.is_zero() {
         return;
@@ -51,6 +144,23 @@ fn sleep_then_spin(wait: Duration) {
     let Some(deadline) = Instant::now().checked_add(wait) else {
         return;
     };
+    #[cfg(windows)]
+    {
+        if waitable::enabled() && wait > TIMER_MARGIN {
+            let wake = deadline - TIMER_MARGIN;
+            if !waitable::sleep_until(wake) {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let (coarse, _) = sleep_spin_split(rem);
+                if !coarse.is_zero() {
+                    std::thread::sleep(coarse);
+                }
+            }
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+            return;
+        }
+    }
     let (coarse, _) = sleep_spin_split(wait);
     if !coarse.is_zero() {
         std::thread::sleep(coarse);
@@ -58,6 +168,21 @@ fn sleep_then_spin(wait: Duration) {
     while Instant::now() < deadline {
         std::hint::spin_loop();
     }
+}
+
+static PACER: Mutex<Option<framepace::Pacer>> = Mutex::new(None);
+
+/// Turn adaptive blocking-flip pacing on or off live (`LARP_FRAME_PACING`).
+pub fn set_frame_pacing(on: bool) {
+    framepace::set(on);
+    if !on {
+        *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Whether adaptive blocking-flip pacing is currently enabled.
+pub fn frame_pacing() -> bool {
+    framepace::enabled()
 }
 
 struct Clock {
@@ -128,6 +253,7 @@ fn set_clock_interval(interval: Duration) {
         interval,
         first,
     });
+    *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn effective_interval_us(asked_us: u32) -> Duration {
@@ -254,6 +380,25 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    // Smooth Frame Pacing (#2566, LARP_FRAME_PACING): adaptive blocking-flip
+    // hold when GPU/CPU-bound below the title's cap; automatically suspends
+    // while DLSS/FSR/XeSS Frame Generation is active.
+    let adaptive_flip = kind == FLIP
+        && limit >= interval
+        && framepace::enabled()
+        && crate::dlssfg::running().is_none();
+    let mut sampled_flip = false;
+    if adaptive_flip {
+        let interval_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
+        let mut guard = PACER.lock().unwrap_or_else(|e| e.into_inner());
+        let pacer = guard.get_or_insert_with(framepace::Pacer::default);
+        if let Some(hold) = pacer.arrived(Instant::now(), interval_us) {
+            wait = wait.max(hold);
+        }
+        sampled_flip = true;
+    } else if kind == FLIP && crate::dlssfg::running().is_some() {
+        *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -262,6 +407,11 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         sleep_then_spin(wait);
+        if sampled_flip {
+            if let Some(pacer) = PACER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                pacer.released(Instant::now());
+            }
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             let mut last = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());

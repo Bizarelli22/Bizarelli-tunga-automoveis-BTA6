@@ -59,6 +59,7 @@ import type {
   LiveTelemetry,
   LogFilter,
   LogLine,
+  ModEntry,
   Package,
   PathCheckState,
   Paths,
@@ -76,6 +77,7 @@ import type {
   Tab,
   UpdateInfo,
   UpdateProgress,
+  UpdateTarget,
   Values,
 } from './types'
 import './theme.css'
@@ -84,10 +86,12 @@ import './shell.css'
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
-  { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
+  { id: 'Saves', label: 'Saves', icon: icons.folder },
+  { id: 'Mods', label: 'Mods', icon: icons.spark },
+  { id: 'Setup', label: 'System', icon: icons.setup },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
-  { id: 'Console', label: 'Console', icon: icons.console },
+  { id: 'Console', label: 'Logs', icon: icons.console },
 ]
 
 const TITLE_CASE: Values = {
@@ -132,6 +136,8 @@ let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
 let starting = false
 let stopping = false
+let modsList: ModEntry[] = []
+let modsLoading = false
 let runtimeBusy = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
@@ -140,6 +146,7 @@ let updateChecking = false
 let updateInstalling = false
 let updateProgress: UpdateProgress | undefined
 let updateDismissed = false
+let updatePanelPinned = false
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
@@ -245,20 +252,74 @@ function compactGpuName(gpu: string | null | undefined): string {
     .trim()
 }
 
-/** What "Install All Missing" fetches (runtimes.rs install(): keep the two in step). DLSS, Streamline,
- *  MFG-Unlocker and XeSS are optional single installs on vodka-rdna. */
+/** What "Install All Missing" fetches (runtimes.rs install(): keep the two in step). */
 const CORE_RUNTIME_IDS = new Set(['shaders', 'agility', 'sdl', 'fsr'])
 function coreRuntimes(): Package[] {
-  return packages.filter(p => CORE_RUNTIME_IDS.has(p.id))
+  const tailored = packages.filter(p => p.tier === 'required' || p.tier === 'recommended')
+  return tailored.length ? tailored : packages.filter(p => CORE_RUNTIME_IDS.has(p.id))
+}
+
+function tierBadgeLabel(tier: Package['tier']): string {
+  switch (tier) {
+    case 'required':
+      return 'Obrigatório'
+    case 'recommended':
+      return 'Recomendado p/ sua GPU'
+    case 'not_needed':
+      return 'Outra GPU (Opcional)'
+    default:
+      return 'Opcional'
+  }
+}
+
+function shortHash(sha?: string | null): string {
+  return sha ? sha.slice(0, 8) : '—'
 }
 
 function isNvidiaGpu(): boolean {
-  // vodka-rdna: a card that could not be read counts as AMD's.
+  // Default to non-NVIDIA when the GPU could not be read so DLSS is never forced on AMD/Intel.
   return Boolean(hardware?.gpu && /nvidia|geforce|rtx|gtx/i.test(hardware.gpu))
 }
 
 function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
+}
+
+function vramGiB(): number {
+  return (hardware?.vramBytes ?? 0) / 2 ** 30
+}
+
+function upscalerOptions(): SegmentedOption[] {
+  if (isNvidiaGpu()) return segmentedTitleControls.upscaler
+  return segmentedTitleControls.upscaler.map(opt =>
+    opt.value === 'dlss'
+      ? { ...opt, disabled: true, title: 'Requer placa NVIDIA GeForce RTX — use FSR ou XeSS na sua GPU.' }
+      : opt,
+  )
+}
+
+function frameGeneratorOptions(): SegmentedOption[] {
+  if (isNvidiaGpu()) return segmentedTitleControls.frame_generator
+  return segmentedTitleControls.frame_generator.map(opt =>
+    opt.value === 'dlss'
+      ? { ...opt, disabled: true, title: 'DLSS Frame Generation requer NVIDIA RTX — use FSR ou XeSS.' }
+      : opt,
+  )
+}
+
+function consoleProfileOptions(): SegmentedOption[] {
+  const vram = vramGiB()
+  const lowVram = vram > 0 && vram < 10.5
+  return [
+    { value: 'series-s', label: 'Series S' },
+    {
+      value: 'series-x',
+      label: 'Series X',
+      title: lowVram
+        ? `Sua GPU possui ${vram.toFixed(1)} GB VRAM. Series X exige ≥ 11 GB e pode causar queda para ~8 FPS; prefira Series S.`
+        : 'Perfil completo Xbox Series X (recomendado para ≥ 12 GB VRAM).',
+    },
+  ]
 }
 
 function frameGenerationOptions(): SegmentedOption[] {
@@ -660,11 +721,12 @@ function ingestLogMetrics(line: LogLine): void {
  * ============================================================================ */
 
 function getPageTitleHtml(): string {
-  if (tab === 'Setup') return esc(t('PC Setup'))
+  if (tab === 'Setup') return esc(t('System'))
+  if (tab === 'Console') return esc(t('Logs'))
   if (tab !== 'Play') return esc(t(tab))
-  if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
+  if (process?.active && process.kind === 'play') return 'Playing <b>BTA6</b>'
   if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
-  if (!ready) return 'Set up <b>VODKA</b>'
+  if (!ready) return "Set up <b>Biza's Launcher</b>"
   return esc(t('Ready to play'))
 }
 
@@ -672,17 +734,21 @@ function getTopbarSubtitle(): string {
   switch (tab) {
     case 'Play':
       return ready
-        ? `VODKA v${boot?.appVersion ?? ''} · Quick settings save automatically and apply when the game starts.`
-        : 'Two steps: point VODKA at the game and at vodka.exe. Everything else is set up for you.'
+        ? `Biza's Launcher v${boot?.appVersion ?? ''} · Quick settings save automatically and apply when BTA6 starts.`
+        : "Launcher finds most things on its own. Choose your target folder and bta6.exe to play."
     case 'Setup':
       return 'Checks your PC for the usual causes of crashes and low FPS, and fixes them in one click.'
+    case 'Saves':
+      return 'Bring your story saves over safely. Existing BTA6 saves are backed up first, never deleted.'
+    case 'Mods':
+      return 'Manage Ultrawide 1:1, shader overrides and custom mods inside mods/.'
     case 'Settings':
-      return 'Synced with settings.ini and the launcher config. Changes save automatically and apply the next time the game starts.'
+      return 'Synced with settings.ini and the launcher config. Changes save automatically and apply next start.'
     case 'Runtimes': {
       const verified = packages.filter(p => p.status === 'Verified').length
       return runtimesChecked
         ? `${verified} / ${packages.length} verified · SHA-256`
-        : 'Signed runtimes & MFG-Unlocker'
+        : 'Official D3D12 Agility SDK, AMD FSR & NVIDIA DLSS runtimes'
     }
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
@@ -1066,7 +1132,7 @@ function renderFirstRunSetup(): string {
         <li class="setup-step ${step2Done ? 'done' : step1Done ? 'now' : ''}">
           <span class="step-num">${step2Done ? icons.check : '2'}</span>
           <div class="step-copy">
-            <strong>Locate vodka.exe</strong>
+            <strong>Locate bta6.exe</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
               step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? pathStates.larpExe.detail : 'Found automatically when placed beside the launcher',
             )}</small>
@@ -1118,7 +1184,7 @@ function renderMfgBannerOnPlay(): string {
         <div class="mfg-inline-actions">
           ${
             !usingDlssFg
-              ? `<button type="button" class="btn sm" data-action="apply-best-preset">Enable DLSS FG 2×</button>`
+              ? `<button type="button" class="btn sm" data-action="apply-rtx-fg-preset">Enable DLSS FG 2×</button>`
               : ''
           }
           <label class="switch" title="Toggle built-in MFG-Unlocker">
@@ -1194,17 +1260,16 @@ function renderQuickGraphicsInner(): string {
     <div class="quick-grid">
       ${row(
         'Console profile',
-        'Which Xbox the game runs as. Series S asks less of the GPU.',
-        renderSegmentedHtml('option', 'console', config.launch.console, [
-          { value: 'series-s', label: 'Series S' },
-          { value: 'series-x', label: 'Series X' },
-        ]),
+        vramGiB() > 0 && vramGiB() < 10.5
+          ? `Sua GPU tem ${vramGiB().toFixed(1)} GB VRAM — Series S evita vazamento de VRAM.`
+          : 'Which Xbox the game runs as. Series S asks less of the GPU.',
+        renderSegmentedHtml('option', 'console', config.launch.console, consoleProfileOptions()),
       )}
       ${row(t('Resolution'), t('Size of the game window.'), renderResolutionSelectHtml('quick-resolution'))}
       ${row(
         t('Upscaler'),
         t('Draws at a lower resolution and upscales the picture.'),
-        renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
+        renderSegmentedHtml('setting', 'upscaler', up, upscalerOptions()) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
       ${row(
@@ -1215,7 +1280,7 @@ function renderQuickGraphicsInner(): string {
             ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
             : 'Inserts generated frames between rendered ones.',
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
+          renderSegmentedHtml('setting', 'frame_generator', gen, frameGeneratorOptions(), fgOff),
       )}
       ${row(
         'FPS cap',
@@ -1318,9 +1383,14 @@ function renderPlay(): string {
       <section class="quick-card" aria-label="Quick graphics settings">
         <div class="section-head">
           <h2 class="section-title">Quick settings</h2>
-          <button type="button" class="link-btn" data-jump-settings="graphics">
-            <span>All settings</span>${icons.arrowRight}
-          </button>
+          <div class="quick-head-actions">
+            <button type="button" class="btn sm primary" data-action="apply-best-preset" title="Aplica perfil seguro otimizado para sua GPU e VRAM (FPS nativo, zero regressão)">
+              ${icons.spark}<span>Auto-Calibrar PC</span>
+            </button>
+            <button type="button" class="link-btn" data-jump-settings="graphics">
+              <span>All settings</span>${icons.arrowRight}
+            </button>
+          </div>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
       </section>
@@ -1354,7 +1424,14 @@ function renderTitleSettingRow(def: Definition): string {
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (!isRes && segmentedTitleControls[def.key]) {
-    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+    const segOptions =
+      def.key === 'frame_generation'
+        ? frameGenerationOptions()
+        : def.key === 'upscaler'
+          ? upscalerOptions()
+          : def.key === 'frame_generator'
+            ? frameGeneratorOptions()
+            : segmentedTitleControls[def.key]
     controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml(
@@ -1857,7 +1934,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <label class="setting-label" for="launcher-language">${esc(t('Launcher Language'))}</label>
             </div>
-            <p class="setting-desc">${esc(t('Changes the language of the VODKA launcher interface.'))}</p>
+            <p class="setting-desc">${esc(t("Changes the language of the Biza's Launcher interface."))}</p>
           </div>
           <div class="setting-control-cell wide">${langSelectHtml}</div>
         </div>
@@ -1875,7 +1952,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">${esc(t('Color Theme'))}</span>
             </div>
-            <p class="setting-desc">${esc(t('Applies to the VODKA launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Ember.'))}</p>
+            <p class="setting-desc">${esc(t("Applies to Biza's Launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Biza's Sovereign."))}</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -1998,7 +2075,7 @@ function renderKeybindsTab(): string {
     <div class="callout">
       <div class="callout-body">
         <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure GTA VI's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
+        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure the title's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
       </div>
     </div>
 
@@ -2097,7 +2174,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">Native PC Actions</span></div>
-            <p class="setting-desc">Hooks GTA VI's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection.</p>
+            <p class="setting-desc">Hooks the title's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection.</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
@@ -2229,7 +2306,7 @@ function drawSettingsTabContent(): void {
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
               </div>
-              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>vodka nvprofile</code> (may ask for admin rights).</p>
+              <p class="setting-desc">Applies NVIDIA driver profile tweaks via <code>bta6 nvprofile</code> (may ask for admin rights).</p>
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
@@ -2411,9 +2488,19 @@ function renderRuntimeBadgeHtml(status: string): string {
 
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const missingCount = coreRuntimes().filter(p => p.status === 'Missing').length
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  const needed = coreRuntimes()
+  const missingCount = needed.filter(p => p.status === 'Missing').length
+  const neededVerified = needed.filter(p => p.status === 'Verified').length
   const canInstallAll = missingCount > 0 && !!config.paths.larpExe
+
+  const gpuName = hardware?.gpu || 'GPU não detectada'
+  const vramGb = hardware?.vramBytes ? `${(hardware.vramBytes / (1024 ** 3)).toFixed(1)} GB VRAM` : ''
+  const ramGb = hardware?.ramBytes ? `${Math.round(hardware.ramBytes / (1024 ** 3))} GB RAM` : ''
+  const coresTxt = hardware?.logicalCores ? `${hardware.logicalCores} threads` : ''
+  const hwSpecs = [gpuName, vramGb, ramGb, coresTxt].filter(Boolean).join(' · ')
+  const recUpscaler = (hardware?.recommendedUpscaler || 'fsr').toUpperCase()
+  const recConsole = hardware?.recommendedConsole === 'series-x' ? 'Series X' : 'Series S'
+  const recStream = hardware?.recommendedStreamMb ?? 1800
 
   const listHtml = packages.length
     ? packages
@@ -2431,19 +2518,22 @@ function renderRuntimes(): string {
                 : status === 'Installed'
                   ? 'warn'
                   : 'hollow'
-          const missingNote = pkg.missing.length ? `Missing: ${pkg.missing.join(', ')}` : ''
+          const missingNote = pkg.missing.length && pkg.tier !== 'not_needed' ? `Missing: ${pkg.missing.join(', ')}` : ''
           const mismatchNote = pkg.mismatched.length ? `SHA-256 differs: ${pkg.mismatched.join(', ')}` : ''
+          const rowCls = pkg.tier === 'not_needed' ? 'runtime-row not-needed' : 'runtime-row'
+          const tierCls = `runtime-tier-pill tier-${pkg.tier}`
 
           return `
-            <article class="runtime-row">
+            <article class="${rowCls}">
               <div class="runtime-info">
                 <div class="runtime-title-line">
                   <span class="dot ${dotCls}" id="rt-dot-${esc(pkg.id)}"></span>
                   <h2 class="runtime-title">${esc(pkg.title)}</h2>
+                  <span class="${tierCls}" title="${esc(pkg.tierReason)}">${esc(tierBadgeLabel(pkg.tier))}</span>
                   ${highlight ? `<span class="runtime-tag">${esc(highlight)}</span>` : ''}
                   <span class="runtime-folder-tag">${esc(folderDisp)}</span>
                 </div>
-                <p class="runtime-detail">${esc(pkg.detail)}</p>
+                <p class="runtime-detail">${esc(pkg.detail)} <span class="runtime-tier-reason">— ${esc(pkg.tierReason)}</span></p>
                 ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
                 ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
               </div>
@@ -2451,7 +2541,7 @@ function renderRuntimes(): string {
                 <span class="verify-badge" id="badge-${esc(pkg.id)}" data-status="${esc(status)}">${renderRuntimeBadgeHtml(status)}</span>
                 ${
                   pkg.status !== 'Verified'
-                    ? `<button type="button" class="btn sm primary" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${installLabel}</span></button>`
+                    ? `<button type="button" class="btn sm ${pkg.tier === 'required' || pkg.tier === 'recommended' ? 'primary' : ''}" data-runtime="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}">${icons.download}<span>${installLabel}</span></button>`
                     : ''
                 }
                 <button type="button" class="btn sm" data-runtime="import" data-package="${esc(pkg.id)}" data-unavailable="${!config.paths.larpExe}" title="Import local verified files">
@@ -2473,21 +2563,29 @@ function renderRuntimes(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure vodka.exe first to inspect runtimes.'}</div>`
+    : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure bta6.exe first to inspect runtimes.'}</div>`
 
   return `
     <div class="runtimes-stack">
+      <section class="hw-profile-banner">
+        <div class="hw-profile-main">
+          <strong>Hardware Detectado:</strong> ${esc(hwSpecs)}
+        </div>
+        <div class="hw-profile-rec">
+          Perfil ideal sugerido: <strong>${esc(recConsole)}</strong> · Upscaler <strong>${esc(recUpscaler)}</strong> · Stream Budget <strong>${recStream} MB</strong> (pré-requisitos filtrados automaticamente para sua GPU)
+        </div>
+      </section>
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">Verified Runtimes &amp; MFG-Unlocker</span>
+            <span class="card-title">Runtimes &amp; Pré-requisitos</span>
             <span class="readiness-pill">
-              <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${verifiedCount}/${packages.length || 8} Verified</span>
+              <span class="dot ${neededVerified === needed.length && needed.length > 0 ? 'ok' : 'warn'}"></span>
+              <span>${neededVerified}/${needed.length || 3} Essenciais p/ sua GPU</span>
             </span>
           </div>
           <div class="runtimes-dir">
-            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure vodka.exe to set runtime directory')}</span>
+            <span class="runtimes-dir-text" title="${esc(root || 'Not configured')}">${esc(root || 'Configure bta6.exe to set runtime directory')}</span>
             ${root ? `<button type="button" class="btn sm icon-only ghost" data-action="copy-runtime-dir" title="Copy runtime folder path" aria-label="Copy runtime folder path">${icons.copy}</button>` : ''}
           </div>
         </div>
@@ -2499,7 +2597,7 @@ function renderRuntimes(): string {
             ${icons.folder}<span>Open Folder</span>
           </button>
           <button type="button" class="btn primary" data-runtime="all" data-unavailable="${!canInstallAll}">
-            ${icons.download}<span>${missingCount > 0 ? `Install All Missing (${missingCount})` : 'All Runtimes Verified'}</span>
+            ${icons.download}<span>${missingCount > 0 ? `Instalar Essenciais (${missingCount})` : 'Tudo Pronto p/ sua GPU'}</span>
           </button>
         </div>
       </section>
@@ -2828,6 +2926,51 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
  * Main View Renderer
  * ============================================================================ */
 
+function renderMods(): string {
+  const rows = modsList.length
+    ? modsList
+        .map(
+          m => `
+        <div class="mod-card">
+          <div class="mod-card-meta">
+            <div class="mod-card-title">
+              <span>${esc(m.name)}</span>
+              <span class="mod-badge">${esc(m.kind)}</span>
+            </div>
+            <div class="mod-card-desc">${esc(m.description)}</div>
+          </div>
+          ${
+            m.builtin
+              ? `<span class="badge ${m.enabled ? 'ok' : ''}">${m.enabled ? 'Active' : 'Off'}</span>`
+              : `<button type="button" class="btn sm ${m.enabled ? 'primary' : ''}" data-action="mod-toggle" data-mod-id="${esc(m.id)}">${m.enabled ? 'Enabled' : 'Disabled'}</button>`
+          }
+        </div>`,
+        )
+        .join('')
+    : `<div class="empty-state">${modsLoading ? 'Scanning mods folder…' : 'No custom mods found yet. Drop mods into the mods/ folder.'}</div>`
+
+  return `
+    <div class="mods-head">
+      <button type="button" class="btn sm primary" data-action="mods-open-dir">${icons.folder}<span>Open Mods Folder</span></button>
+      <button type="button" class="btn sm" data-action="mods-refresh">Refresh</button>
+    </div>
+    <div class="mods-list">${rows}</div>
+  `
+}
+
+async function refreshMods(): Promise<void> {
+  modsLoading = true
+  if (tab === 'Mods') renderPane()
+  try {
+    modsList = await invoke<ModEntry[]>('list_mods', { config })
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    modsLoading = false
+    if (tab === 'Mods') renderPane()
+  }
+}
+
 function renderPane(): void {
   const canvas = el('canvas')
   const pane = el('pane')
@@ -2842,6 +2985,12 @@ function renderPane(): void {
       break
     case 'Setup':
       pane.innerHTML = renderSetup()
+      break
+    case 'Saves':
+      pane.innerHTML = renderSaves()
+      break
+    case 'Mods':
+      pane.innerHTML = renderMods()
       break
     case 'Settings':
       pane.innerHTML = renderSettings()
@@ -2950,12 +3099,17 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
   if (value === previous) return
   const input = el<HTMLInputElement>('path-' + key)
   try {
-    await invoke<void>('check_path', { key, path: value })
+    const resolved = await invoke<string>('check_path', { key, path: value })
+    const finalPath = key === 'gameDir' && resolved ? resolved : value
     if (key === 'dataDir') await flushSettingWrites()
-    if (key === 'mfgUnlocker') config.launch.mfgUnlocker = value
-    else config.paths[key] = value
-    if (input) input.value = input.title = value
-    setNotice()
+    if (key === 'mfgUnlocker') config.launch.mfgUnlocker = finalPath
+    else config.paths[key] = finalPath
+    if (input) input.value = input.title = finalPath
+    if (key === 'gameDir' && finalPath !== value) {
+      setNotice(`Pasta raiz do jogo detectada automaticamente em "${finalPath}".`)
+    } else {
+      setNotice()
+    }
     await saveConfig(key === 'mfgUnlocker' ? 'Custom MFG DLL' : pathFields.find(f => f.key === key)?.label)
 
     if (key === 'dataDir') {
@@ -3209,36 +3363,72 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-function applyBestPreset(): void {
+function applyBestPreset(enableDlssFg = false): void {
   const nvidia = isNvidiaGpu()
-  if (nvidia) {
+  const intel = isIntelGpu()
+  const vram = vramGiB()
+  const recConsole = vram >= 11.0 ? 'series-x' : 'series-s'
+  const recTexture = vram > 0 && vram < 7.0 ? '2 levels down' : 'default'
+
+  config.launch.console = recConsole
+  if (nvidia && enableDlssFg) {
     config.launch.useMfgUnlocker = true
-    void saveConfig('MFG-Unlocker: On').catch(() => undefined)
+  }
+  dropNativeOnSeriesS()
+  void saveConfig(`Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'})`).catch(() => undefined)
+
+  pendingSettingWrites.texture_detail = recTexture
+  if (recTexture === 'default') delete values.texture_detail
+  else values.texture_detail = recTexture
+
+  if (nvidia) {
     pendingSettingWrites.upscaler = 'dlss'
     pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = '2x'
+    pendingSettingWrites.frame_generation = enableDlssFg ? '2x' : 'off'
     pendingSettingWrites.frame_generator = 'dlss'
     pendingSettingWrites.reflex = 'on'
+    pendingSettingWrites.frame_rate = '60'
     values.upscaler = 'dlss'
     values.upscaler_mode = 'quality'
-    values.frame_generation = '2x'
+    values.frame_generation = enableDlssFg ? '2x' : 'off'
     values.frame_generator = 'dlss'
     values.reflex = 'on'
-    void flushSettingWrites('DLSS Quality + DLSS FG 2× + Reflex')
+    values.frame_rate = '60'
+    void flushSettingWrites(
+      enableDlssFg
+        ? `RTX Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'} · DLSS Quality + FG 2× + Reflex)`
+        : `RTX Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'} · DLSS Quality · FPS Nativo · Reflex On)`,
+    )
+  } else if (intel) {
+    pendingSettingWrites.upscaler = 'xess'
+    pendingSettingWrites.upscaler_mode = 'quality'
+    pendingSettingWrites.frame_generation = 'off'
+    pendingSettingWrites.frame_generator = 'xess'
+    pendingSettingWrites.frame_rate = '60'
+    values.upscaler = 'xess'
+    values.upscaler_mode = 'quality'
+    values.frame_generation = 'off'
+    values.frame_generator = 'xess'
+    values.frame_rate = '60'
+    void flushSettingWrites(
+      `Intel Arc Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'} · XeSS Quality · FPS Nativo · 60 FPS cap)`,
+    )
   } else {
     pendingSettingWrites.upscaler = 'fsr'
     pendingSettingWrites.upscaler_mode = 'ultra quality'
-    pendingSettingWrites.upscaler_sharpening = '0.3'
+    pendingSettingWrites.upscaler_sharpening = '0.1'
     pendingSettingWrites.frame_generation = 'off'
     pendingSettingWrites.frame_generator = 'fsr'
     pendingSettingWrites.frame_rate = '60'
     values.upscaler = 'fsr'
     values.upscaler_mode = 'ultra quality'
-    values.upscaler_sharpening = '0.3'
+    values.upscaler_sharpening = '0.1'
     values.frame_generation = 'off'
     values.frame_generator = 'fsr'
     values.frame_rate = '60'
-    void flushSettingWrites('FSR Ultra Quality, sharpening 0.3, 60 fps cap, frame generation off')
+    void flushSettingWrites(
+      `AMD Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'} · FSR Ultra Quality · Nitidez 0.1 · FPS Nativo · 60 FPS cap)`,
+    )
   }
   refreshSettingsViewPreservingFocus()
 }
@@ -3388,9 +3578,9 @@ async function applySetupFix(id: string): Promise<boolean> {
       }
       setupResults[id] = 'Recommended settings applied.'
     } else if (id === 'gpu') {
-      await invoke<void>('open_link', { name: 'larpcity-releases' })
+      await invoke<void>('open_link', { name: 'bta6-releases' })
     } else if (id === 'driver') {
-      await invoke<void>('open_link', { name: 'nvidia-driver' })
+      await invoke<void>('open_link', { name: isNvidiaGpu() ? 'nvidia-driver' : 'amd-driver' })
     } else {
       setupResults[id] = await invoke<string>('pc_fix', { config, id })
     }
@@ -3468,20 +3658,20 @@ function renderSaves(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${saveSources === null ? 'Looking for LarpCity saves…' : 'No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).'}</div>`
+    : `<div class="empty-state">${saveSources === null ? 'Looking for existing saves…' : 'No external saves found automatically. Pick another runtime data folder to import your saves safely.'}</div>`
   return `
     <section class="runtimes-header-bar">
       <div class="runtimes-summary">
         <div class="runtimes-summary-top">
-          <span class="card-title">Coming from LarpCity?</span>
+          <span class="card-title">Import existing saves?</span>
         </div>
-        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current VODKA saves are backed up first, never deleted.</span></div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">Bring your story saves over. Your current BTA6 saves are backed up first, never deleted.</span></div>
       </div>
       <div class="runtimes-top-actions">
         <button type="button" class="btn sm" data-action="saves-browse">${icons.folder}<span>Pick folder</span></button>
       </div>
     </section>
-    <section class="card" aria-label="LarpCity saves">${rows}</section>`
+    <section class="card" aria-label="External saves">${rows}</section>`
 }
 
 function renderSetup(): string {
@@ -3525,7 +3715,8 @@ function selectTab(next: Tab, focus = false): void {
     if (canvas) canvas.scrollTop = 0
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
-    if (tab === 'Setup') void refreshSetup()
+    if (tab === 'Setup' || tab === 'Saves') void refreshSetup()
+    if (tab === 'Mods') void refreshMods()
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -3608,14 +3799,17 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'apply-best-preset':
-      applyBestPreset()
+      applyBestPreset(false)
+      break
+    case 'apply-rtx-fg-preset':
+      applyBestPreset(true)
       break
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
       await installRuntimeIds(toInstall)
       if (isNvidiaGpu()) {
-        applyBestPreset()
+        applyBestPreset(true)
       }
       break
     }
@@ -3706,7 +3900,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await applyAllSetupFixes()
       break
     case 'saves-browse': {
-      const chosen = await open({ title: 'Select your LarpCity folder', directory: true, multiple: false })
+      const chosen = await open({ title: 'Select folder containing existing saves', directory: true, multiple: false })
       if (typeof chosen === 'string') {
         savesExtra = chosen
         await refreshSetup()
@@ -3733,13 +3927,47 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'check-update':
       await checkForUpdates(true)
       break
-    case 'install-update':
-      await installUpdate()
+    case 'install-update': {
+      const target = (triggerBtn?.dataset.target as UpdateTarget | undefined) ?? 'both'
+      await installUpdate(target)
       break
+    }
     case 'dismiss-update':
       updateDismissed = true
+      updatePanelPinned = false
       drawUpdateUi()
       break
+    case 'open-support': {
+      const m = el('support-modal-backdrop')
+      if (m) m.hidden = false
+      break
+    }
+    case 'close-support': {
+      const m = el('support-modal-backdrop')
+      if (m) m.hidden = true
+      break
+    }
+    case 'copy-pix': {
+      await navigator.clipboard.writeText('58b8280d-4fef-415c-a23b-ecebdd71267a')
+      setNotice('Chave Pix copiada para a área de transferência!')
+      break
+    }
+    case 'mods-refresh':
+      await refreshMods()
+      break
+    case 'mods-open-dir': {
+      const dir = await invoke<string>('open_mods_dir', { config })
+      setNotice(`Pasta de mods aberta: ${dir}`)
+      break
+    }
+    case 'mod-toggle': {
+      const id = triggerBtn?.dataset.modId ?? ''
+      if (id) {
+        await invoke<boolean>('toggle_mod', { config, id })
+        await refreshMods()
+      }
+      break
+    }
   }
 }
 
@@ -3748,33 +3976,45 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '0.2.0'
+  const version = boot?.appVersion || '2.0.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
     railBtn.classList.toggle('has-update', Boolean(updateInfo?.updateAvailable))
     if (updateInstalling) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Updating…</span>`
+      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Atualizando…</span>`
     } else if (updateChecking) {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Checking…</span>`
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Verificando…</span>`
+    } else if (updateInfo && !updateInfo.online) {
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Modo Offline</span>`
+      railBtn.title = `Modo Offline — jogando com arquivos locais. Clique para tentar reconectar ao GitHub.`
     } else if (updateInfo?.updateAvailable) {
-      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update v${esc(updateInfo.latestVersion)}</span>`
-      railBtn.title = `VODKA v${updateInfo.latestVersion} is available — click to install`
+      const what =
+        updateInfo.launcherOutdated && updateInfo.engineOutdated
+          ? 'Launcher + Game'
+          : updateInfo.launcherOutdated
+            ? 'Launcher'
+            : 'Game/Engine'
+      railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">Update: ${esc(what)}</span>`
+      railBtn.title = `Atualização opcional disponível (v${updateInfo.latestVersion}) — clique para ver detalhes`
     } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Check updates</span>`
-      railBtn.title = `VODKA v${version} — check for updates (vodka-rdna on GitHub)`
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">Atualizações</span>`
+      railBtn.title = `Biza's Launcher v${version} — correlacionar arquivos com GitHub`
     }
   }
 
   const banner = el('update-banner')
   if (!banner) return
-  const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
+  const show =
+    updateInstalling ||
+    (Boolean(updateInfo?.updateAvailable) && !updateDismissed) ||
+    (Boolean(updateInfo) && updatePanelPinned)
   banner.hidden = !show
   if (!show) return
 
   if (updateInstalling) {
     const p = updateProgress
-    const msg = p?.message || 'Preparing update…'
+    const msg = p?.message || 'Preparando atualização…'
     const hasTotal = p?.total != null && p.total > 0
     const pct = hasTotal ? Math.min(100, Math.round((p!.bytes / p!.total!) * 100)) : null
     const detail =
@@ -3796,41 +4036,96 @@ function drawUpdateUi(): void {
     return
   }
 
-  if (updateInfo?.updateAvailable) {
-    const sizeText = updateInfo.assetSize ? ` · ${formatBytes(updateInfo.assetSize)}` : ''
-    const busy = isBusyProcess() || runtimeBusy
+  if (!updateInfo) return
+
+  const busy = isBusyProcess() || runtimeBusy
+  const sizeText = updateInfo.assetSize ? ` · Pacote ${formatBytes(updateInfo.assetSize)}` : ''
+
+  if (!updateInfo.online) {
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>VODKA v${esc(updateInfo.latestVersion)} is available</strong>
-          <small>Installed v${esc(updateInfo.currentVersion)}${esc(sizeText)} · Verified with SHA-256 from ${esc(updateInfo.source ?? 'GitHub')}</small>
+          <strong>Modo Offline — Arquivos locais prontos para jogar</strong>
+          <small>Launcher v${esc(updateInfo.currentVersion)} [${esc(shortHash(updateInfo.launcherLocalSha256))}] · Engine BTA6 [${esc(shortHash(updateInfo.engineLocalSha256))}] · A verificação com o GitHub é opcional e será retomada ao reconectar.</small>
         </div>
         <div class="update-banner-actions">
-          <button type="button" class="btn sm ghost" data-action="dismiss-update">Later</button>
-          <button type="button" class="btn sm primary" data-action="install-update"${busy ? ' disabled' : ''}>
-            <span>Update &amp; Restart</span>
-          </button>
+          <button type="button" class="btn sm" data-action="check-update">Tentar novamente</button>
+          <button type="button" class="btn sm ghost" data-action="dismiss-update">Fechar</button>
         </div>
       </div>`
+    return
   }
+
+  const launcherStatusHtml = updateInfo.launcherOutdated
+    ? `<span class="upd-pill warn">Desatualizado (v${esc(updateInfo.currentVersion)} [${esc(shortHash(updateInfo.launcherLocalSha256))}] → v${esc(updateInfo.latestVersion)}${updateInfo.launcherRemoteSha256 ? ` [${esc(shortHash(updateInfo.launcherRemoteSha256))}]` : ''})</span>`
+    : `<span class="upd-pill ok">Atualizado (v${esc(updateInfo.currentVersion)} [${esc(shortHash(updateInfo.launcherLocalSha256))}])</span>`
+
+  const engineStatusHtml = !updateInfo.engineExists
+    ? `<span class="upd-pill warn">bta6.exe ausente localmente</span>`
+    : updateInfo.engineOutdated
+      ? `<span class="upd-pill warn">Desatualizado ([${esc(shortHash(updateInfo.engineLocalSha256))}] → v${esc(updateInfo.latestVersion)}${updateInfo.engineRemoteSha256 ? ` [${esc(shortHash(updateInfo.engineRemoteSha256))}]` : ''})</span>`
+      : `<span class="upd-pill ok">Atualizado ([${esc(shortHash(updateInfo.engineLocalSha256))}])</span>`
+
+  const headerTitle = updateInfo.noReleaseYet
+    ? `Conectado ao GitHub — nenhuma release publicada ainda (build local v${esc(updateInfo.currentVersion)})`
+    : updateInfo.updateAvailable
+      ? `Atualização opcional disponível no GitHub (v${esc(updateInfo.latestVersion)}${esc(sizeText)})`
+      : `Tudo atualizado com o GitHub (v${esc(updateInfo.latestVersion)})`
+
+  banner.innerHTML = `
+    <div class="update-banner-head">
+      <div class="update-banner-copy">
+        <strong>${headerTitle}</strong>
+        <div class="update-components">
+          <div class="update-comp-row">
+            <span class="update-comp-name">Biza's Launcher:</span>
+            ${launcherStatusHtml}
+            ${
+              updateInfo.launcherOutdated
+                ? `<button type="button" class="btn sm primary" data-action="install-update" data-target="launcher"${busy ? ' disabled' : ''}><span>Atualizar Launcher</span></button>`
+                : ''
+            }
+          </div>
+          <div class="update-comp-row">
+            <span class="update-comp-name">Game / Engine (bta6.exe):</span>
+            ${engineStatusHtml}
+            ${
+              updateInfo.engineOutdated
+                ? `<button type="button" class="btn sm primary" data-action="install-update" data-target="engine"${busy ? ' disabled' : ''}><span>Atualizar Engine</span></button>`
+                : ''
+            }
+          </div>
+        </div>
+      </div>
+      <div class="update-banner-actions">
+        ${
+          updateInfo.launcherOutdated && updateInfo.engineOutdated
+            ? `<button type="button" class="btn sm primary" data-action="install-update" data-target="both"${busy ? ' disabled' : ''}><span>Atualizar Ambos</span></button>`
+            : ''
+        }
+        <button type="button" class="btn sm ghost" data-action="dismiss-update">${updateInfo.updateAvailable ? 'Jogar sem atualizar' : 'Fechar'}</button>
+      </div>
+    </div>`
 }
 
 async function checkForUpdates(manual: boolean): Promise<void> {
   if (updateChecking || updateInstalling) return
   if (manual && updateInfo?.updateAvailable && updateDismissed) {
     updateDismissed = false
+    updatePanelPinned = true
     drawUpdateUi()
     return
   }
   updateChecking = true
   drawUpdateUi()
   try {
-    const info = await invoke<UpdateInfo>('check_update')
+    const info = await invoke<UpdateInfo>('check_update', { larpExe: config.paths.larpExe || null })
     updateInfo = info
     if (info.updateAvailable) {
       updateDismissed = false
-    } else if (manual) {
-      setNotice(`VODKA v${info.currentVersion} is up to date.`)
+    }
+    if (manual) {
+      updatePanelPinned = true
     }
   } catch (error) {
     if (manual) setNotice(error, true)
@@ -3840,10 +4135,10 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   }
 }
 
-async function installUpdate(): Promise<void> {
+async function installUpdate(target: UpdateTarget = 'both'): Promise<void> {
   if (updateInstalling) return
   if (isBusyProcess()) {
-    setNotice('Stop VODKA before installing an update.', true)
+    setNotice('Stop BTA6 before installing an update.', true)
     return
   }
   if (runtimeBusy) {
@@ -3852,10 +4147,17 @@ async function installUpdate(): Promise<void> {
   }
   updateInstalling = true
   updateDismissed = false
-  updateProgress = { stage: 'checking', message: 'Starting update…', bytes: 0, total: null }
+  updateProgress = { stage: 'checking', message: 'Iniciando verificação SHA-256…', bytes: 0, total: null }
   updateChrome()
   try {
-    await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe })
+    const updated = await invoke<UpdateInfo>('install_update', { larpExe: config.paths.larpExe, target })
+    // Engine-only update returns without restarting the launcher: refresh transparent status immediately.
+    updateInfo = updated
+    updateInstalling = false
+    updateProgress = undefined
+    updatePanelPinned = true
+    setNotice(`Engine BTA6 atualizada para v${updated.latestVersion} com sucesso!`)
+    updateChrome()
   } catch (error) {
     updateInstalling = false
     updateProgress = undefined
@@ -4253,7 +4555,7 @@ function wireEvents(): void {
  * space. Design size 1040x700 = 100 %. A fixed scale can be picked in Appearance.
  * ============================================================================ */
 
-const UI_SCALE_KEY = 'vodka.uiScale'
+const UI_SCALE_KEY = 'bta6.uiScale'
 const UI_SCALE_CHOICES: [string, string][] = [
   ['auto', 'Auto'],
   ['0.9', '90%'],
@@ -4333,14 +4635,14 @@ function syncShellTranslations(): void {
     const labelEl = document.querySelector<HTMLElement>(`#tab-${item.id} .nav-label`)
     if (labelEl) labelEl.textContent = t(item.label)
   }
-  const fluxerTitle = document.querySelector<HTMLElement>('.rail-link.fluxer strong')
-  if (fluxerTitle) fluxerTitle.textContent = t('Join Fluxer')
-  const fluxerSub = document.querySelector<HTMLElement>('.rail-link.fluxer small')
-  if (fluxerSub) fluxerSub.textContent = t('VODKA community')
-  const kofiTitle = document.querySelector<HTMLElement>('.rail-link.kofi strong')
-  if (kofiTitle) kofiTitle.textContent = t('Support VODKA')
-  const kofiSub = document.querySelector<HTMLElement>('.rail-link.kofi small')
-  if (kofiSub) kofiSub.textContent = t('Buy me a Ko-fi')
+  const commTitle = document.querySelector<HTMLElement>('.rail-cta-community .rail-cta-title')
+  if (commTitle) commTitle.textContent = t('Join Community')
+  const commSub = document.querySelector<HTMLElement>('.rail-cta-community .rail-cta-sub')
+  if (commSub) commSub.textContent = t('GitHub BTA6 Oficial')
+  const suppTitle = document.querySelector<HTMLElement>('.rail-cta-support .rail-cta-title')
+  if (suppTitle) suppTitle.textContent = t('Support Project')
+  const suppSub = document.querySelector<HTMLElement>('.rail-cta-support .rail-cta-sub')
+  if (suppSub) suppSub.textContent = t('LivePix / Pix Voluntário')
   const updateLabel = document.querySelector<HTMLElement>('#rail-update-btn .rail-update-label')
   if (updateLabel && !updateInfo?.updateAvailable && !updateInstalling) {
     updateLabel.textContent = t('Check updates')
@@ -4364,9 +4666,12 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="Launcher navigation">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA by skuza">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>by skuza</span>
+          <div class="biza-brand" data-tauri-drag-region aria-label="Biza's Launcher — Bizarelli Tunga Automóveis">
+            <img class="biza-brand-logo" src="/biza-logo.png" alt="BTA6" data-tauri-drag-region />
+            <div class="biza-brand-text" data-tauri-drag-region>
+              <span class="biza-brand-title" data-tauri-drag-region>Biza's Launcher</span>
+              <span class="biza-brand-sub" data-tauri-drag-region>BIZARELLI TUNGA AUTOMÓVEIS</span>
+            </div>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Primary views">
             ${TABS.map(
@@ -4383,10 +4688,26 @@ function mountShell(): void {
               </button>`,
             ).join('')}
           </nav>
+          <div class="rail-cta-stack">
+            <button type="button" class="rail-cta rail-cta-community" data-action="open-link" data-link="bta6-community">
+              ${icons.chat}
+              <div class="rail-cta-text">
+                <span class="rail-cta-title">Join Community</span>
+                <span class="rail-cta-sub">GitHub BTA6 Oficial</span>
+              </div>
+            </button>
+            <button type="button" class="rail-cta rail-cta-support" data-action="open-support">
+              ${icons.kofi}
+              <div class="rail-cta-text">
+                <span class="rail-cta-title">Support Project</span>
+                <span class="rail-cta-sub">LivePix / Pix Voluntário</span>
+              </div>
+            </button>
+          </div>
           <div class="rail-footer">
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for updates (vodka-rdna on GitHub)">
-              <span class="rail-update-ver">v0.2.0</span>
-              <span class="rail-update-label">Check updates</span>
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Check for BTA6 updates on GitHub">
+              <span class="rail-update-ver">v2.0.0</span>
+              <span class="rail-update-label">Updates</span>
             </button>
           </div>
         </aside>
@@ -4398,7 +4719,7 @@ function mountShell(): void {
                 <h1 class="page-title" id="topbar-title">Play</h1>
                 <p class="page-meta" id="topbar-meta"></p>
               </header>
-              <div class="update-banner" id="update-banner" role="region" aria-label="VODKA update" hidden></div>
+              <div class="update-banner" id="update-banner" role="region" aria-label="BTA6 update" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>
@@ -4435,7 +4756,21 @@ function mountShell(): void {
         <button type="button" class="btn sm" id="palette-reset-btn" data-action="palette-reset">Reset</button>
         <button type="button" class="btn sm primary" data-action="palette-copy">${icons.copy}<span>Copy CSS Tokens</span></button>
       </div>
-    </aside>`
+    </aside>
+
+    <div class="support-modal-backdrop" id="support-modal-backdrop" hidden>
+      <div class="support-modal" role="dialog" aria-label="Apoie o Projeto BTA6">
+        <h2 style="margin:0;font-size:18px;color:#facc15;">Apoie o Projeto BTA6</h2>
+        <p style="margin:0;font-size:12.5px;color:var(--fg-muted);">Projeto 100% gratuito e open-source. Se o BTA6 melhorou sua experiência, qualquer apoio voluntário ajuda nas próximas otimizações.</p>
+        <img class="support-qr" src="/pix-qr.png" alt="QR Code Pix BTA6" />
+        <div class="support-pix-key">58b8280d-4fef-415c-a23b-ecebdd71267a</div>
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+          <button type="button" class="btn sm primary" data-action="copy-pix">Copiar Chave Pix</button>
+          <button type="button" class="btn sm" data-action="open-link" data-link="bta6-livepix">Abrir LivePix</button>
+          <button type="button" class="btn sm ghost" data-action="close-support">Fechar</button>
+        </div>
+      </div>
+    </div>`
 }
 
 async function main(): Promise<void> {
@@ -4524,8 +4859,8 @@ async function main(): Promise<void> {
   // First start: open PC Setup once so new users see the recommended fixes.
   let setupSeen = true
   try {
-    setupSeen = localStorage.getItem('vodka.setupSeen') === '1'
-    localStorage.setItem('vodka.setupSeen', '1')
+    setupSeen = localStorage.getItem('bta6.setupSeen') === '1'
+    localStorage.setItem('bta6.setupSeen', '1')
   } catch {
     // No storage: skip the first-run jump.
   }

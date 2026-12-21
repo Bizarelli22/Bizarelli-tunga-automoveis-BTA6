@@ -621,6 +621,29 @@ pub struct MipCounts {
     pub scales: usize,
     pub mip_bias: usize,
     pub motion: usize,
+    pub budget_fit: Option<MipBudgetFit>,
+}
+
+/// `tex_stream_budget_fit` and its owner/texinfo table RVAs for opt-in
+/// ped mip-cap protection and world mip hysteresis (`LARP_MIP_CAP_MODE`).
+#[derive(Debug, Clone, Copy)]
+pub struct MipBudgetFit {
+    /// `tex_stream_budget_fit(ctx) -> u64`.
+    pub fit: Function,
+    /// `u32` active owner count (`owner_order` / `owners` length).
+    pub owner_count: usize,
+    /// `*const u32` priority-sorted owner ID array (`id = word & 0xFFFF`).
+    pub owner_order: usize,
+    /// `*mut u8` 16-byte owner records (`+0xD` desired band, `+0xE` cap byte).
+    pub owners: usize,
+    /// `usize` 16-byte owner-entry table (`slot_id` -> `tex_key` at `+4`).
+    pub owner_entries: usize,
+    /// `usize` 48-byte owner-node chain (`+0x20`/`+0x24` next, `+0x26` slot_id).
+    pub owner_nodes: usize,
+    /// `[usize; 256]` texinfo page pointer array indexed by `(tex_key >> 15) & 0xFF`.
+    pub texinfo_tables: usize,
+    /// `[usize; 256]` archive file pointer array (`+36` JOAAT `.ttpf` path hash).
+    pub archive_files: usize,
 }
 
 /// The title's settings manager, through which the layer's settings
@@ -1213,6 +1236,11 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    /// From larp-more-better v0.6.3 (#12) via vodka-rdna / VODKA #4595:
+    /// sets bit 28 on strand-hair draw flags so hair receives the sun's
+    /// tiled hair shadows even at `rt_local_shadows` Low (eliminating
+    /// backlit/sidelit glowing hair).
+    pub hair_tile_shadows: Option<Load>,
     pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1751,6 +1779,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         scales: 0x712_8834,
         mip_bias: 0x75B_3120,
         motion: 0x98D_7800,
+        budget_fit: Some(MipBudgetFit {
+            // push r15, r14, r12, rsi, rdi.
+            fit: Function { rva: 0x3E4_4840, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57], rip_relative: &[] },
+            owner_count: 0x98C_C2BC,
+            owner_order: 0x98C_C2C0,
+            owners: 0x98C_C2C8,
+            owner_entries: 0x98C_C2D0,
+            owner_nodes: 0x98C_C2D8,
+            texinfo_tables: 0x98D_4B40,
+            archive_files: 0x929_CF20,
+        }),
     }),
     video_planes: Some(VideoPlanes {
         // push rsi, rdi, rbx; sub rsp, 20h.
@@ -1918,6 +1957,17 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    hair_tile_shadows: Some(Load {
+        rva: 0x3B_10A5,
+        old: &[
+            0x80, 0x3D, 0x34, 0x9A, 0x9C, 0x08, 0x00, 0x74, 0x1A, 0x8A, 0x0D, 0x75, 0x8B, 0x9A,
+            0x08,
+        ],
+        new: &[
+            0x8B, 0x45, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x10, 0xEB, 0x1E, 0x0F, 0x1F, 0x44, 0x00,
+            0x00,
+        ],
+    }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2314,5 +2364,20 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn mip_budget_fit_table_matches_retail_layout() {
+        let m = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.mip_counts)
+            .expect("1.0.2.1 mip_counts entry");
+        let bf = m.budget_fit.unwrap();
+        assert_eq!(bf.fit.rva, 0x3E4_4840);
+        assert_eq!(bf.fit.entry, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]);
+        assert!(bf.fit.rip_relative.is_empty());
+        assert_eq!(bf.owner_order, bf.owner_count + 4);
+        assert_eq!(bf.owners, bf.owner_order + 8);
+        assert_eq!(bf.owner_entries, bf.owners + 8);
+        assert_eq!(bf.owner_nodes, bf.owner_entries + 8);
     }
 }

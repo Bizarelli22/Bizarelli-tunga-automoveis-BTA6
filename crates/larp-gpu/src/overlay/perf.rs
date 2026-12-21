@@ -596,23 +596,23 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// A pool's colour, harmonized with the VODKA launcher theme palette.
+    /// A pool's colour, harmonized with the BTA6 São Gonçalo Neon cover palette.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [0xf9, 0x73, 0x16],   // Ember orange
-            Pool::Textures => [0xfb, 0xbf, 0x24],   // Warm amber
-            Pool::Copies => [0x4a, 0xde, 0x80],     // Ready green
-            Pool::FedHeap => [0x38, 0xbd, 0xf8],    // Crisp sky
-            Pool::Geometry => [0xc0, 0x84, 0xfc],   // Soft violet
-            Pool::RayTracing => [0xf8, 0x71, 0x71], // Coral red
-            Pool::Bind => [0x2d, 0xd4, 0xbf],       // Teal
-            Pool::FrameGen => [0xf4, 0x72, 0xb6],   // Rose
-            Pool::Sharpen => [0x86, 0xef, 0xac],    // Mint
-            Pool::RayReconstruction => [0x81, 0x8c, 0xf8], // Periwinkle
-            Pool::Upload => [0xa3, 0xe6, 0x35],     // Lime
-            Pool::ReadBack => [0xd6, 0xb2, 0x8a],   // Sand
-            Pool::Diagnostics => [0xa8, 0x9f, 0x96],// Warm stone
-            Pool::AliasPool => [0xfd, 0xe0, 0x47],  // Bright gold
+            Pool::Streamed => [0xff, 0x8a, 0x1f],   // Solar amber
+            Pool::Textures => [0xff, 0xc8, 0x3d],   // Brazilian gold
+            Pool::Copies => [0x00, 0xe5, 0x8b],     // Rio tropical emerald
+            Pool::FedHeap => [0x00, 0xd4, 0xff],    // Neon cyan
+            Pool::Geometry => [0xb3, 0x7b, 0xff],   // Night violet
+            Pool::RayTracing => [0xff, 0x3b, 0x6b], // Sunset neon crimson
+            Pool::Bind => [0x14, 0xe8, 0xc7],       // Lagoon teal
+            Pool::FrameGen => [0xff, 0x5c, 0xb8],   // Neon magenta
+            Pool::Sharpen => [0x6e, 0xf7, 0xb2],    // Bright mint
+            Pool::RayReconstruction => [0x60, 0xa5, 0xfa], // Electric sky
+            Pool::Upload => [0x8c, 0xf5, 0x42],     // Neon lime
+            Pool::ReadBack => [0xd9, 0xb3, 0x82],   // Warm sand
+            Pool::Diagnostics => [0x9c, 0xae, 0xc4],// Cool slate
+            Pool::AliasPool => [0xff, 0xdf, 0x5e],  // Gold highlight
         }
     }
 

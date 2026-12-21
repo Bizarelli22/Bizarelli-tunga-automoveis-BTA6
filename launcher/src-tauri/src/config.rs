@@ -88,7 +88,7 @@ impl Default for LaunchOptions {
             rt: "hardware".into(),
             mip_bias: None,
             subrender_workers: 8,
-            lazy_pipelines: false,
+            lazy_pipelines: true,
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
@@ -119,14 +119,14 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            preset: "ember".into(),
+            preset: "biza".into(),
             colors: Default::default(),
         }
     }
 }
 
 fn default_language() -> String {
-    "en".into()
+    "pt-BR".into()
 }
 
 pub const SUPPORTED_LANGUAGES: &[&str] = &[
@@ -184,6 +184,8 @@ impl Config {
             .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| {
                 [
+                    dir.join("bta6.exe"),
+                    dir.join("bin").join("bta6.exe"),
                     dir.join("vodka.exe"),
                     dir.join("bin").join("vodka.exe"),
                     dir.join("larp.exe"),
@@ -231,6 +233,12 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                if let Some(resolved) = resolve_game_dir(&config.paths.game_dir) {
+                    if resolved != config.paths.game_dir {
+                        config.paths.game_dir = resolved;
+                        dirty = true;
+                    }
+                }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -268,8 +276,12 @@ impl Config {
     }
 
     pub fn save(&self, base: &Path) -> Result<()> {
-        self.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(self)?;
+        let mut normalized = self.clone();
+        if let Some(resolved) = resolve_game_dir(&normalized.paths.game_dir) {
+            normalized.paths.game_dir = resolved;
+        }
+        normalized.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(&normalized)?;
         bytes.push(b'\n');
         settings::atomic_write(&base.join("launcher-config.json"), &bytes)
     }
@@ -349,7 +361,7 @@ impl Config {
         ensure!(
             matches!(
                 self.theme.preset.as_str(),
-                "ember" | "obsidian" | "paper" | "zinc" | "chalk"
+                "biza" | "ember" | "obsidian" | "paper" | "zinc" | "chalk"
             ),
             "Unknown theme"
         );
@@ -402,7 +414,9 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| {
-            n.eq_ignore_ascii_case("vodka-launcher.exe")
+            n.eq_ignore_ascii_case("bizas-launcher.exe")
+                || n.eq_ignore_ascii_case("bizaslauncher.exe")
+                || n.eq_ignore_ascii_case("vodka-launcher.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
         });
     if by_name {
@@ -414,12 +428,48 @@ pub fn is_launcher_exe(path: &Path) -> bool {
     false
 }
 
+/// Resolves any user-selected path (`game\`, outer `Grand Theft Auto VI\`,
+/// nested `Content\`/`bin\`, or `game_scarlett_master.exe` itself) to the
+/// exact directory containing `game_scarlett_master.exe`.
+pub fn resolve_game_dir(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.is_file() {
+        let is_game = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(GAME_EXE));
+        if is_game {
+            return path.parent().map(Path::to_owned);
+        }
+    }
+    if path.join(GAME_EXE).is_file() {
+        return Some(path.to_owned());
+    }
+    for sub in ["game", "Game", "Content", "bin"] {
+        let cand = path.join(sub);
+        if cand.join(GAME_EXE).is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let cand = entry.path();
+            if cand.is_dir() && cand.join(GAME_EXE).is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     match key {
         "gameDir" => {
             ensure!(
-                absolute(path)?.join(GAME_EXE).is_file(),
-                "Select the folder containing {GAME_EXE}"
+                resolve_game_dir(&absolute(path)?).is_some(),
+                "Select the game root folder or the folder containing {GAME_EXE}"
             );
         }
         "larpExe" => {
@@ -428,11 +478,11 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the VODKA executable (vodka.exe)"
+                "Select the BTA6 executable (bta6.exe)"
             );
             ensure!(
                 !is_launcher_exe(path),
-                "That is the launcher itself (vodka-launcher.exe). Select vodka.exe instead."
+                "That is the launcher itself (BizasLauncher.exe). Select bta6.exe instead."
             );
         }
         "dataDir" => {
@@ -468,23 +518,27 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
         .larp_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe"));
+        .is_some_and(|n| n.eq_ignore_ascii_case("larp.exe") || n.eq_ignore_ascii_case("vodka.exe"));
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("vodka.exe");
-        if sibling.is_file() {
-            paths.larp_exe = sibling;
-            return true;
+        for preferred in ["bta6.exe", "vodka.exe"] {
+            let sibling = parent.join(preferred);
+            if sibling.is_file() && sibling != paths.larp_exe {
+                paths.larp_exe = sibling;
+                return true;
+            }
         }
     }
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if beside_vodka.is_file() {
-            paths.larp_exe = beside_vodka;
-            return true;
+        for preferred in ["bta6.exe", "vodka.exe"] {
+            let candidate = dir.join(preferred);
+            if candidate.is_file() {
+                paths.larp_exe = candidate;
+                return true;
+            }
         }
     }
     false
@@ -543,6 +597,35 @@ mod tests {
         };
         assert!(migrate_core_exe(&mut paths, None));
         assert_eq!(paths.larp_exe, vodka);
+    }
+
+    #[test]
+    fn migrates_legacy_exe_to_bta6_exe_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let vodka = dir.path().join("vodka.exe");
+        let bta6 = dir.path().join("bta6.exe");
+        fs::write(&vodka, b"old").unwrap();
+        fs::write(&bta6, b"bta6").unwrap();
+        let mut paths = Paths {
+            larp_exe: vodka,
+            ..Paths::default()
+        };
+        assert!(migrate_core_exe(&mut paths, None));
+        assert_eq!(paths.larp_exe, bta6);
+    }
+
+    #[test]
+    fn resolve_game_dir_finds_nested_game_subdir_and_file_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        let exe = game.join(GAME_EXE);
+        fs::write(&exe, b"target").unwrap();
+
+        assert_eq!(resolve_game_dir(dir.path()), Some(game.clone()));
+        assert_eq!(resolve_game_dir(&game), Some(game.clone()));
+        assert_eq!(resolve_game_dir(&exe), Some(game.clone()));
+        validate_path("gameDir", dir.path()).unwrap();
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod rain;
 mod run;
 mod shader;
 mod subrender;
@@ -76,9 +77,9 @@ static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
-    name = "vodka",
+    name = "bta6",
     version,
-    about = "VODKA — Run an Xbox Series title natively on Windows"
+    about = "BTA6 — Native PC D3D12/DXR Runtime"
 )]
 struct Cli {
     #[command(subcommand)]

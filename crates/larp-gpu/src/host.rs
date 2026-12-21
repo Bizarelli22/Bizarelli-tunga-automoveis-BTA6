@@ -1869,14 +1869,24 @@ fn create() -> windows::core::Result<Host> {
                 .and_then(|a| a.GetDesc1().ok())
                 .is_some_and(|d| larp_shader::emit::rdna2_device(d.DeviceId));
         larp_shader::emit::set_host_rdna2(rdna2);
+        let rdna4 = amd
+            && adapter
+                .as_ref()
+                .and_then(|a| a.GetDesc1().ok())
+                .is_some_and(|d| larp_shader::emit::rdna4_device(d.DeviceId));
+        larp_shader::emit::set_host_rdna4(rdna4);
         if amd && let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             crate::pipeline::set_glass_safe_device(d.DeviceId);
         }
         if amd {
             tracing::info!(
                 rdna2,
+                rdna4,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                uniform_first_lane = larp_shader::emit::uniform_first_lane_enabled(),
+                loop_exit = larp_shader::emit::loop_exit_enabled(),
+                loop_tails = larp_shader::emit::loop_tails_enabled(),
                 coherent_views = larp_shader::emit::coherent_views_enabled(),
                 no_live_quads = larp_shader::emit::no_live_quads(),
                 kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
@@ -2646,7 +2656,7 @@ fn record_twin_copy(
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.has_plane() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -12032,7 +12042,7 @@ impl HostList {
             twin.colour.texture.as_raw() as usize,
             sub,
             depth.shape(),
-            twin.plane.is_some(),
+            twin.has_plane(),
         );
         if let Some(sync) = sync
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
@@ -12100,7 +12110,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = twin.plane_if_made() else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -12440,6 +12450,17 @@ impl HostList {
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
+    }
+
+    /// Copies `len` bytes of title memory at `src` into the list's upload
+    /// memory at `dst` immediately at recording time (used for hair colour LUTs
+    /// `#1881` / `larpcity/larp#3450` so later frames cannot overwrite rows).
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+        copy_mapped(dst, src, len, false);
     }
 
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
@@ -14746,7 +14767,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" · {fps:.0} FPS · {ms:.1} ms · {draws:.0} draws");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -14907,6 +14928,8 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        crate::sharpen::trim_disabled();
+        crate::reactive::trim_if_disabled();
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);

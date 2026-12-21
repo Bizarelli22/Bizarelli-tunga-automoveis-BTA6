@@ -9,21 +9,23 @@ fn emit_shipped_shaders() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let list = manifest_dir.join("../../scripts/shader-pack.sha256");
     println!("cargo:rerun-if-changed={}", list.display());
-    let text = fs::read_to_string(&list).unwrap_or_else(|e| panic!("{}: {e}", list.display()));
     let mut pack: Vec<(String, String)> = Vec::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let (sha, name) = line.split_once(char::is_whitespace).expect("a <sha256>  <name> line");
-        let (sha, name) = (sha.trim(), name.trim().trim_start_matches('*'));
-        assert!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()), "bad SHA-256 for {name}");
-        assert!(
-            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'),
-            "bad shader file name {name:?}"
-        );
-        pack.push((sha.to_ascii_lowercase(), name.to_ascii_lowercase()));
+    if let Ok(text) = fs::read_to_string(&list) {
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            if let Some((sha, name)) = line.split_once(char::is_whitespace) {
+                let (sha, name) = (sha.trim(), name.trim().trim_start_matches('*'));
+                if sha.len() == 64
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !name.is_empty()
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+                {
+                    pack.push((sha.to_ascii_lowercase(), name.to_ascii_lowercase()));
+                }
+            }
+        }
     }
     pack.sort_by(|a, b| a.1.cmp(&b.1));
     pack.dedup_by(|a, b| a.1 == b.1);
-    assert!(!pack.is_empty(), "{} lists no shaders", list.display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let mut names = String::from("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");

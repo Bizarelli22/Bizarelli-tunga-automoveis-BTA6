@@ -12,14 +12,14 @@ export type Language =
   | 'pl'
   | 'tr'
   | 'ko'
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'Setup' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders'
-export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
+export type PresetId = 'biza' | 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
 export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
 
 export interface Paths {
@@ -95,10 +95,22 @@ export interface Bootstrap {
   notice: string | null
 }
 
+export type UpdateTarget = 'launcher' | 'engine' | 'both'
+
 export interface UpdateInfo {
   currentVersion: string
   latestVersion: string
   updateAvailable: boolean
+  online: boolean
+  offlineReason: string | null
+  noReleaseYet: boolean
+  launcherOutdated: boolean
+  launcherLocalSha256: string | null
+  launcherRemoteSha256: string | null
+  engineOutdated: boolean
+  engineExists: boolean
+  engineLocalSha256: string | null
+  engineRemoteSha256: string | null
   releaseName: string
   releaseUrl: string
   notes: string
@@ -117,9 +129,15 @@ export interface UpdateProgress {
 
 export interface Hardware {
   gpu: string | null
+  vendorId: number
+  vendor: 'amd' | 'nvidia' | 'intel' | 'other'
   vramBytes: number | null
+  ramBytes: number | null
   logicalCores: number
   os: string
+  recommendedConsole: string
+  recommendedUpscaler: string
+  recommendedStreamMb: number
 }
 
 export interface ProcessStatus {
@@ -141,12 +159,16 @@ export interface StoredLogLine extends LogLine {
   timestamp: string
 }
 
+export type RuntimeTier = 'required' | 'recommended' | 'optional' | 'not_needed'
+
 export interface Package {
   id: string
   title: string
   detail: string
   folder: string
   status: 'Verified' | 'Installed' | 'Missing'
+  tier: RuntimeTier
+  tierReason: string
   missing: string[]
   mismatched: string[]
 }
@@ -156,6 +178,16 @@ export interface RuntimeProgress {
   message: string
   bytes: number
   total: number | null
+}
+
+export interface ModEntry {
+  id: string
+  name: string
+  kind: string
+  description: string
+  enabled: boolean
+  path: string
+  builtin: boolean
 }
 
 export interface PathCheckState {

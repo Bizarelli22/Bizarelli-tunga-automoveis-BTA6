@@ -107,18 +107,34 @@ fn parse_clamped_f32(raw: &str, min: f32, max: f32) -> Option<f32> {
 }
 
 fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context) {
-    const SPECS: &[(&str, u64, f32, f32)] = &[
-        ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0),
-        ("LARP_FSR_REACTIVE_SCALE", KEY_REACTIVENESS_SCALE, 0.0, 4.0),
-        ("LARP_FSR_SHADING_CHANGE_SCALE", KEY_SHADING_CHANGE_SCALE, 0.0, 4.0),
-        ("LARP_FSR_ACCUMULATION_PER_FRAME", KEY_ACCUMULATION_ADDED_PER_FRAME, 0.05, 1.0),
-        ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0),
+    // Zero-GPU-cost FSR 3.1 anti-ghosting defaults reducing silhouette dragging on
+    // water reflections and vehicle edges during rapid mouse camera rotation.
+    // Opt-out via `LARP_FSR_ANTI_GHOST=0`, or override any parameter individually.
+    let anti_ghost_defaults = !matches!(
+        std::env::var("LARP_FSR_ANTI_GHOST").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+    );
+    const SPECS: &[(&str, u64, f32, f32, Option<f32>)] = &[
+        ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0, Some(0.50)),
+        ("LARP_FSR_REACTIVE_SCALE", KEY_REACTIVENESS_SCALE, 0.0, 4.0, Some(0.90)),
+        ("LARP_FSR_SHADING_CHANGE_SCALE", KEY_SHADING_CHANGE_SCALE, 0.0, 4.0, None),
+        ("LARP_FSR_ACCUMULATION_PER_FRAME", KEY_ACCUMULATION_ADDED_PER_FRAME, 0.05, 1.0, None),
+        ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0, Some(-0.10)),
     ];
-    for &(env_name, key, min_v, max_v) in SPECS {
-        let Ok(raw) = std::env::var(env_name) else { continue };
-        let Some(mut val) = parse_clamped_f32(&raw, min_v, max_v) else {
-            tracing::warn!(env = env_name, raw = %raw, "FSR tuning: invalid float value ignored");
-            continue;
+    for &(env_name, key, min_v, max_v, default_val) in SPECS {
+        let (mut val, source) = match std::env::var(env_name) {
+            Ok(raw) => match parse_clamped_f32(&raw, min_v, max_v) {
+                Some(v) => (v, "env"),
+                None => {
+                    tracing::warn!(env = env_name, raw = %raw, "FSR tuning: invalid float value ignored");
+                    continue;
+                }
+            },
+            Err(_) if anti_ghost_defaults => match default_val {
+                Some(v) => (v, "bta6_default"),
+                None => continue,
+            },
+            Err(_) => continue,
         };
         let desc = ConfigureKeyValue {
             header: Header::new(ffx::CONFIGURE_UPSCALE_KEYVALUE),
@@ -129,7 +145,7 @@ fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context) {
         // SAFETY: live FidelityFX upscale context; `val` and `desc` remain alive for the call.
         let rc = unsafe { (api.configure)(context, &desc.header) };
         if rc == ffx::OK {
-            tracing::info!(env = env_name, key, value = val, "FSR tuning: applied KeyValue override (0.00 ms GPU cost)");
+            tracing::info!(env = env_name, key, value = val, source, "FSR tuning: applied KeyValue (0.00 ms GPU cost)");
         } else {
             tracing::warn!(env = env_name, key, value = val, result = rc, "FSR tuning: runtime rejected KeyValue override");
         }
@@ -152,6 +168,7 @@ const OUTPUT: usize = 6;
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+const HDR: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -517,10 +534,58 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
+            // Synthesize a temporal-discrepancy reactive mask whenever the title passes
+            // null (`0x0`, confirmed on Series S profile) so FSR 3.1/4.x stops smearing
+            // parallax reflections (water, car glass/hood) and moving shadows on walls.
+            let auto_reactive = if host[4].is_none()
+                && let (Some(color), Some(mv)) = (host[0], host[2])
+            {
+                crate::reactive::record(
+                    list,
+                    color,
+                    mv,
+                    d.render,
+                    d.vectors_scale,
+                    ctx_flags & HDR != 0,
+                    effective_reset,
+                )
+            } else {
+                None
+            };
+            if let Some(ref mask) = auto_reactive {
+                d.resources[4] = ffx::resource(mask, ffx::STATE_COMPUTE_READ);
+            }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            static LOGGED_INPUTS: AtomicBool = AtomicBool::new(false);
+            static LOGGED_LATE_MASKS: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_INPUTS.swap(true, Relaxed) {
+                tracing::info!(
+                    render = format_args!("{}x{}", d.render[0], d.render[1]),
+                    upscale = format_args!("{}x{}", d.upscale[0], d.upscale[1]),
+                    has_exposure = host[3].is_some(),
+                    has_reactive = host[4].is_some() || auto_reactive.is_some(),
+                    auto_reactive = auto_reactive.is_some(),
+                    has_transparency = host[5].is_some(),
+                    title_reactive_ptr = format_args!("{:#x}", named[4] as usize),
+                    title_transp_ptr = format_args!("{:#x}", named[5] as usize),
+                    vectors_scale = format_args!("[{:.3}, {:.3}]", d.vectors_scale[0], d.vectors_scale[1]),
+                    ctx_flags = format_args!("{ctx_flags:#x}"),
+                    sharpness,
+                    "FSR: first dispatch telemetry snapshot"
+                );
+            } else if (!named[4].is_null() || !named[5].is_null()) && !LOGGED_LATE_MASKS.swap(true, Relaxed) {
+                tracing::info!(
+                    has_reactive = host[4].is_some(),
+                    has_transparency = host[5].is_some(),
+                    title_reactive_ptr = format_args!("{:#x}", named[4] as usize),
+                    title_transp_ptr = format_args!("{:#x}", named[5] as usize),
+                    "FSR: late reactive/transparency masks appeared after first dispatch"
+                );
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            crate::cardzones::own(list, "layer: AMD FSR upscale");
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });

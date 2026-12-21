@@ -419,11 +419,38 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// Whether the external BTA6 Lab overlay (`F4`) currently holds exclusive input focus.
+/// Published by `BTA6_Lab.asi` via `SetPropW(hwnd, L"BTA6_LAB_OPEN", 1)` so `bta6.exe`
+/// cleanly freezes game keys/pad/mouse without fragile IAT hooks.
+fn external_lab_open() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetPropW, GetWindowThreadProcessId};
+    use windows_sys::core::w;
+    // SAFETY: plain Win32 queries on this process's foreground window.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != std::process::id() {
+            return false;
+        }
+        !GetPropW(hwnd, w!("BTA6_LAB_OPEN")).is_null()
+    }
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads (joined) and keyboard. While the menu takes the
-/// input the title gets a pad at rest and no keys.
+/// held on the host's pads (joined) and keyboard. While the menu (or BTA6 Lab)
+/// takes the input the title gets a pad at rest and no keys.
 fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
+    if external_lab_open() {
+        menu::force_close();
+        mnk::MENU_OPEN.store(true, Ordering::Relaxed);
+        larp_gpu::framewarp::set_menu_locked(true);
+        return (PadState::default(), Vec::new());
+    }
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
         (0x79, menu::TOGGLE),
@@ -448,10 +475,24 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
+    // Gamepad alternative hotkeys (zero collision with gameplay or RB+Left BTA6 Lab):
+    //   LB + RB + Dpad Up   -> Performance Telemetry HUD (same as F9)
+    //   LB + RB + Dpad Down -> BTA6 Settings menu toggle (same as F10)
+    const BOTH_BUMPERS: u32 = LEFT_SHOULDER | RIGHT_SHOULDER;
+    static PAD_PERF_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let pad_perf = (pad.buttons & (BOTH_BUMPERS | UP)) == (BOTH_BUMPERS | UP);
+    if PAD_PERF_HELD.swap(pad_perf, Ordering::Relaxed) != pad_perf && pad_perf {
+        larp_gpu::overlay::perf::toggle();
+    }
+    let pad_menu_toggle = (pad.buttons & (BOTH_BUMPERS | DOWN)) == (BOTH_BUMPERS | DOWN);
+
     let mut held = KEYS
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    if pad_menu_toggle {
+        held |= menu::TOGGLE;
+    }
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {

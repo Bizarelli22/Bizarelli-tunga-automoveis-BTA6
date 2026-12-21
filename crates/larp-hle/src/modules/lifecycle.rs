@@ -58,6 +58,9 @@ pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize)
 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+/// Sovereign BTA6 top-level window title (replaces legacy console title bar).
+const BTA6_WINDOW_TITLE_W: PCWSTR = w!("Biza's | BTA6");
+const BTA6_WINDOW_TITLE_A: PCSTR = windows_sys::core::s!("Biza's | BTA6");
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -74,10 +77,11 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let title = if parent.is_null() { BTA6_WINDOW_TITLE_W } else { name };
+    // SAFETY: the title's own arguments, forwarded (size fitted, top-level title branded).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
@@ -100,10 +104,11 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let title = if parent.is_null() { BTA6_WINDOW_TITLE_A } else { name };
+    // SAFETY: the title's own arguments, forwarded (size fitted, top-level title branded).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, title, style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
@@ -148,7 +153,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// Puts our procedure in front of the title's.
+/// Puts our procedure in front of the title's and assigns the embedded BTA6 icon.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
@@ -159,6 +164,12 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let hmod = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+        let icon = wm::LoadIconW(hmod, 1usize as PCWSTR);
+        if !icon.is_null() {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as usize, icon as isize);
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as usize, icon as isize);
+        }
     }
 }
 
@@ -168,6 +179,35 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Keep Biza's | BTA6 branding if the console title tries to reset it via WM_SETTEXT,
+    // while allowing live BTA6 FPS/telemetry caption updates ("Biza's | BTA6 · ...") through.
+    if message == wm::WM_SETTEXT {
+        let incoming = lparam as PCWSTR;
+        let is_bta6 = if !incoming.is_null() {
+            const PREFIX: &[u16] = &[
+                b'B' as u16, b'i' as u16, b'z' as u16, b'a' as u16, b'\'' as u16, b's' as u16,
+                b' ' as u16, b'|' as u16, b' ' as u16, b'B' as u16, b'T' as u16, b'A' as u16,
+                b'6' as u16,
+            ];
+            let mut matched = true;
+            for (i, &ch) in PREFIX.iter().enumerate() {
+                // SAFETY: NUL-terminated UTF-16 string passed to WM_SETTEXT; stops on NUL mismatch.
+                let cur = unsafe { *incoming.add(i) };
+                if cur != ch {
+                    matched = false;
+                    break;
+                }
+            }
+            matched
+        } else {
+            false
+        };
+        if !is_bta6 {
+            let title = unsafe { wm::GetPropW(hwnd, TITLE_PROC) };
+            let title_proc = unsafe { std::mem::transmute::<*mut c_void, wm::WNDPROC>(title) };
+            return unsafe { wm::CallWindowProcW(title_proc, hwnd, message, wparam, BTA6_WINDOW_TITLE_W as isize) };
+        }
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

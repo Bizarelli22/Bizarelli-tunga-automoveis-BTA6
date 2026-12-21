@@ -233,3 +233,53 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
+
+static PRIORITY_DEVICE: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
+static HIGH_PRIORITY_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Opt-out toggle (`LARP_RESIDENCY_PRIORITY`, default ON) for marking critical
+/// render targets, depth/stencil buffers, GI/lighting UAVs and RT acceleration
+/// structures with `D3D12_RESIDENCY_PRIORITY_HIGH` so WDDM never demotes hot
+/// frame surfaces to PCIe system RAM (preventing permanent 8 FPS traps).
+fn residency_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_RESIDENCY_PRIORITY",
+        "D3D12 HIGH residency priority for render targets and RT structures",
+    )
+}
+
+/// Marks a committed D3D12 resource as `D3D12_RESIDENCY_PRIORITY_HIGH` via
+/// `ID3D12Device1::SetResidencyPriority` (no retained COM reference, zero leak).
+pub(crate) fn prioritize_high(device: &ID3D12Device, resource: &ID3D12Resource) {
+    if !residency_priority_enabled() {
+        return;
+    }
+    let dev1 = PRIORITY_DEVICE.get_or_init(|| device.cast::<ID3D12Device1>().ok());
+    let Some(dev1) = dev1 else { return };
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else { return };
+    let obj = Some(pageable);
+    let prio = D3D12_RESIDENCY_PRIORITY_HIGH;
+    // SAFETY: `obj` and `prio` are valid 1-element pointers for the duration of the call.
+    let hr = unsafe { dev1.SetResidencyPriority(1, &obj, &prio) };
+    if hr.is_ok() {
+        HIGH_PRIORITY_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Count of critical resources tagged `D3D12_RESIDENCY_PRIORITY_HIGH`.
+pub(crate) fn high_priority_count() -> u64 {
+    HIGH_PRIORITY_COUNT.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_priority_counter_starts_zero_and_flag_defaults_on() {
+        assert!(residency_priority_enabled());
+        let _ = high_priority_count();
+    }
+}

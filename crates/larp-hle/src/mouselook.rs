@@ -119,6 +119,7 @@ static STICK_DELTA: AtomicPair = AtomicPair::new();
 /// and counts it took: a second camera blending in during the same engine tick
 /// (or within 1.5 ms) gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+static LAST_LOCAL_PLAYER: AtomicU64 = AtomicU64::new(0);
 static LATCH: std::sync::Mutex<(usize, u64, u32, i32, i32)> = std::sync::Mutex::new((0, 0, 0, 0, 0));
 /// The window raw input was registered for (fallback path when dedicated raw thread is off).
 static RAW_WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -246,6 +247,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         discard_raw();
         return;
     }
+    LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
 
     let base = BASE.load(Ordering::Relaxed);
     // SAFETY: `ENGINE_TIME_MS` lies in the mapped title image when `base != 0`.
@@ -786,8 +788,20 @@ pub fn menu_or_paused() -> Option<&'static str> {
         if byte(SYS_PAUSE) != 0 {
             return Some("sys_pause");
         }
-        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+        let local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if local_player == 0 {
             return Some("no_local_player");
+        }
+        let prev_player = LAST_LOCAL_PLAYER.swap(local_player, Ordering::Relaxed);
+        if prev_player != 0 && prev_player != local_player {
+            // Character switch (Jason <-> Lucia or ped swap): clear stale minigame/camera locks
+            // so 1:1 mouse aiming binds cleanly to the new protagonist's camera immediately.
+            LOOK_LOCKED_BY_BLOCK.store(false, Ordering::Relaxed);
+            STICK_ROUTED.store(false, Ordering::Relaxed);
+            RIGHT_STICK_OVERRIDE.store(false, Ordering::Relaxed);
+            LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+            clear_motion();
+            tracing::info!(prev_player, local_player, "mouse aiming: local player changed; reset camera-lock state");
         }
         if let Some((entries, count)) = hud_table(base) {
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) {

@@ -15,6 +15,7 @@
 //! on the recording threads. The performance panel is rasterized and
 //! uploaded by its own worker, so a present only records the copy.
 
+mod blend;
 mod font;
 pub mod perf;
 
@@ -251,6 +252,25 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
+    /// BTA6 São Gonçalo Brazilian Neon palette (default — matched to cover art & Biza's Launcher):
+    /// deep midnight obsidian glass, Brazilian solar amber/gold accent, neon cyan hairlines,
+    /// and Rio tropical emerald telemetry indicators.
+    const BIZA: Self = Self {
+        bg: [0x09, 0x0b, 0x10],
+        bg_elevated: [0x0f, 0x13, 0x1c],
+        surface: [0x15, 0x1b, 0x26],
+        surface_hover: [0x1d, 0x26, 0x36],
+        border: [0x1e, 0x2d, 0x42],
+        border_strong: [0x00, 0xd4, 0xff],
+        fg: [0xf4, 0xf7, 0xfb],
+        fg_muted: [0x9c, 0xae, 0xc4],
+        fg_subtle: [0x61, 0x73, 0x8a],
+        accent: [0xff, 0x8a, 0x1f],
+        ok: [0x00, 0xe5, 0x8b],
+        warn: [0xff, 0xc8, 0x3d],
+        danger: [0xff, 0x3b, 0x6b],
+    };
+
     const EMBER: Self = Self {
         bg: [0x0c, 0x0b, 0x0a],
         bg_elevated: [0x14, 0x12, 0x10],
@@ -349,6 +369,7 @@ impl OverlayPalette {
 
     fn from_preset(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "biza" | "bta6" => Some(Self::BIZA),
             "ember" => Some(Self::EMBER),
             "obsidian" => Some(Self::OBSIDIAN),
             "paper" => Some(Self::PAPER),
@@ -360,7 +381,7 @@ impl OverlayPalette {
     }
 
     fn parse(spec: &str) -> Self {
-        let mut p = Self::EMBER;
+        let mut p = Self::BIZA;
         for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((key, val)) = part.split_once('=') {
                 if key.eq_ignore_ascii_case("preset") {
@@ -409,7 +430,7 @@ fn palette() -> &'static OverlayPalette {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| OverlayPalette::parse(&s))
-            .unwrap_or(OverlayPalette::EMBER)
+            .unwrap_or(OverlayPalette::BIZA)
     })
 }
 
@@ -481,12 +502,17 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     s
 }
 
-/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
+/// A panel drawn: `width` x `height` pixels, RGB + alpha, rows top to bottom.
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) pixels: Vec<[u8; 3]>,
+    pub(crate) alpha: Vec<u8>,
 }
+
+const BG_ALPHA: u8 = 214;
+const CARD_ALPHA: u8 = 232;
+const SOLID_ALPHA: u8 = 255;
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
@@ -500,54 +526,75 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
     let mut pixels = vec![p.bg; (width * height) as usize];
-    let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
+    let mut alpha = vec![BG_ALPHA; (width * height) as usize];
+    let mut fill_a = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3], a: u8| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
             let row = (y * width) as usize;
             if x0 < x1 {
                 pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+                alpha[row + x0 as usize..row + x1 as usize].fill(a);
             }
         }
     };
     if look.border {
-        fill(0, 0, width, one, p.border_strong);
-        fill(0, height - one, width, height, p.border_strong);
-        fill(0, 0, one, height, p.border_strong);
-        fill(width - one, 0, width, height, p.border_strong);
+        fill_a(0, 0, width, one, p.border_strong, SOLID_ALPHA);
+        fill_a(0, height - one, width, height, p.border_strong, SOLID_ALPHA);
+        fill_a(0, 0, one, height, p.border_strong, SOLID_ALPHA);
+        fill_a(width - one, 0, width, height, p.border_strong, SOLID_ALPHA);
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
     let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    let mut plain_idx = 0u32;
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
             Band::Title => {
-                fill(one, y0, width - one, y1, p.bg_elevated);
-                fill(one, y1.saturating_sub(one), width - one, y1, p.border);
+                // BTA6 São Gonçalo Neon header: subtle midnight-to-deep-ocean gradient band.
+                let span_h = y1.saturating_sub(y0).max(1);
+                let top_c = blend(p.bg_elevated, p.border_strong, 0.18);
+                let bot_c = p.bg_elevated;
+                for yy in y0..y1.min(height) {
+                    let t = (yy - y0) as f32 / span_h as f32;
+                    fill_a(one, yy, width.saturating_sub(one), yy + 1, blend(top_c, bot_c, t), CARD_ALPHA);
+                }
+                fill_a(one, y1.saturating_sub(one), width - one, y1, p.border_strong, SOLID_ALPHA);
             }
             Band::Selected => {
                 let left = px(look.margin / 2);
                 let right = width.saturating_sub(left);
-                fill(left, y0, right, y1, p.selected_band());
-                fill(left, y0, left + px(3).max(1), y1, p.accent);
+                let pad_y = px(1).min(y1.saturating_sub(y0) / 4);
+                let sy0 = y0 + pad_y;
+                let sy1 = y1.saturating_sub(pad_y);
+                fill_a(left, sy0, right, sy1, p.selected_band(), CARD_ALPHA);
+                // Subtle top/bottom neon hairline framing the active card row.
+                fill_a(left, sy0, right, (sy0 + one).min(sy1), blend(p.selected_band(), p.accent, 0.35), SOLID_ALPHA);
+                fill_a(left, sy1.saturating_sub(one), right, sy1, blend(p.selected_band(), p.border_strong, 0.30), SOLID_ALPHA);
+                fill_a(left, sy0, left + px(4).max(1), sy1, p.accent, SOLID_ALPHA);
+                fill_a(right.saturating_sub(px(3).max(1)), sy0, right, sy1, p.ok, SOLID_ALPHA);
+                plain_idx = plain_idx.wrapping_add(1);
             }
             Band::Rule => {
                 let line = px(y + rh / 2);
-                fill(px(look.margin), line, width - px(look.margin), line + one, p.border);
+                let left = px(look.margin);
+                let right = width.saturating_sub(left);
+                fill_a(left, line, right, line + one, blend(p.border, p.border_strong, 0.25), SOLID_ALPHA);
+                plain_idx = 0;
             }
             Band::Bars(bars) => {
                 // A baseline, and the bars standing on it in slots of three
                 // (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, p.border);
+                fill_a(px(left), px(base), px(right), y1, p.border, SOLID_ALPHA);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
                 for &(tall, tone_of) in &bars[bars.len() - shown..] {
                     let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
+                    fill_a(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of), SOLID_ALPHA);
                     x += 3;
                 }
                 y += rh;
@@ -557,22 +604,31 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 let (left, right) = (px(look.margin), px(w - look.margin));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
-                fill(left, top, right, bottom, p.surface);
+                fill_a(left, top, right, bottom, p.surface, CARD_ALPHA);
                 let along = |at: u64| left + (at * u64::from(right - left) / u64::from(u16::MAX)) as u32;
                 let mut at = 0u64;
                 for &(len, colour) in parts {
                     let next = (at + u64::from(len)).min(u64::from(u16::MAX));
-                    fill(along(at), top, along(next), bottom, colour);
+                    fill_a(along(at), top, along(next), bottom, colour, SOLID_ALPHA);
                     at = next;
                 }
                 if let Some(mark) = mark {
                     let x = along(u64::from(*mark)).min(right - one);
-                    fill(x, y0, x + one, y1, p.fg);
+                    fill_a(x, y0, x + one, y1, p.fg, SOLID_ALPHA);
                 }
                 y += rh;
                 continue;
             }
-            Band::Plain | Band::Head => {}
+            Band::Plain => {
+                // Subtle zebra card tint on multi-column rows to separate items cleanly.
+                if row.spans.len() >= 2 && (plain_idx & 1) == 1 {
+                    let left = px(look.margin / 2);
+                    let right = width.saturating_sub(left);
+                    fill_a(left, y0, right, y1, blend(p.bg, p.bg_elevated, 0.42), BG_ALPHA.saturating_add(10));
+                }
+                plain_idx = plain_idx.wrapping_add(1);
+            }
+            Band::Head => {}
         }
         // Glyphs sit in the middle of their row. In a head row the first
         // span's are twice the size and the others stand on its baseline (a
@@ -590,8 +646,26 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         y += rh;
     }
     if look.border {
-        let stripe = px(2).max(1);
-        fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
+        // Horizontal São Gonçalo Neon top accent gradient: Solar Amber -> Gold -> Tropical Emerald -> Neon Cyan.
+        let stripe = px(3).max(1);
+        let x0 = one.min(width);
+        let x1 = width.saturating_sub(one);
+        let span_w = x1.saturating_sub(x0).max(1) as f32;
+        for yy in one..(one + stripe).min(height) {
+            let row_off = (yy * width) as usize;
+            for xx in x0..x1 {
+                let t = (xx - x0) as f32 / span_w;
+                let c = if t < 0.35 {
+                    blend(p.accent, p.warn, t / 0.35)
+                } else if t < 0.70 {
+                    blend(p.warn, p.ok, (t - 0.35) / 0.35)
+                } else {
+                    blend(p.ok, p.border_strong, (t - 0.70) / 0.30)
+                };
+                pixels[row_off + xx as usize] = c;
+                alpha[row_off + xx as usize] = SOLID_ALPHA;
+            }
+        }
     }
     for (column, top, big, text, colour) in texts {
         for (i, c) in text.chars().enumerate() {
@@ -629,6 +703,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                         pixels[at] = std::array::from_fn(|n| {
                             (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
                         });
+                        let ua = f32::from(alpha[at]);
+                        alpha[at] = (ua + (255.0 - ua) * cover).round() as u8;
                     }
                 }
             }
@@ -638,6 +714,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         width,
         height,
         pixels,
+        alpha,
     }
 }
 
@@ -771,6 +848,7 @@ mod copy {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
+        blend: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource)>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -829,7 +907,44 @@ mod copy {
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
         unsafe { encode(picture, texel, data, pitch as usize) };
-        Some(Prepared { buffer, footprint, inset })
+        let blend = if super::blend::enabled() {
+            prepare_blend_resources(host, picture)
+        } else {
+            None
+        };
+        Some(Prepared { buffer, footprint, inset, blend })
+    }
+
+    fn prepare_blend_resources(
+        host: &crate::host::Host,
+        picture: &Picture,
+    ) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource)> {
+        let pitch = (u64::from(picture.width) * 4)
+            .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        let (upload, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: picture.width,
+                Height: picture.height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        for y in 0..picture.height as usize {
+            let row_start = y * picture.width as usize;
+            let row_rgb = &picture.pixels[row_start..row_start + picture.width as usize];
+            let row_a = &picture.alpha[row_start..row_start + picture.width as usize];
+            // SAFETY: within mapped upload buffer pitch * height.
+            let out = unsafe { data.add(y * pitch as usize) };
+            for (x, (&[r, g, b], &a)) in row_rgb.iter().zip(row_a.iter()).enumerate() {
+                // SAFETY: 4 bytes per pixel within row width.
+                unsafe { out.add(4 * x).cast::<[u8; 4]>().write_unaligned([r, g, b, a]) };
+            }
+        }
+        let tex = super::blend::make_panel_texture(&host.device, picture.width, picture.height)?;
+        Some((upload, footprint, tex))
     }
 
     pub(super) fn prepare_corner(panel: &Panel, (width, height, format): CornerOutput) -> Option<Prepared> {
@@ -844,6 +959,7 @@ mod copy {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         offset: [u32; 2],
+        blend: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource)>,
     }
 
     /// Panels for one output, with their immutable upload buffers kept alive.
@@ -933,7 +1049,7 @@ mod copy {
     }
 
     fn panel_copy_from(width: u32, height: u32, place: Place, panel: &Prepared) -> Option<PanelCopy> {
-        let Prepared { buffer, footprint, inset } = panel;
+        let Prepared { buffer, footprint, inset, blend } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
@@ -944,13 +1060,33 @@ mod copy {
             Place::Corner => [inset, inset],
             Place::Top => [(width - f.Width) / 2, inset],
         };
-        Some(PanelCopy { buffer: buffer.clone(), footprint: *footprint, offset })
+        Some(PanelCopy { buffer: buffer.clone(), footprint: *footprint, offset, blend: blend.clone() })
     }
 
-    /// Records into `list` the copies of the panels shown into `back` (in
-    /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
+    fn barrier(
+        resource: &ID3D12Resource,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+    ) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: borrowed for the ResourceBarrier call.
+                    pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
+
+    /// Records into `list` the copies (or translucent D3D12 alpha-blended draws)
+    /// of the panels shown into `back` (in the copy-destination state, `width` x
+    /// `height` of `format`), drawing a panel first if it changed. Returns the
+    /// resources to keep alive until the list has run; `None` if nothing was
     /// recorded.
     pub(crate) fn record(
         host: &crate::host::Host,
@@ -961,6 +1097,62 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let panels = prepare(host, format, width, height)?;
+        let can_blend = panels.0.iter().all(|p| p.blend.is_some());
+        if can_blend
+            && let Some(pass) = super::blend::pass(&host.device)
+            && let Some(pipeline) = pass.pipeline(&host.device, format)
+        {
+            let mut keep = Vec::with_capacity(panels.0.len() * 2);
+            let mut to_srv = Vec::with_capacity(panels.0.len() + 1);
+            let mut to_copy = Vec::with_capacity(panels.0.len() + 1);
+            for panel in &panels.0 {
+                let Some((upload, fp, tex)) = &panel.blend else { continue };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: borrowed for CopyTextureRegion.
+                    pResource: unsafe { std::mem::transmute_copy(tex) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: borrowed for CopyTextureRegion.
+                    pResource: unsafe { std::mem::transmute_copy(upload) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp },
+                };
+                // SAFETY: open list, `tex` starts in COPY_DEST.
+                unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+                to_srv.push(barrier(tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                to_copy.push(barrier(tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+                keep.push(upload.clone());
+                keep.push(tex.clone());
+            }
+            to_srv.push(barrier(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET));
+            to_copy.push(barrier(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST));
+            // SAFETY: open present list; transitions prepare back and panel SRVs.
+            unsafe { list.ResourceBarrier(&to_srv) };
+            let paper_white = if format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
+                crate::hdr::paper_white()
+            } else {
+                0.0
+            };
+            let target = host.rtv(0, Some(back), None);
+            pass.begin(list, target, &pipeline);
+            for panel in &panels.0 {
+                let Some((_, fp, tex)) = &panel.blend else { continue };
+                pass.draw_panel(
+                    &host.device,
+                    list,
+                    tex,
+                    panel.offset,
+                    (fp.Footprint.Width, fp.Footprint.Height),
+                    format,
+                    paper_white,
+                );
+            }
+            // SAFETY: restore back to COPY_DEST and panel textures to COPY_DEST.
+            unsafe { list.ResourceBarrier(&to_copy) };
+            return Some(keep);
+        }
         panels.record(list, back);
         Some(panels.0.into_iter().map(|p| p.buffer).collect())
     }
@@ -972,10 +1164,12 @@ mod theme_tests {
 
     #[test]
     fn overlay_palette_parses_presets_and_token_overrides() {
+        assert_eq!(OverlayPalette::parse("biza"), OverlayPalette::BIZA);
+        assert_eq!(OverlayPalette::parse("bta6"), OverlayPalette::BIZA);
         assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::EMBER);
         assert_eq!(OverlayPalette::parse("paper"), OverlayPalette::PAPER);
         assert_eq!(OverlayPalette::parse("ink"), OverlayPalette::INK);
-        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::EMBER);
+        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::BIZA);
 
         let custom = OverlayPalette::parse("obsidian;accent=#ff5500;bg=#101010;ok=#00ff88");
         assert_eq!(custom.bg, [0x10, 0x10, 0x10]);

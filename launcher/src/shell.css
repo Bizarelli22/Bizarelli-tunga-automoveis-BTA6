@@ -782,11 +782,17 @@ select:disabled {
 
 .section-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line);
+}
+
+.quick-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 .section-title {
@@ -1481,4 +1487,236 @@ select:disabled {
 .runtime-tag.setup-tag-ok {
   color: var(--ok);
   border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+
+
+/* ============================================================================
+ * Biza's Launcher (BTA6) — Signature Identity Layer
+ * ============================================================================ */
+:root[data-theme="biza"] .workspace {
+  position: relative;
+  background:
+    linear-gradient(105deg, rgba(8, 10, 14, 0.88) 0%, rgba(8, 10, 14, 0.72) 55%, rgba(8, 10, 14, 0.86) 100%),
+    url("/biza-cover.jpg") center / cover no-repeat;
+}
+
+:root[data-theme="biza"] .canvas {
+  background: transparent;
+}
+
+:root[data-theme="biza"] .setup-steps,
+:root[data-theme="biza"] .quick-card,
+:root[data-theme="biza"] .mod-card,
+:root[data-theme="biza"] .runtimes-dir,
+:root[data-theme="biza"] .fact-item {
+  background: rgba(16, 19, 25, 0.78);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(234, 179, 8, 0.16);
+}
+
+.biza-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 14px 12px;
+  user-select: none;
+}
+
+.biza-brand-logo {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 2px solid rgba(234, 179, 8, 0.75);
+  box-shadow: 0 0 16px rgba(234, 179, 8, 0.35);
+  flex-shrink: 0;
+}
+
+.biza-brand-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.1;
+}
+
+.biza-brand-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: #f8fafc;
+  letter-spacing: -0.01em;
+}
+
+.biza-brand-sub {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #eab308;
+  text-transform: uppercase;
+  margin-top: 3px;
+}
+
+.rail-cta-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 10px 10px;
+}
+
+.rail-cta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  transition: transform 0.12s ease, filter 0.15s ease;
+}
+
+.rail-cta:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.rail-cta-community {
+  background: linear-gradient(135deg, #16a34a, #15803d);
+  color: #f0fdf4;
+  border-color: rgba(74, 222, 128, 0.35);
+}
+
+.rail-cta-support {
+  background: linear-gradient(135deg, #facc15, #eab308);
+  color: #140f02;
+  border-color: rgba(254, 240, 138, 0.45);
+}
+
+.rail-cta-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.rail-cta-title {
+  font-size: 12.5px;
+  font-weight: 800;
+}
+
+.rail-cta-sub {
+  font-size: 10.5px;
+  opacity: 0.85;
+  font-weight: 600;
+}
+
+:root[data-theme="biza"] .btn.primary.btn-launch {
+  background: linear-gradient(135deg, #22c55e, #16a34a);
+  color: #052e16;
+  font-weight: 800;
+  box-shadow: 0 0 18px rgba(34, 197, 94, 0.35);
+}
+
+:root[data-theme="biza"] .btn.primary.btn-launch:hover {
+  filter: brightness(1.08);
+}
+
+.mods-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.mods-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mod-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+}
+
+.mod-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mod-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.mod-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: rgba(234, 179, 8, 0.16);
+  color: #facc15;
+  text-transform: uppercase;
+}
+
+.mod-card-desc {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.support-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(4, 6, 10, 0.78);
+  backdrop-filter: blur(6px);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.support-modal-backdrop[hidden] {
+  display: none;
+}
+
+.support-modal {
+  width: 410px;
+  max-width: 92vw;
+  background: #10141c;
+  border: 1px solid rgba(234, 179, 8, 0.38);
+  border-radius: 14px;
+  padding: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  text-align: center;
+}
+
+.support-qr {
+  width: 190px;
+  height: 190px;
+  border-radius: 10px;
+  margin: 0 auto;
+  background: #fff;
+  padding: 6px;
+}
+
+.support-pix-key {
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  word-break: break-all;
+  color: #facc15;
 }

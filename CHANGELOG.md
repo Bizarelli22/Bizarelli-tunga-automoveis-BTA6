@@ -1,41 +1,40 @@
-# Changelog — BTA6 Runtime
+# Changelog — BTA6 Runtime & Biza's Launcher
 
-All notable engineering optimizations and stability changes introduced in this fork (licensed under GPL-3.0-or-later).
+All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
+
+## 2026-12-21 — Waves 1–4C: Multi-Hour VRAM Eviction, Clean Water & Post-Pause RT, Sharp Hair/Faces & Foolproof Biza's Launcher
+
+### Multi-Hour VRAM & Memory Sovereignty (Wave 4C)
+- **Placed-Texture Eviction on Pager Unmap (`LARP_PLACED_UNMAP_EVICT=1`, default ON):** Detaches GPU ranges released by `pager::free_map`, invalidates staged views in batches (`record_changes`), and retires host D3D12 copies behind in-flight submissions. Eliminates monotonic `PLACED_TEXTURES` VRAM growth during multi-hour sessions and stale-address texture flashes (`placed_textures=12`, `placed_evicted_held=0`, `-453 MB` Peak RSS to `9.07 GB`, `-47%` worst frame time, `0.0%` stutter, `40 ms` warm preload).
+- **Opt-In Ped Mip-Cap Protection (`LARP_MIP_CAP_MODE=peds`):** Detours `tex_stream_budget_fit` to keep character/ped `.ttpf` textures at full mip 0 under 8 GB VRAM pressure while pacing world texture transitions with hysteresis.
+
+### Water, Reflections & Zero 1-Second Post-Pause Blotch (Waves 1, 2 & 4B)
+- **Eliminated 1-Second Post-Pause Water/Scene Blotch (`rt.rs`):** `LARP_RT_HOLD_FRAMES` (60 frames on AMD) now re-arms only after real loading screens (`>= 256` BLAS builds/rehydrates during the gap), never after pause menu, map, phone, or Alt+Tab. Ray-traced water reflections and shadows resume on frame 1 after unpausing.
+- **Format-Alias WAR/RAW Barriers (`texture.rs`):** Brackets format-alias copies into placed views with enhanced barriers (`SHADER_RESOURCE -> COPY_DEST` / `COPY_DEST -> SHADER_RESOURCE`), preventing stale AMD TCC/L2 texel reads.
+- **Selective `R11G11B10_FLOAT` Water Color Alias Isolation (`poolheap.rs`, `LARP_ALIAS_OWN=26`):** Keeps format 26 (scene color sampled by water) isolated inside the alias pool while charging only its own bytes (`+12 MB` on 8 GB GPUs).
+- **Full-Resolution Water Resolve (`draw/water.rs`), Auto-Reactive FSR Mask (`reactive.rs`) & Clean 92-Shader Precision Pack:** Restored 92 clean precision shader replacements (`refused=0`), `wide_tiles`, Rain Fix, NaN protection, `ddx/ddy` derivative protection, 12 bake pixel shaders, linear-clamp fallback samplers, explicit road normal gradients (`sampleGrad`), and distant night window barriers.
+
+### Character Hair, Faces, Fog & Frame Pacing (Waves 3 & 4A)
+- **Hair & Face Fidelity:** Added `LARP_TEXTURE_BIAS=auto` (`-1.371 -> -0.791` eased secondary LOD bias), sun tiled hair shadows (`hair_tile_shadows`), recording-time hair color LUT copies (`hairtables.rs`), and high-frequency micro-detail damping in `reactive.rs` preserving multi-frame TAA on 1 px hair/beard strands.
+- **Per-Thread Windows High-Resolution Waitable Timer (`LARP_FRAME_WAITABLE_TIMER=1`, default ON):** Achieves `±0.1 ms` 60 FPS cap precision (`16.5–16.9 ms`) and raises native `WorldFPS min` to `32.3 FPS` with zero FPS tax; adaptive blocking-flip pacer (`LARP_FRAME_PACING=1`) included as opt-in.
+- **BTA6 Lab (`F4`) Auto-Language Sync:** Automatically follows the game's language across 10 locales (`pt-BR`, `en-US`, `es-MX`, `fr-FR`, `de-DE`, `it-IT`, `pl-PL`, `ru-RU`, `tr-TR`, `zh-CN`).
+
+### Foolproof Biza's Launcher v2.0 Hardening (`46/46` unit tests passing)
+- **Smart Game-Root Auto-Resolution (`resolve_game_dir`):** Selecting an outer game folder, `game/`/`Content/`/`bin/`, or the target executable directly resolves and syncs immediately in the UI and command builder.
+- **1-Click Legacy Recomp & Proxy Quarantine (`System → Quarantine conflicts`):** Safely moves leftover legacy executables, stray proxy DLLs (`d3d12.dll`, `dxgi.dll`, `winmm.dll`), and hijacking `HKCU\Environment` variables into `_bta6_quarantine_backup\` without touching base files or saves.
+- **Hardware-Safe Guardrails & 1-Click `Auto-Calibrar PC`:** Disables incompatible NVIDIA DLSS controls on AMD/Intel GPUs, marks `dlss-rr`/`dlss-int8` as `not_needed` on AMD/Intel, warns about `Series X` on `< 10.5 GB` VRAM, routes driver links per GPU vendor, and configures optimal native-FPS defaults in one click.
+- **`PLAY_BTA6.ps1` Hardening:** Safe `$PSScriptRoot` fallback when pasted interactively + recursive target lookup.
 
 ## 2026-12-14 — Universal VRAM Sovereignty, T-GRAAL-10 Native FPS & Clean Unpause
 
 ### Shaders & Native Performance (`FG=off`)
-- **Multi-Vendor NaN-Safe Hardware Float Intrinsics (`LARP_HOST_FLOAT=63`, `T-GRAAL-10`):** Enables 6 strictly NaN-safe hardware intrinsics (`FMax/FMin`, constant-factor `legacy_mul`, `med3`/`Saturate`, 1-op `legacyF32ToF16`, direct `Sin/Cos`, non-strict `FMad` outside `SV_Position/SV_Depth`) across AMD, NVIDIA, and Intel while keeping `amd_strict_fp()` intact against black patches (`0` black patches verified). Paired A/B (`FG=off`): **`39.13 FPS` native avg (`+3.53 FPS` vs. baseline)**, **`29.43` 1% low**, **`24.18` 0.1% low**, **`-498 MB` Peak RSS**, **`-648 MB` Peak Private**.
+- **Multi-Vendor NaN-Safe Hardware Float Intrinsics (`LARP_HOST_FLOAT`, `T-GRAAL-10`):** Enables strictly NaN-safe hardware intrinsics across AMD (`23`), NVIDIA (`63`), and Intel while keeping `amd_strict_fp()` intact against black patches.
 
 ### Universal VRAM Management (6–24+ GB GPUs)
-- **Universal DXGI Auto-Headroom (`LARP_AUTO_CARD_HEADROOM=1`):** Automatically reserves anti-paging VRAM headroom when `--card-budget` is omitted (`<= 8.5 GiB`: `max(15%, 768 MiB)` floor `4 GiB`; `<= 13 GiB`: `512 MiB`; `> 13 GiB`: `256 MiB`).
-- **3-Tier `texheap` Block Sizing (`32 / 64 / 128 MiB`):** Selects `64 MiB` D3D12MA blocks on 8 GB GPUs (`-399 MB` peak VRAM vs. `128 MiB`, `0.0%` stutter and zero `no_room` compaction storms vs. `32 MiB`).
-- **Idle Command Allocator Trimming (`LARP_ALLOCATOR_TRIM=1`):** Reclaims excess idle `ID3D12CommandAllocator`s after draw-call peaks.
-- **Cold `Pool::Copies` VRAM LRU Eviction (`LARP_COPIES_LRU_EVICT=1`):** Tightens `LOOSE` mapped windows under VRAM pressure and fence-safely evicts cold unreferenced `CARDED` mirrors.
+- **Universal DXGI Auto-Headroom (`LARP_AUTO_CARD_HEADROOM=1`):** Automatically reserves anti-paging VRAM headroom when `--card-budget` is omitted.
+- **3-Tier `texheap` Block Sizing (`32 / 64 / 128 MiB`):** Selects `64 MiB` D3D12MA blocks on 8 GB GPUs (`-399 MB` peak VRAM vs. `128 MiB`).
+- **Idle Command Allocator Trimming (`LARP_ALLOCATOR_TRIM=1`)** and **Cold `Pool::Copies` VRAM LRU Eviction (`LARP_COPIES_LRU_EVICT=1`)**.
 
 ### Visual Quality & Pause/Unpause Stability
-- **Clean Unpause Without White Exposure Flash (`fsr.rs`):** Preserves FSR 3.1 internal auto-exposure history (`title.reset`) on menu exit while retaining the `PAUSE_EPOCH` static BLAS rehydration bump for mirrors, glass, and shadows.
-- **Series S Visual Guardrails (`dlss.rs`, `settings.rs`):** Raises `upscaler_mode = native` fallback on `series-s` from `0.667` to `0.77` (`ultra quality`), lowers default `upscaler_sharpening` to `0.1`, and documents `global_illumination_quality = ultra` light-bleed caveat on `series-s`.
-
-## Previous Mainline
-
-### Ray Tracing & GPU Pipeline
-- **Static BLAS Rehydrate Deduplication (`BLAKE3` 64-bit recipe):** Fingerprints flags, geometry descriptors, vertex/index buffer addresses, decode sources, and 48-byte transform matrices for static BLAS rehydrates (`LARP_RT_REHYDRATE_DEDUP=0` opts out). Eliminated `5,888+` redundant static BLAS rebuilds in a 5-minute open-world workload.
-- **Decoded `format-53` Index Buffer Reuse:** Reuses decoded index buffers across updatable BLAS updates instead of reallocating per frame.
-- **AMD FSR 3.1 KeyValue Tuning API:** Exposes `FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE` with conservative clamps via opt-in env vars (`LARP_FSR_SHADING_CHANGE_SCALE`, `LARP_FSR_REACTIVE_SCALE`, `LARP_FSR_VELOCITY_FACTOR`, `LARP_FSR_ACCUMULATION_PER_FRAME`, `LARP_FSR_MIN_DISOCCLUSION`) at `0.00 ms` GPU overhead.
-
-### Memory & 8 GB VRAM Efficiency
-- **Windows SegmentHeap PE Manifest:** Reduces private commit fragmentation under long streaming sessions.
-- **Lazy `SEC_RESERVE` Virtual Commit:** Defers physical commit on `>= 16 MiB` `XMemAllocatePhysicalPages` allocations until touched.
-- **64 KiB Tiled Alias-Pool Packing (AMD RDNA):** Packs small tiled allocations natively on AMD RDNA GPUs.
-- **2 MiB Reserved Geometry Chunks (`<= 8 GB` GPUs):** Lowers geometry heap granularity overhead on 8 GB cards.
-- **2 MiB Zeroed Small-UAV Slabs:** Packs `<= 64 KiB` device-local UAV buffers into pre-zeroed 2 MiB slabs.
-- **Driver Cache Working-Set Trimmer (120 s):** Periodically trims inactive AMD/NVIDIA shader cache mappings from the process working set.
-
-### CPU Frame Pacing, Stability & Tooling
-- **Lock-Free `SmallSlab` Heap Creation:** Moves `2 MiB` `CreateHeap` outside the pool mutex via single-flight condvar.
-- **Bounded `4 MiB` TLS Bounce Buffer (`dstorage`):** Reuses thread-local bounce buffers with `512 KiB` trim on plain reads.
-- **Streaming Burst Hardening:** Raises burst change/ended logs to `2^18` (`MET_LOOK=4096`), binds zeros for unset root CBVs/heap tables, clamps VB/IB sizes, and adds `HOLD_STUCK` 180 s pipeline deadlock guard.
-- **Loading Screen Ring Deck:** Fisher-Yates shuffled crossfade ring deck eliminating black loading frames with `0 B` retained during active gameplay.
-- **Clean `WM_CLOSE` Exit & `cfg(pgo_gen)` Support:** Enables deterministic Profile-Guided Optimization collection without crashing on exit.
-- **Portable Hardware-Adaptive Launcher (`PLAY_BTA6.ps1`):** Auto-detects Tier 0–4 GPU VRAM, system RAM (`<= 18 GB` low-RAM guardrail), CPU threads, and monitor resolution.
+- **Clean Unpause Without White Exposure Flash (`fsr.rs`):** Preserves FSR 3.1 internal auto-exposure history (`title.reset`) on menu exit while retaining the `PAUSE_EPOCH` static BLAS rehydration bump.
+- **Series S Visual Guardrails (`dlss.rs`, `settings.rs`):** Raises `upscaler_mode = native` fallback on `series-s` to `0.77` (`ultra quality`) and lowers default `upscaler_sharpening` to `0.1`.

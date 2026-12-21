@@ -53,17 +53,6 @@ struct Package {
 
 const PACKAGES: &[Package] = &[
     Package {
-        id: "shaders",
-        title: "VODKA replacement shaders (v0.6.1)",
-        detail: "VODKA's fixed shaders for the game, taken from VODKA's own v0.6.1 release on GitHub (skuza-oss/vodka).",
-        folder: "shader-replace",
-        source: Source::Archive {
-            url: "https://github.com/skuza-oss/vodka/releases/download/v0.6.1/vodka-win64.zip",
-            pin: Some("c8ad9fe90938b6ad6d34b4731242c82a784f9336a2f5aef1c100bb2020b69ec4"),
-        },
-        members: include!(concat!(env!("OUT_DIR"), "/shader_pack.rs")),
-    },
-    Package {
         id: "agility",
         title: "Direct3D 12 Agility SDK 1.620.2",
         detail: "Microsoft’s Direct3D 12 runtime.",
@@ -319,14 +308,46 @@ enum State {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Status {
     id: &'static str,
     title: &'static str,
     detail: &'static str,
     folder: &'static str,
     status: State,
+    /// GPU-adaptive necessity tier: `"required"`, `"recommended"`, `"optional"`, or `"not_needed"`.
+    tier: &'static str,
+    /// Human-readable reason for the tier on the user's detected GPU.
+    tier_reason: &'static str,
     missing: Vec<&'static str>,
     mismatched: Vec<&'static str>,
+}
+
+fn package_tier(id: &str, vendor: &str) -> (&'static str, &'static str) {
+    match id {
+        "agility" | "sdl" => ("required", "Required on all Windows PCs"),
+        "fsr" => match vendor {
+            "amd" => ("required", "Recommended & Required for AMD Radeon GPUs"),
+            _ => ("required", "Universal D3D12 fallback & Frame Generation"),
+        },
+        "dlss" | "dlss-rr" | "dlss_rr" => match vendor {
+            "nvidia" => ("recommended", "Recommended for your NVIDIA GeForce RTX GPU"),
+            "amd" => ("not_needed", "NVIDIA RTX only — not needed on AMD Radeon"),
+            "intel" => ("not_needed", "NVIDIA RTX only — not needed on Intel Arc"),
+            _ => ("optional", "NVIDIA GeForce RTX GPUs only"),
+        },
+        "dlss-int8" | "streamline" | "mfg" => match vendor {
+            "nvidia" => ("optional", "Optional NVIDIA DLSS Frame Generation / INT8 / Reflex"),
+            "amd" => ("not_needed", "NVIDIA RTX only — not needed on AMD Radeon"),
+            "intel" => ("not_needed", "NVIDIA RTX only — not needed on Intel Arc"),
+            _ => ("optional", "NVIDIA GeForce RTX GPUs only"),
+        },
+        "xess" => match vendor {
+            "intel" => ("recommended", "Recommended for your Intel Arc GPU"),
+            _ => ("optional", "Optional cross-vendor Intel XeSS upscaler"),
+        },
+        _ => ("optional", "Optional component"),
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -374,7 +395,14 @@ fn status(root: &Path, package: &Package) -> Status {
     let mut missing = Vec::new();
     let mut mismatched = Vec::new();
     for member in package.members {
-        let file = dir.join(member.name);
+        let mut file = dir.join(member.name);
+        // Accept legacy `sdl3-license.txt` alongside `LICENSE.txt` for SDL3 so upgraded installs verify cleanly.
+        if !file.is_file() && package.id == "sdl" && member.name == "LICENSE.txt" {
+            let alt = dir.join("sdl3-license.txt");
+            if alt.is_file() {
+                file = alt;
+            }
+        }
         if !file.is_file() {
             missing.push(member.name);
         } else if !File::open(file)
@@ -392,36 +420,51 @@ fn status(root: &Path, package: &Package) -> Status {
     } else {
         State::Verified
     };
+    let (tier, tier_reason) = package_tier(package.id, crate::hardware::primary_vendor());
     Status {
         id: package.id,
         title: package.title,
         detail: package.detail,
         folder: package.folder,
         status,
+        tier,
+        tier_reason,
         missing,
         mismatched,
     }
 }
 
 pub fn list(root: Option<&Path>) -> Vec<Status> {
-    PACKAGES
+    let vendor = crate::hardware::primary_vendor();
+    let mut items: Vec<Status> = PACKAGES
         .iter()
         .map(|package| {
             if let Some(root) = root {
                 status(root, package)
             } else {
+                let (tier, tier_reason) = package_tier(package.id, vendor);
                 Status {
                     id: package.id,
                     title: package.title,
                     detail: package.detail,
                     folder: package.folder,
                     status: State::Missing,
+                    tier,
+                    tier_reason,
                     missing: package.members.iter().map(|file| file.name).collect(),
                     mismatched: Vec::new(),
                 }
             }
         })
-        .collect()
+        .collect();
+    // Sort required -> recommended -> optional -> not_needed so every PC sees its essentials first.
+    items.sort_by_key(|s| match s.tier {
+        "required" => 0u8,
+        "recommended" => 1,
+        "optional" => 2,
+        _ => 3,
+    });
+    items
 }
 
 fn download(
@@ -538,8 +581,7 @@ fn install_one(
     let made = !dir.exists();
     fs::create_dir_all(&dir)?;
     let result = install_into(app, client, package, current, &dir);
-    // A failed first install leaves no empty folder behind: an empty
-    // shader-replace would let Play start without VODKA's shaders.
+    // A failed first install leaves no empty folder behind.
     if result.is_err() && made {
         let _ = fs::remove_dir(&dir); // only an empty folder is removed
     }
@@ -594,7 +636,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
-        .user_agent("LARP Launcher/0.1")
+        .user_agent("BizasLauncher/2.0")
         .build()?;
     if let Some(id) = id {
         let package = lookup(id)?;
@@ -605,9 +647,13 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let mut errors = Vec::new();
-    // vodka-rdna: "install all" takes VODKA's shaders and what an AMD card uses. NVIDIA's DLSS,
-    // Streamline and MFG-Unlocker, and Intel's XeSS, stay single installs.
-    for package in PACKAGES.iter().filter(|p| matches!(p.id, "shaders" | "agility" | "sdl" | "fsr")) {
+    let vendor = crate::hardware::primary_vendor();
+    // BTA6: "install all" adapts automatically to the detected PC's GPU vendor —
+    // installs all required core SDKs + GPU-specific recommended SDKs (e.g. DLSS on NVIDIA,
+    // XeSS on Intel, Agility+SDL3+FSR on AMD).
+    for package in PACKAGES.iter().filter(|p| {
+        matches!(package_tier(p.id, vendor).0, "required" | "recommended")
+    }) {
         let current = status(root, package);
         if current.status == State::Missing
             && let Err(error) = install_one(app, &client, root, package, &current)
@@ -692,5 +738,17 @@ mod tests {
         assert!(stage("modified".as_bytes(), temp.path(), &member).is_err());
         assert_eq!(fs::read_to_string(old).unwrap(), "original");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn nvidia_only_runtimes_are_marked_not_needed_on_amd_and_intel() {
+        for id in ["dlss", "dlss-rr", "dlss-int8", "streamline", "mfg"] {
+            assert_eq!(package_tier(id, "amd").0, "not_needed", "{id} on amd");
+            assert_eq!(package_tier(id, "intel").0, "not_needed", "{id} on intel");
+        }
+        assert_eq!(package_tier("dlss", "nvidia").0, "recommended");
+        assert_eq!(package_tier("dlss-rr", "nvidia").0, "recommended");
+        assert_eq!(package_tier("fsr", "amd").0, "required");
+        assert_eq!(package_tier("xess", "intel").0, "recommended");
     }
 }

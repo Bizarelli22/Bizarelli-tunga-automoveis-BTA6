@@ -3,6 +3,7 @@
 mod bindings;
 mod config;
 mod hardware;
+mod mods;
 mod pcsetup;
 mod process;
 mod report;
@@ -69,8 +70,17 @@ fn hardware_info() -> hardware::Hardware {
 }
 
 #[tauri::command]
-fn check_path(key: String, path: PathBuf) -> Reply<()> {
-    reply(validate_path(&key, &path))
+fn check_path(key: String, path: PathBuf) -> Reply<String> {
+    reply(validate_path(&key, &path).map(|()| {
+        if key == "gameDir" {
+            config::resolve_game_dir(&path)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            path.to_string_lossy().into_owned()
+        }
+    }))
 }
 
 #[tauri::command]
@@ -210,8 +220,8 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+async fn check_update(larp_exe: Option<PathBuf>) -> Reply<updater::UpdateInfo> {
+    async_runtime::spawn_blocking(move || Ok(updater::check(larp_exe.as_deref())))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -221,6 +231,7 @@ async fn install_update(
     app: AppHandle,
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
+    target: Option<updater::UpdateTarget>,
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
@@ -231,9 +242,9 @@ async fn install_update(
                 .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
             ensure!(
                 !state.runner.busy(),
-                "Stop VODKA before installing an update"
+                "Stop BTA6 before installing an update"
             );
-            updater::install_and_restart(&app, &state.base, &larp_exe)
+            updater::install_target(&app, &state.base, &larp_exe, target.unwrap_or_default())
         })())
     })
     .await
@@ -242,8 +253,11 @@ async fn install_update(
 
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
-    ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
+    ("bta6-community", "https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6"),
+    ("bta6-releases", "https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6/releases"),
+    ("bta6-livepix", "https://livepix.gg/bizarelli"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("amd-driver", "https://www.amd.com/en/support"),
 ];
 
 /// The folder `vodka.exe` runs from (its runtimes, the MFG ini), or the
@@ -318,6 +332,34 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
 }
 
 #[tauri::command]
+fn list_mods(state: State<'_, Launcher>, config: Config) -> Vec<mods::ModEntry> {
+    let root = runtime_root(&state, &config);
+    mods::list(&root, config.launch.ultrawide, &config.paths.shader_replace)
+}
+
+#[tauri::command]
+fn toggle_mod(state: State<'_, Launcher>, config: Config, id: String) -> Reply<bool> {
+    let root = runtime_root(&state, &config);
+    reply(mods::toggle(&root, &id))
+}
+
+#[tauri::command]
+fn open_mods_dir(state: State<'_, Launcher>, config: Config) -> Reply<String> {
+    let root = runtime_root(&state, &config);
+    reply(mods::ensure_mods_dir(&root).and_then(|dir| {
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(&dir)
+            .spawn()
+            .context("Opening the mods folder")?;
+        Ok(dir.display().to_string())
+    }))
+}
+
+#[tauri::command]
 async fn zip_logs(state: State<'_, Launcher>, config: Config) -> Reply<String> {
     let root = runtime_root(&state, &config);
     let base = state.base.clone();
@@ -330,7 +372,7 @@ async fn zip_logs(state: State<'_, Launcher>, config: Config) -> Reply<String> {
 /// The build's identity (`build.rs`), kept in the executable as
 /// `VODKA-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("BTA6-LAUNCHER-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 fn main() {
     std::hint::black_box(BUILD_ID);
@@ -338,18 +380,11 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             updater::cleanup_old_launcher();
-            let user_data = Path::new("F:/UserData");
-            let portable = std::env::current_exe()
+            // Always run portable beside BizasLauncher.exe so cache/config/saves stay self-contained.
+            let base = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| dir.join("launcher-config.json").is_file());
-            let base = if let Some(dir) = portable {
-                dir
-            } else if user_data.is_dir() {
-                user_data.join("vodka-rdna-launcher")
-            } else {
-                app.path().app_config_dir()?
-            };
+                .unwrap_or_else(|| app.path().app_config_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             let cache_dir = Config::load(&base)
@@ -399,7 +434,10 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            list_mods,
+            toggle_mod,
+            open_mods_dir,
         ])
         .run(tauri::generate_context!())
-        .expect("LARP Launcher failed to start");
+        .expect("Biza's Launcher failed to start");
 }

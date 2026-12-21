@@ -29,15 +29,53 @@ use std::time::SystemTime;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=bta6.manifest");
+    println!("cargo:rerun-if-changed=bta6.rc");
+    println!("cargo:rerun-if-changed=../../launcher/src-tauri/icons/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("bta6.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
+        embed_icon();
     }
     replacements();
     build_id();
+}
+
+/// Compiles `bta6.rc` (official BTA6 São Gonçalo icon) via Windows Kits `rc.exe`
+/// and links the resulting `.res` into `bta6.exe` for Explorer, Taskbar & Alt+Tab.
+fn embed_icon() {
+    #[cfg(windows)]
+    {
+        let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        let rc_file = manifest_dir.join("bta6.rc");
+        let ico_file = manifest_dir.join("../../launcher/src-tauri/icons/icon.ico");
+        if !rc_file.is_file() || !ico_file.is_file() {
+            return;
+        }
+        let out_res = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("bta6_icon.res");
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|v| v.path().join("x64").join("rc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        let rc_exe = found.pop().unwrap_or_else(|| PathBuf::from("rc.exe"));
+        if let Ok(out) = Command::new(&rc_exe)
+            .args(["/nologo", "/fo"])
+            .arg(&out_res)
+            .arg(&rc_file)
+            .output()
+            && out.status.success()
+            && out_res.is_file()
+        {
+            println!("cargo:rustc-link-arg-bins={}", out_res.display());
+        }
+    }
 }
 
 /// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit

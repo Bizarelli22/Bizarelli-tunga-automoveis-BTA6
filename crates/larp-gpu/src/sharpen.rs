@@ -143,26 +143,26 @@ RWTexture2D<float4> g_dst : register(u0);
 
 float3 sanitize(float3 c) {
     return float3(
-        (c.r > 0.0) ? min(c.r, 65000.0) : 0.0,
-        (c.g > 0.0) ? min(c.g, 65000.0) : 0.0,
-        (c.b > 0.0) ? min(c.b, 65000.0) : 0.0
+        (c.r > 0.0) ? min(c.r, 65504.0) : 0.0,
+        (c.g > 0.0) ? min(c.g, 65504.0) : 0.0,
+        (c.b > 0.0) ? min(c.b, 65504.0) : 0.0
     );
 }
 
 float4 load_clamped(int2 p) {
-    int2 q = clamp(p, int2(0, 0), int2((int)g_width - 1, (int)g_height - 1));
+    int2 max_coord = max(int2((int)g_width - 1, (int)g_height - 1), int2(0, 0));
+    int2 q = clamp(p, int2(0, 0), max_coord);
     return g_src.Load(int3(q, 0));
 }
 
 float3 to_work(float3 c) {
     c = sanitize(c);
 #if SHARPEN_HDR
-    // Hue-preserving perceptual Reinhard: maps linear [0, +inf) -> [0, 1)
-    // with ~gamma-2 perceptual spacing in shadows/midtones and smooth roll-off
-    // on bright specular highlights.
+    // Map full finite FP16 range into [0, 1] without clipping highlights above ~5000
+    // (upstream vodka v0.8.1 #3741), preserving hue and smooth shadow response.
     float m = max(c.r, max(c.g, c.b));
-    float tm = sqrt(m / (1.0 + m));
-    return (m > 1e-6) ? c * (tm / m) : float3(0.0, 0.0, 0.0);
+    float tm = sqrt(log2(1.0 + m) * (1.0 / 16.0));
+    return (m > 0.0) ? c * (tm / m) : float3(0.0, 0.0, 0.0);
 #else
     return saturate(c);
 #endif
@@ -172,15 +172,14 @@ float3 from_work(float3 t, float max_linear) {
 #if SHARPEN_HDR
     t = max(t, 0.0);
     float tm = max(t.r, max(t.g, t.b));
-    if (tm <= 1e-6) {
+    if (tm <= 1e-7) {
         return float3(0.0, 0.0, 0.0);
     }
-    float u = min(tm, 0.9999);
-    float u2 = u * u;
-    float m = u2 / max(1.0 - u2, 1e-4);
-    // Bound linear peak relative to local neighborhood so highlights never
-    // spike near the Reinhard asymptote into bloom blowups or fireflies.
+    float u = min(tm, 1.0);
+    float m = exp2(u * u * 16.0) - 1.0;
+    // Limit overshoot locally and at the FP16 storage ceiling.
     m = min(m, max_linear * 1.25 + 0.25);
+    m = min(m, 65504.0);
     return t * (m / tm);
 #else
     return saturate(t);
@@ -305,10 +304,21 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
+}
+
+/// Drops the idle sharpening scratch texture once sharpening is turned off.
+pub(crate) fn trim_disabled() {
+    if strength() <= 0.0
+        && let Some(Some(pass)) = PASS.get()
+        && let Ok(mut copy) = pass.copy.lock()
+    {
+        *copy = None;
+    }
 }
 
 impl Pass {

@@ -52,7 +52,28 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 69] = [
+const RUNTIME_ONLY: [&str; 95] = [
+    "LARP_RAIN_FIX",
+    "LARP_SECONDARY_MIP_BIAS",
+    "LARP_SECONDARY_BIAS",
+    "LARP_TEXTURE_BIAS",
+    "LARP_HAIR_TILE_SHADOWS",
+    "LARP_FRAME_PACING",
+    "LARP_FRAME_WAITABLE_TIMER",
+    "LARP_ALIAS_OWN",
+    "LARP_ALIAS_WHOLE",
+    "LARP_ALIAS_SHARE_MIN",
+    "LARP_PLACED_UNMAP_EVICT",
+    "LARP_TEXTURE_AT_CACHE",
+    "LARP_WINDOW_FENCE",
+    "LARP_OVERLAY_BLEND",
+    "LARP_FSR_AUTO_REACTIVE",
+    "LARP_FSR_REACTIVE_THRESHOLD",
+    "LARP_FSR_REACTIVE_MAX",
+    "LARP_RT_SCOPED_BARRIERS",
+    "LARP_LAZY_DEPTH_PLANES",
+    "LARP_ALIAS_TILED_SAFE",
+    "LARP_LAZY_PIPELINES",
     "LARP_ALLOCATOR_TRIM",
     "LARP_AUTO_CARD_HEADROOM",
     "LARP_COPIES_LRU_EVICT",
@@ -89,6 +110,9 @@ const RUNTIME_ONLY: [&str; 69] = [
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
+    "LARP_MIP_CAP_MODE",
+    "LARP_WORLD_MAX_CAP",
+    "LARP_TRACE_MIPS",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
@@ -122,6 +146,8 @@ const RUNTIME_ONLY: [&str; 69] = [
     "LARP_DSTORAGE_STAGING_MB",
     "LARP_JOIN_WAKE",
     "LARP_WAIT_SPIN_US",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_VRAM_DRAIN_RECOVER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -691,6 +717,10 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        for knob in ["LARP_PLACED_UNMAP_EVICT", "LARP_TEXTURE_AT_CACHE"] {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+            assert!(!larp_shader::SWITCHES.contains(&knob), "{knob} is a description input");
         }
     }
 

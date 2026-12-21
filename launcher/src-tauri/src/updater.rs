@@ -16,13 +16,9 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-// vodka-rdna: updates come from this fork's own releases only, never from
-// skuza-oss/vodka or its mirror, whose builds do not run on AMD cards.
-pub const REPO: &str = "VGLALALA/vodka-rdna";
+// BTA6: updates come exclusively from the official BTA6 GitHub releases.
+pub const REPO: &str = "Bizarelli22/Bizarelli-tunga-automoveis-BTA6";
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Source {
@@ -33,32 +29,33 @@ pub enum Source {
 impl Source {
     fn name(self) -> &'static str {
         match self {
-            Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
+            Source::GitHub | Source::Mirror => "GitHub",
         }
     }
 
     fn latest_api(self) -> String {
-        match self {
-            // The newest release, pre-releases included (`/releases/latest` skips those).
-            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases?per_page=1"),
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest".to_owned(),
-        }
+        format!("https://api.github.com/repos/{REPO}/releases?per_page=1")
     }
 
     fn latest_page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases/latest".to_owned(),
-        }
+        format!("https://github.com/{REPO}/releases")
     }
 }
-pub const ASSET_NAME: &str = "vodka-rdna-win64.zip";
+pub const ASSET_NAME: &str = "bta6-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateTarget {
+    Launcher,
+    Engine,
+    #[default]
+    Both,
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,13 +63,25 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: String,
     pub update_available: bool,
+    /// `true` when GitHub was reached cleanly; `false` when offline / unreachable (never blocks Play).
+    pub online: bool,
+    pub offline_reason: Option<String>,
+    pub no_release_yet: bool,
+    /// Separate per-component correlation (Biza's Launcher vs BTA6 Engine `bta6.exe`).
+    pub launcher_outdated: bool,
+    pub launcher_local_sha256: Option<String>,
+    pub launcher_remote_sha256: Option<String>,
+    pub engine_outdated: bool,
+    pub engine_exists: bool,
+    pub engine_local_sha256: Option<String>,
+    pub engine_remote_sha256: Option<String>,
     pub release_name: String,
     pub release_url: String,
     pub notes: String,
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
+    /// Which release host this came from ("GitHub").
     pub source: String,
 }
 
@@ -231,7 +240,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("BizasLauncher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -257,14 +266,81 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The newest vodka-rdna release on GitHub (no mirror: it carries VODKA's builds).
-pub fn check() -> Result<UpdateInfo> {
-    check_source(Source::GitHub).map_err(|github| anyhow!("Could not check for updates. GitHub: {github:#}"))
+fn sha256_file(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 
-fn check_source(source: Source) -> Result<UpdateInfo> {
+fn local_digests(core_exe: Option<&Path>) -> (Option<String>, bool, Option<String>) {
+    let launcher_sha = std::env::current_exe().ok().and_then(|p| sha256_file(&p));
+    let engine_path = core_exe.filter(|p| !p.as_os_str().is_empty());
+    let engine_exists = engine_path.is_some_and(Path::is_file);
+    let engine_sha = engine_path.and_then(sha256_file);
+    (launcher_sha, engine_exists, engine_sha)
+}
+
+fn parse_any_checksum(contents: &str, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| parse_checksum(contents, name))
+}
+
+/// Offline-first update check with per-component SHA-256 correlation against GitHub Releases.
+/// Never fails or blocks offline launch: network/DNS/timeout issues return `online: false`.
+pub fn check(core_exe: Option<&Path>) -> UpdateInfo {
+    let (launcher_local_sha256, engine_exists, engine_local_sha256) = local_digests(core_exe);
+    match check_source(
+        Source::GitHub,
+        launcher_local_sha256.clone(),
+        engine_exists,
+        engine_local_sha256.clone(),
+    ) {
+        Ok(info) => info,
+        Err(err) => UpdateInfo {
+            current_version: CURRENT_VERSION.to_owned(),
+            latest_version: CURRENT_VERSION.to_owned(),
+            update_available: false,
+            online: false,
+            offline_reason: Some(format!("{err:#}")),
+            no_release_yet: false,
+            launcher_outdated: false,
+            launcher_local_sha256,
+            launcher_remote_sha256: None,
+            engine_outdated: false,
+            engine_exists,
+            engine_local_sha256,
+            engine_remote_sha256: None,
+            release_name: String::new(),
+            release_url: Source::GitHub.latest_page(),
+            notes: String::new(),
+            asset_url: None,
+            asset_size: None,
+            checksums_url: None,
+            source: "Offline".to_owned(),
+        },
+    }
+}
+
+fn check_source(
+    source: Source,
+    launcher_local_sha256: Option<String>,
+    engine_exists: bool,
+    engine_local_sha256: Option<String>,
+) -> Result<UpdateInfo> {
     let url = source.latest_api();
-    let client = http_client(Duration::from_secs(20))?;
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
+        .user_agent(format!("BizasLauncher/{CURRENT_VERSION}"))
+        .build()
+        .context("Creating HTTP client for updater")?;
     let mut request = client.get(&url).header("Accept", "application/json");
     if source == Source::GitHub {
         request = request
@@ -274,7 +350,7 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
     let name = source.name();
     let response = request
         .send()
-        .with_context(|| format!("Checking {name} for VODKA updates"))?;
+        .with_context(|| format!("Sem conexão com {name} (Modo Offline)"))?;
     ensure!(
         response.status().is_success(),
         "{name} returned HTTP {}",
@@ -283,14 +359,31 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
     let body = response
         .text()
         .with_context(|| format!("Reading the {name} release response"))?;
-    let release: GitHubRelease = match source {
-        Source::GitHub => serde_json::from_str::<Vec<GitHubRelease>>(&body)
-            .with_context(|| format!("Parsing the {name} release list"))?
-            .into_iter()
-            .next()
-            .context("vodka-rdna has no release yet")?,
-        Source::Mirror => serde_json::from_str(&body)
-            .with_context(|| format!("Parsing the {name} release metadata"))?,
+    let releases: Vec<GitHubRelease> = serde_json::from_str(&body)
+        .with_context(|| format!("Parsing the {name} release list"))?;
+    let Some(release) = releases.into_iter().next() else {
+        return Ok(UpdateInfo {
+            current_version: CURRENT_VERSION.to_owned(),
+            latest_version: CURRENT_VERSION.to_owned(),
+            update_available: false,
+            online: true,
+            offline_reason: None,
+            no_release_yet: true,
+            launcher_outdated: false,
+            launcher_local_sha256,
+            launcher_remote_sha256: None,
+            engine_outdated: false,
+            engine_exists,
+            engine_local_sha256,
+            engine_remote_sha256: None,
+            release_name: String::new(),
+            release_url: source.latest_page(),
+            notes: String::new(),
+            asset_url: None,
+            asset_size: None,
+            checksums_url: None,
+            source: name.to_owned(),
+        });
     };
     let latest_version = release
         .tag_name
@@ -305,12 +398,61 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
-    let update_available = is_newer(CURRENT_VERSION, &latest_version) && asset.is_some();
+
+    // Fetch SHA256SUMS.txt (tiny text manifest) when available to correlate
+    // BizasLauncher.exe and bta6.exe independently by cryptographic hash.
+    let (launcher_remote_sha256, engine_remote_sha256) = if let Some(sums_asset) = checksums
+        && allowed_update_url(&sums_asset.browser_download_url)
+    {
+        match client
+            .get(&sums_asset.browser_download_url)
+            .send()
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.text().ok())
+        {
+            Some(text) => (
+                parse_any_checksum(&text, &["BizasLauncher.exe", "bizas-launcher.exe"]),
+                parse_any_checksum(&text, &["bta6.exe", "vodka.exe"]),
+            ),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let version_newer = is_newer(CURRENT_VERSION, &latest_version);
+    let launcher_hash_differs = match (&launcher_local_sha256, &launcher_remote_sha256) {
+        (Some(local), Some(remote)) => !local.eq_ignore_ascii_case(remote),
+        _ => false,
+    };
+    let engine_hash_differs = match (&engine_local_sha256, &engine_remote_sha256) {
+        (Some(local), Some(remote)) => !local.eq_ignore_ascii_case(remote),
+        _ => false,
+    };
+
+    let has_pkg = asset.is_some();
+    let launcher_outdated = has_pkg && (version_newer || launcher_hash_differs);
+    let engine_outdated = has_pkg
+        && (!engine_exists
+            || engine_hash_differs
+            || (engine_remote_sha256.is_none() && version_newer));
+    let update_available = launcher_outdated || engine_outdated;
 
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_owned(),
         latest_version,
         update_available,
+        online: true,
+        offline_reason: None,
+        no_release_yet: false,
+        launcher_outdated,
+        launcher_local_sha256,
+        launcher_remote_sha256,
+        engine_outdated,
+        engine_exists,
+        engine_local_sha256,
+        engine_remote_sha256,
         release_name: if release.name.trim().is_empty() {
             release.tag_name
         } else {
@@ -350,7 +492,7 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-rdna-win64.zip")?;
+        .context("Release is missing bta6-win64.zip")?;
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -388,14 +530,14 @@ fn download_verified_zip(
     emit_progress(
         app,
         "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
+        format!("Downloading BTA6 v{}…", info.latest_version),
         0,
         info.asset_size,
     );
     let mut response = client
         .get(asset_url)
         .send()
-        .context("Downloading vodka-win64.zip")?;
+        .context("Downloading bta6-win64.zip")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -432,7 +574,7 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
+                format!("Downloading BTA6 v{}…", info.latest_version),
                 downloaded,
                 total,
             );
@@ -479,7 +621,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
+            "bta6.exe" | "bizas-launcher.exe" | "BizasLauncher.exe" | "vodka.exe" | "larp.exe" | "LICENSE" | "README.md"
             | "README.zh-CN.md" | "CHANGELOG.md" | "play.ps1",
             None,
         ) => Some(clean),
@@ -515,7 +657,7 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
             if dest.exists() {
                 fs::remove_file(dest).with_context(|| {
                     format!(
-                        "Could not replace {} — close VODKA / the game before updating",
+                        "Could not replace {} — close BTA6 / the game before updating",
                         dest.display()
                     )
                 })?;
@@ -563,14 +705,21 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Extract validated payload entries from `archive_file` into `install_dir`.
-/// Returns any new `vodka-launcher.exe` bytes separately so the caller can perform
-/// self-replacement only after every non-launcher file (including `vodka.exe`) succeeds.
-fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
+/// Extract validated payload entries from `archive_file` into `install_dir` according to `target`:
+/// - `UpdateTarget::Launcher`: only returns `BizasLauncher.exe` bytes (zero touch on `bta6.exe` or shader cache).
+/// - `UpdateTarget::Engine`: only writes `bta6.exe`, `shader-replace/`, `pipelines-list/`, and docs.
+/// - `UpdateTarget::Both`: applies Engine files and returns `BizasLauncher.exe` bytes for self-replacement.
+fn apply_archive(
+    archive_file: File,
+    install_dir: &Path,
+    target: UpdateTarget,
+) -> Result<(Option<Vec<u8>>, bool)> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut launcher_bytes: Option<Vec<u8>> = None;
-    let mut installed_vodka_exe = false;
+    let mut installed_bta6_exe = false;
+    let want_launcher = matches!(target, UpdateTarget::Launcher | UpdateTarget::Both);
+    let want_engine = matches!(target, UpdateTarget::Engine | UpdateTarget::Both);
 
     for i in 0..archive.len() {
         let mut member = archive.by_index(i).context("Reading ZIP entry")?;
@@ -580,6 +729,15 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         let Some(rel) = allowed_release_entry(member.name()) else {
             continue;
         };
+        let is_launcher = rel == Path::new("bizas-launcher.exe")
+            || rel == Path::new("BizasLauncher.exe")
+            || rel == Path::new("vodka-launcher.exe");
+        if is_launcher && !want_launcher {
+            continue;
+        }
+        if !is_launcher && !want_engine {
+            continue;
+        }
         ensure!(
             member.size() <= MAX_RELEASE_MEMBER,
             "Archive member {} exceeds size limit",
@@ -596,11 +754,11 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             "Archive member {} exceeded size limit",
             rel.display()
         );
-        if rel == Path::new("vodka-launcher.exe") {
+        if is_launcher {
             launcher_bytes = Some(bytes);
         } else {
-            if rel == Path::new("vodka.exe") {
-                installed_vodka_exe = true;
+            if rel == Path::new("bta6.exe") || rel == Path::new("vodka.exe") {
+                installed_bta6_exe = true;
             }
             entries.push((rel, bytes));
         }
@@ -608,12 +766,12 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
 
     ensure!(
         !entries.is_empty() || launcher_bytes.is_some(),
-        "Downloaded release archive contained no VODKA files"
+        "Downloaded release archive contained no matching BTA6 files for this update target"
     );
 
-    // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
+    // Replace bta6.exe first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
-    entries.sort_by_key(|(rel, _)| if rel == Path::new("vodka.exe") { 0 } else { 1 });
+    entries.sort_by_key(|(rel, _)| if rel == Path::new("bta6.exe") || rel == Path::new("vodka.exe") { 0 } else { 1 });
 
     // Track shipped shader-replace/ files so retired .dxil/.views files left over from
     // older releases are pruned once the new release is written.
@@ -641,14 +799,29 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         }
     }
 
-    Ok((launcher_bytes, installed_vodka_exe))
+    Ok((launcher_bytes, installed_bta6_exe))
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch from vodka-rdna's newest GitHub release.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
-    let info = check()?;
-    if !info.update_available {
-        bail!("VODKA v{} is already up to date", info.current_version);
+/// Download, SHA-256 verify, and apply selected component (`launcher`, `engine`, or `both`)
+/// from BTA6's newest GitHub release. Only restarts the launcher when `launcher` is replaced.
+pub fn install_target(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    target: UpdateTarget,
+) -> Result<UpdateInfo> {
+    let info = check(Some(core_exe));
+    ensure!(
+        info.online,
+        "Sem conexão com a internet para baixar a atualização. Você pode jogar normalmente em Modo Offline."
+    );
+    let needed = match target {
+        UpdateTarget::Launcher => info.launcher_outdated,
+        UpdateTarget::Engine => info.engine_outdated,
+        UpdateTarget::Both => info.update_available,
+    };
+    if !needed {
+        bail!("O componente selecionado já está atualizado (v{}).", info.latest_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
@@ -657,84 +830,86 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
             .parent()
             .map(Path::to_owned)
             .or_else(|| current_exe.parent().map(Path::to_owned))
-            .context("Could not determine VODKA install directory")?
+            .context("Could not determine BTA6 install directory")?
     } else {
         current_exe
             .parent()
             .map(Path::to_owned)
-            .context("Could not determine VODKA install directory")?
+            .context("Could not determine BTA6 install directory")?
     };
 
     let client = http_client(Duration::from_secs(300))?;
     let temp = download_verified_zip(app, &client, &info, &install_dir)?;
 
+    let label = match target {
+        UpdateTarget::Launcher => "Biza's Launcher",
+        UpdateTarget::Engine => "BTA6 Engine",
+        UpdateTarget::Both => "BTA6 (Launcher + Engine)",
+    };
     emit_progress(
         app,
         "installing",
-        format!("Installing VODKA v{}…", info.latest_version),
+        format!("Installing {label} v{}…", info.latest_version),
         0,
         None,
     );
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
-    let (launcher_bytes, installed_vodka_exe) = apply_archive(archive_file, &install_dir)?;
+    let (launcher_bytes, installed_bta6_exe) = apply_archive(archive_file, &install_dir, target)?;
     drop(temp);
 
-    // Migrate saved launcher-config.json from legacy larp.exe -> vodka.exe if applicable,
-    // and clear cached shaders/pipelines so the updated build recompiles them before Play.
-    let cache_dir = match Config::load(base) {
-        Ok(mut cfg) => {
-            if installed_vodka_exe
-                && crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir))
-            {
-                let _ = cfg.save(base);
+    if installed_bta6_exe {
+        let cache_dir = match Config::load(base) {
+            Ok(mut cfg) => {
+                if crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir)) {
+                    let _ = cfg.save(base);
+                }
+                if cfg.paths.cache_dir.as_os_str().is_empty() {
+                    base.join("cache")
+                } else {
+                    cfg.paths.cache_dir
+                }
             }
-            if cfg.paths.cache_dir.as_os_str().is_empty() {
-                base.join("cache")
-            } else {
-                cfg.paths.cache_dir
-            }
-        }
-        Err(_) => base.join("cache"),
-    };
-    if installed_vodka_exe {
-        // Best-effort cleanup of stale larp.exe when vodka.exe is now installed alongside it.
+            Err(_) => base.join("cache"),
+        };
         let legacy = install_dir.join("larp.exe");
-        if legacy.is_file() && install_dir.join("vodka.exe").is_file() {
+        if legacy.is_file() && install_dir.join("bta6.exe").is_file() {
             let _ = fs::remove_file(&legacy);
         }
+        emit_progress(
+            app,
+            "installing",
+            "Clearing shader and pipeline cache for updated engine…",
+            0,
+            None,
+        );
+        process::mark_recompile_after_update(base, &cache_dir, &info.latest_version);
     }
-    emit_progress(
-        app,
-        "installing",
-        "Clearing shader and pipeline cache for recompilation…",
-        0,
-        None,
-    );
-    process::mark_recompile_after_update(base, &cache_dir, &info.latest_version);
 
-    let mut relaunch_target = current_exe.clone();
     if let Some(new_launcher) = launcher_bytes {
         self_replace_executable(&current_exe, &new_launcher)?;
-        let canonical_launcher = install_dir.join("vodka-launcher.exe");
-        if canonical_launcher != current_exe {
-            let _ = write_atomic_file(&canonical_launcher, &new_launcher);
-            relaunch_target = canonical_launcher;
-        }
+        emit_progress(
+            app,
+            "restarting",
+            format!("Updated {label} to v{} — restarting…", info.latest_version),
+            0,
+            None,
+        );
+        process::command(&current_exe)
+            .spawn()
+            .with_context(|| format!("Relaunching {}", current_exe.display()))?;
+        app.exit(0);
+        return Ok(info);
     }
 
+    // Engine-only update finished without needing a launcher restart: return fresh verification state.
     emit_progress(
         app,
-        "restarting",
-        format!("Updated to v{} — restarting VODKA…", info.latest_version),
-        0,
-        None,
+        "done",
+        format!("BTA6 Engine updated to v{} — ready to play!", info.latest_version),
+        1,
+        Some(1),
     );
-
-    process::command(&relaunch_target)
-        .spawn()
-        .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
-    app.exit(0);
-    Ok(info)
+    Ok(check(Some(core_exe)))
 }
 
 #[cfg(test)]
@@ -773,15 +948,15 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-rdna-win64.zip\n");
+        let text = format!("# release sums\n{hash}  bta6-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-rdna-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/bta6-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-rdna-win64.zip", ASSET_NAME), None);
+        assert_eq!(parse_checksum("badhash  bta6-win64.zip", ASSET_NAME), None);
     }
 
     #[test]
-    fn archive_extraction_updates_release_files_and_preserves_user_data() {
+    fn archive_extraction_updates_release_files_and_supports_selective_targets() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
@@ -793,9 +968,9 @@ mod tests {
             let f = File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = SimpleFileOptions::default();
-            zw.start_file("vodka.exe", opts).unwrap();
-            zw.write_all(b"NEW-VODKA-CORE").unwrap();
-            zw.start_file("vodka-launcher.exe", opts).unwrap();
+            zw.start_file("bta6.exe", opts).unwrap();
+            zw.write_all(b"NEW-BTA6-ENGINE").unwrap();
+            zw.start_file("BizasLauncher.exe", opts).unwrap();
             zw.write_all(b"NEW-LAUNCHER").unwrap();
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
@@ -808,16 +983,29 @@ mod tests {
             zw.finish().unwrap();
         }
 
-        let (launcher, installed_vodka) =
-            apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
-        assert!(installed_vodka);
-        assert_eq!(launcher.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));
-        assert_eq!(fs::read(dir.path().join("vodka.exe")).unwrap(), b"NEW-VODKA-CORE");
+        // Launcher-only target must NOT extract bta6.exe or shaders.
+        let (launcher_only, engine_flag) =
+            apply_archive(File::open(&zip_path).unwrap(), dir.path(), UpdateTarget::Launcher).unwrap();
+        assert!(!engine_flag);
+        assert_eq!(launcher_only.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));
+        assert!(!dir.path().join("bta6.exe").exists());
+
+        // Engine-only target must extract bta6.exe + shaders without replacing launcher.
+        let (no_launcher, engine_only) =
+            apply_archive(File::open(&zip_path).unwrap(), dir.path(), UpdateTarget::Engine).unwrap();
+        assert!(engine_only);
+        assert!(no_launcher.is_none());
+        assert_eq!(fs::read(dir.path().join("bta6.exe")).unwrap(), b"NEW-BTA6-ENGINE");
         assert_eq!(
             fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
             b"SHADER"
         );
-        // User data untouched!
+
+        // Both target returns launcher AND writes engine; user data untouched.
+        let (launcher_both, engine_both) =
+            apply_archive(File::open(&zip_path).unwrap(), dir.path(), UpdateTarget::Both).unwrap();
+        assert!(engine_both);
+        assert_eq!(launcher_both.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
     }
@@ -825,25 +1013,20 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/VGLALALA/vodka-rdna/releases/download/v0.2.0/vodka-rdna-win64.zip"
+            "https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6/releases/download/v2.0.0/bta6-win64.zip"
         ));
         assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
+            "https://objects.githubusercontent.com/abc/bta6-win64.zip"
         ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(!allowed_update_url("https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"));
-        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
+        assert!(!allowed_update_url("http://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6"));
+        assert!(!allowed_update_url("https://evil.example.com/bta6-win64.zip"));
     }
 
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
+    /// Network: `cargo test -- --ignored github_release_check_is_offline_safe`.
     #[test]
     #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+    fn github_release_check_is_offline_safe() {
+        let info = check(None);
+        assert!(!info.current_version.is_empty());
     }
 }

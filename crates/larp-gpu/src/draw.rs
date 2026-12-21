@@ -25,6 +25,21 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
+/// `LARP_WINDOW_FENCE` (default on, `0` disables): orders window-culling
+/// writes ahead of `PS_DistantWindowEmissivesDeferred` (`a09dcf112c9345a7`)
+/// indirect draws so distant building windows do not flash white at night (#4360).
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_WINDOW_FENCE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
+    })
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -85,12 +100,28 @@ thread_local! {
     };
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+/// The pixel shaders of the title's decoration bake (`PS_BakeDecorations_*`),
+/// character decoration blend (`PS_DecorationBlend_*`), and one-time Env BRDF /
+/// Area Light / Hair Phase LUT integration passes (#335), by the first 16 hex
+/// digits of their hash. Dropped once, those LUT targets stay zeroed (black
+/// skin, broken hair shading, crushed interiors and specular reflections).
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
+    // PS_BakeDecorations_*
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    // PS_DecorationBlend_* (one-time character decoration passes, #335)
+    "fcee612943c008e0",
+    "d126bcae5d5d8d26",
+    // One-time env BRDF / area light / hair phase LUT integration (#335)
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
 
 // A buffer range a shader names through an unordered access view is given
 // to shaders as written (snapshot before the submission, compare and write
@@ -4873,6 +4904,20 @@ impl State {
         stores
     }
 
+    /// Where `p` is the title's hair resolve, note the two hair colour LUTs
+    /// it reads so `copy_texture_region` snapshots them at recording time
+    /// instead of submission (`#1881` / `larpcity/larp#3450`).
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        if !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            return;
+        }
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
+                self.heap_of(first + at).and_then(|_| crate::descriptor::view(first + at))
+            }));
+        }
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
@@ -4913,6 +4958,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.note_hair_tables(p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -6222,6 +6268,8 @@ impl State {
                     None
                 };
                 if !needs_byte_views || cached_own.is_some() {
+                    #[cfg(feature = "diagnostics")]
+                    let cur_pipeline = self.pipeline;
                     if let Some(built) = self.built_mut_opt(compute, at) {
                         if built.counts != now {
                             if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
@@ -6264,7 +6312,7 @@ impl State {
                                     && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
                                 {
                                     let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(cur_pipeline, t));
                                 }
                             }
                         }
@@ -7820,6 +7868,9 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH {
+            self.note_hair_tables(p);
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7835,6 +7886,15 @@ impl State {
             },
             None => None,
         };
+        // Full-resolution water temporal resolve (#533): keep the refresh,
+        // bounds checks and dispatch on the full-size (-64) record when
+        // traced and written extents match.
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.water_arguments(p, arguments, len, args.span())
+        } else {
+            None
+        };
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -7847,9 +7907,17 @@ impl State {
         };
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Order window-culling writes ahead of distant-window emissive draws (#4360).
+        if kind != DISPATCH
+            && window_fence_enabled()
+            && p.stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7")
+        {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {

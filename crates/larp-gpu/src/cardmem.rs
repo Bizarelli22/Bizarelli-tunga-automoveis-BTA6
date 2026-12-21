@@ -201,17 +201,84 @@ fn auto_effective_budget(system: u64) -> u64 {
     }
 }
 
+/// Opt-out toggle (`LARP_VRAM_DRAIN_RECOVER`, default ON) for detecting WDDM
+/// local overcommit or shared-memory (PCIe) demotion spikes and actively
+/// draining stranded empty card heaps / caches so evicted surfaces can page
+/// back into local VRAM instead of staying trapped at ~8 FPS.
+fn vram_drain_recover_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_VRAM_DRAIN_RECOVER",
+        "WDDM dual-segment VRAM drain & recovery guard",
+    )
+}
+
+static SHARED_BASELINE: AtomicU64 = AtomicU64::new(u64::MAX);
+static DRAIN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DRAIN_EVENTS: AtomicU64 = AtomicU64::new(0);
+static LAST_DRAIN_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Pure decision function for WDDM drain/recovery mode (inspired by PengVIn's
+/// `Pressure::Drain` state machine): triggers when local VRAM crosses 95% of
+/// effective budget, or when shared (non-local PCIe) usage surges by >= 384 MiB
+/// above steady baseline while local VRAM is above 82% of budget.
+fn should_drain_vram(local_used: u64, budget: u64, shared_used: u64, shared_baseline: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    if local_used >= (budget / 100) * 95 {
+        return true;
+    }
+    const SHARED_SURGE: u64 = 384 << 20;
+    shared_baseline != u64::MAX
+        && shared_used > shared_baseline.saturating_add(SHARED_SURGE)
+        && local_used >= (budget / 100) * 82
+}
+
+/// True when the card is in active WDDM drain recovery mode (empty layer heaps
+/// and cold caches should be released immediately back to the OS).
+pub(crate) fn is_draining() -> bool {
+    DRAIN_ACTIVE.load(Relaxed)
+}
+
 fn refresh_look(l: &mut Look) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { auto_effective_budget(system) } else { system.min(asked) },
-        system,
-        used,
+    let mut shared_used = 0u64;
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _shared_budget, s_used]| {
+        shared_used = s_used;
+        Figures {
+            budget: if asked == 0 { auto_effective_budget(system) } else { system.min(asked) },
+            system,
+            used,
+        }
     });
+    if vram_drain_recover_enabled()
+        && let Some(f) = l.figures
+    {
+        if frame >= 180 && shared_used > 0 {
+            let _ = SHARED_BASELINE.fetch_min(shared_used, Relaxed);
+        }
+        let baseline = SHARED_BASELINE.load(Relaxed);
+        let draining = should_drain_vram(f.used, f.budget, shared_used, baseline);
+        let was = DRAIN_ACTIVE.swap(draining, Relaxed);
+        if draining && !was {
+            DRAIN_EVENTS.fetch_add(1, Relaxed);
+            tracing::info!(
+                local_mb = f.used >> 20,
+                budget_mb = f.budget >> 20,
+                system_mb = f.system >> 20,
+                shared_mb = shared_used >> 20,
+                shared_base_mb = if baseline == u64::MAX { 0 } else { baseline >> 20 },
+                high_prio = crate::residency::high_priority_count(),
+                "card memory: WDDM drain recovery entered (evacuating idle layer heaps to prevent PCIe 8-FPS lock)"
+            );
+        }
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -444,6 +511,14 @@ pub(crate) fn pressure_tick(frame: u64) {
     if let Some(f) = figures() {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
     }
+    if is_draining() {
+        let prev = LAST_DRAIN_FRAME.load(Relaxed);
+        if frame.saturating_sub(prev) >= 30
+            && LAST_DRAIN_FRAME.compare_exchange(prev, frame, Relaxed, Relaxed).is_ok()
+        {
+            crate::heaps::trim_idle_card_spare();
+        }
+    }
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
@@ -479,9 +554,14 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [placed, placed_hosted, placed_bytes] = crate::resource::placed_census();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        placed_textures = placed,
+        placed_hosted,
+        placed_hosted_mb = mb(placed_bytes),
+        placed_evicted_held = crate::resource::placed_evicted_held(),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
@@ -851,5 +931,21 @@ mod tests {
         // 16 GB & 24 GB enthusiast cards: keeps almost full budget (-256 MiB).
         assert_eq!(auto_effective_budget(15 * GIB), 15 * GIB - 256 * MIB);
         assert_eq!(auto_effective_budget(23 * GIB), 23 * GIB - 256 * MIB);
+    }
+
+    #[test]
+    fn drain_recovery_triggers_on_local_cliff_or_shared_pcie_surge() {
+        const MIB: u64 = 1 << 20;
+        let budget = 5600 * MIB;
+        // Normal headroom: never drains.
+        assert!(!should_drain_vram(4800 * MIB, budget, 600 * MIB, 500 * MIB));
+        // Local VRAM >= 95% of budget: triggers drain immediately.
+        assert!(should_drain_vram(5350 * MIB, budget, 600 * MIB, 500 * MIB));
+        // Shared (NON_LOCAL PCIe) surge >= 384 MiB while local >= 82% of budget: WDDM demotion detected!
+        assert!(should_drain_vram(4700 * MIB, budget, 950 * MIB, 500 * MIB));
+        // Shared surge while local VRAM is low (<82%): does not false-trigger.
+        assert!(!should_drain_vram(3500 * MIB, budget, 950 * MIB, 500 * MIB));
+        // Uninitialized baseline: does not false-trigger below 95% local.
+        assert!(!should_drain_vram(4700 * MIB, budget, 2000 * MIB, u64::MAX));
     }
 }

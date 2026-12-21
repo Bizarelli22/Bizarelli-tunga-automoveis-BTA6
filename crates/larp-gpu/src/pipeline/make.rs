@@ -66,12 +66,10 @@ enum PreloadNoDepthMode {
     Off,
 }
 
-fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
-        PreloadNoDepthMode::Drawn
-    } else {
-        PreloadNoDepthMode::Auto
-    };
+fn parse_preload_no_depth_mode(val: Option<&str>, _on_wine: bool) -> PreloadNoDepthMode {
+    // Default to `Drawn`: preloads previously drawn/bake/cull pipelines for fast
+    // startup and ~600 MB lower resident RAM (opt-in `auto`/`all`/`force` kept).
+    let default = PreloadNoDepthMode::Drawn;
     let Some(raw) = val else {
         return default;
     };
@@ -1254,13 +1252,15 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
-/// Lazy mode skips replay of the full creation list. Still prepare the
-/// pipelines a cutscene cannot afford to wait on during its first shots.
+/// Selective startup (default ON; `LARP_LAZY_PIPELINES=0|off|false` restores legacy
+/// full 60k replay): skips replaying unseen permutations from `created-pipelines.bin`
+/// and preloads only compute + `drawn-pipelines.txt` + `quad-pipelines.txt`, cutting
+/// startup time from minutes to seconds and saving ~2.5-6 GB RAM/commit.
 fn lazy_pipelines() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_LAZY_PIPELINES")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    *ON.get_or_init(|| match std::env::var("LARP_LAZY_PIPELINES").as_deref().map(str::trim) {
+        Ok("0") | Ok("off") | Ok("false") | Ok("no") => false,
+        _ => true,
     })
 }
 
@@ -1285,9 +1285,10 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     let lazy = lazy_pipelines();
     START.call_once(|| {
         if lazy {
+            super::manifest::load();
             HOLD.store(true, Ordering::Relaxed);
             LISTED_QUEUED.store(true, Ordering::Relaxed);
-            tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation");
+            tracing::info!(drawn = prior_draws().len(), "pipelines: selective startup for lazy compilation (LARP_LAZY_PIPELINES=1 default)");
             progress();
         } else {
             listed();
@@ -1506,6 +1507,10 @@ fn progress() {
         let mut shown: Option<(u64, u64)> = None;
         // All that was finished when one was last made, and when that was ([`HOLD_STUCK`]).
         let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
+        // Periodic post-warmup DXIL shedding (every 90s when new pipelines compiled)
+        // to keep System RAM bounded across multi-hour open-world sessions.
+        let mut last_shed = Instant::now();
+        let mut last_shed_finished = FINISHED.load(Ordering::Relaxed);
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let finished = FINISHED.load(Ordering::Relaxed);
@@ -1566,8 +1571,15 @@ fn progress() {
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     super::shed_dxil();
+                    last_shed = Instant::now();
+                    last_shed_finished = finished;
                 }
                 if !HOLD.load(Ordering::Relaxed) {
+                    if finished > last_shed_finished && last_shed.elapsed() >= Duration::from_secs(90) {
+                        super::shed_dxil();
+                        last_shed = Instant::now();
+                        last_shed_finished = finished;
+                    }
                     batch_from = FINISHED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
@@ -1605,7 +1617,7 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
             Row {
                 band: Band::Plain,
                 spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
+                    Span { column: 0, text: "BTA6 · Compiling pipelines".into(), tone: Tone::Heading },
                     Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
                 ],
             },
@@ -2552,7 +2564,7 @@ mod tests {
 
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
-        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
         assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);

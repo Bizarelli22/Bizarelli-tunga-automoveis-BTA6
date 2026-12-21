@@ -46,7 +46,21 @@ const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+const HOTKEYS_PAGE: usize = 3;
+const PAGE_COUNT: usize = 4;
+
+const HOTKEY_ROWS: &[(&str, &str, &str, &str)] = &[
+    ("BTA6 Settings Panel", "F10", "LB + RB + Dpad Down", "Opens/closes BTA6 Settings with exclusive focus."),
+    ("Performance Telemetry HUD", "F9", "LB + RB + Dpad Up", "Toggles FPS, frametime, VRAM and RAM HUD ONLY (never triggers freecam)."),
+    ("BTA6 Lab (Weather/Time/TP)", "F4", "RB + Dpad Left", "Opens/closes BTA6 Lab overlay with exclusive focus (game paused behind)."),
+    ("First-Person Camera", "F7", "F10 -> Picture", "Toggles native first-person mode live."),
+    ("Release / Lock Cursor", "F6", "Mouse only", "Frees or re-captures mouse cursor at any time."),
+    ("Force On-Foot Mode", "F5", "Keyboard only", "Temporarily disables keyboard driving overrides."),
+    ("Vehicle Camera Auto-Center", "F8", "F10 -> Controls", "Cycles vehicle camera auto-center (auto 1.5s / off / on)."),
+    ("Aim Sensitivity - / +", "[ / ]", "F10 -> Controls", "Adjusts live 1:1 mouse sensitivity without opening menus."),
+    ("Right-Stick Mouse (Minigame)", "Hold Alt", "Right Stick", "Routes mouse to 360-deg virtual right stick for lockpick/hotwire."),
+    ("Menu Navigation (Tab)", "Arrows / Tab", "Dpad / LB-RB", "Navigate menus and switch between Picture, Untested, Controls and Hotkeys."),
+];
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -296,6 +310,19 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// Closes the settings menu immediately without swallowing the next frame
+/// (used when an external overlay such as BTA6 Lab acquires exclusive focus).
+pub fn force_close() {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if s.menu.open {
+        close(s);
+        s.menu.swallow = false;
+    }
+}
+
 fn close(s: &mut State) {
     mnk::set_capturing_rebind(false);
     s.menu.open = false;
@@ -521,10 +548,38 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+fn act_on_hotkeys(s: &mut State, act: u32) {
+    let n = HOTKEY_ROWS.len();
+    let at = s.menu.cursor[HOTKEYS_PAGE].min(n.saturating_sub(1));
+    if act & UP != 0 {
+        s.menu.cursor[HOTKEYS_PAGE] = (at + n - 1) % n;
+    } else if act & DOWN != 0 {
+        s.menu.cursor[HOTKEYS_PAGE] = (at + 1) % n;
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (HOTKEYS_PAGE + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (HOTKEYS_PAGE + 1) % PAGE_COUNT;
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    let at = s.menu.cursor[HOTKEYS_PAGE];
+    let top = &mut s.menu.top[HOTKEYS_PAGE];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
+        return;
+    }
+    if page == HOTKEYS_PAGE {
+        act_on_hotkeys(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -661,16 +716,16 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 fn title_bar(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
+    let mut title = vec![span(1, "BIZA'S · BTA6", Tone::Value)];
+    let mut column = 22;
+    for (i, name) in ["Graficos", "Avancado", "Controles", "Atalhos"].iter().enumerate() {
+        let tone = if i == page { Tone::Now } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
         } else {
             format!(" {name} ")
         };
-        let width = text.len() as u16 + 1;
+        let width = text.len() as u16 + 2;
         title.push(span(column, text, tone));
         column += width;
     }
@@ -724,7 +779,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "Native PC actions",
             if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
             "now",
-            "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+            "Surgical native PC controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
         ),
         ControlRow::WheelWeaponSwitch => (
             "Wheel weapon switch",
@@ -848,11 +903,75 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+fn show_hotkeys(s: &State) {
+    let at = s.menu.cursor[HOTKEYS_PAGE].min(HOTKEY_ROWS.len().saturating_sub(1));
+    let top = s.menu.top[HOTKEYS_PAGE];
+    let mut rows = Vec::new();
+    rows.push(title_bar(HOTKEYS_PAGE));
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, "Individual Panel Hotkeys + Gamepad Alt Shortcuts (zero collisions).", Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, HOTKEY_ROWS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(LABEL_AT, "Action / Panel", Tone::Dim),
+            span(VALUE_AT, "Keyboard", Tone::Dim),
+            span(50, "Gamepad Alt", Tone::Dim),
+        ],
+    ));
+    for slot in 0..(VISIBLE - 1) {
+        let Some(&(label, kb, pad, _)) = HOTKEY_ROWS.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            vec![
+                span(LABEL_AT, label, if selected { Tone::Heading } else { Tone::Text }),
+                span(VALUE_AT, kb, Tone::Value),
+                span(50, pad, Tone::Now),
+            ],
+        ));
+    }
+    rows.push(rule());
+    let about_text = HOTKEY_ROWS.get(at).map_or("", |r| r.3);
+    let mut about = wrap(about_text, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Unified Focus Arbiter: only one overlay holds input at a time.", Tone::Now)],
+    ));
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Gamepad Alt: LB+RB+Down = Settings | LB+RB+Up = Telemetry | RB+Left = Lab.", Tone::Later)],
+    ));
+    rows.push(row(Band::Plain, Vec::new()));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Up/Down move  Left/Right tab  Esc close  F10 hide", Tone::Dim)],
+    ));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         show_controls(s);
+        return;
+    }
+    if page == HOTKEYS_PAGE {
+        show_hotkeys(s);
         return;
     }
     let list = on_page(s, page);
@@ -861,8 +980,8 @@ fn show(s: &State) {
     let mut rows = Vec::new();
     rows.push(title_bar(page));
     let about_page = match PAGES[page] {
-        Page::Picture => "Read in the title's code.",
-        Page::Untested => "Read by the title; their effect on this host is not known.",
+        Page::Picture => "BTA6 Graficos Nativos · aplicacao imediata ou no proximo boot.",
+        Page::Untested => "BTA6 Motor Avancado · reflexos, agua, iluminacao global, sombras e BVH.",
     };
     rows.push(row(
         Band::Plain,

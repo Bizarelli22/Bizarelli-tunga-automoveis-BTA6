@@ -63,6 +63,8 @@
 //!
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
+//! Even when sharing, the previous scene colour that water samples gets
+//! memory of its own by default where the budget permits ([`AliasPolicy`]).
 //!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
@@ -435,9 +437,164 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// Which members keep memory of their own even where the title has them
+/// share a page. Even a whole-page overlap can destroy the previous frame's
+/// R11G11B10_FLOAT scene colour that water samples (blue and cyan
+/// artifacts), so that format is kept apart by default, on both packers,
+/// without turning sharing off for the rest. The byte and HDR limits below
+/// can only restrict sharing further.
+///
+/// `LARP_ALIAS_OWN`: DXGI format numbers kept apart (default `26`; empty
+/// turns just this rule off), `LARP_ALIAS_WHOLE`: formats that share only
+/// where they overlap on every page, `LARP_ALIAS_SHARE_MIN`: the least
+/// fraction of the smaller member's pages two members must share (default
+/// 0).
+#[derive(Clone, Debug)]
+struct AliasPolicy {
+    own: Vec<i32>,
+    whole: Vec<i32>,
+    min: f64,
+    /// The default rule: kept only where the card has room for it.
+    automatic: bool,
+}
+
+impl AliasPolicy {
+    fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
+        let formats = |text: &str| {
+            text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.parse::<i32>().ok()).collect()
+        };
+        Self {
+            own: own.map_or_else(|| vec![windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
+            whole: whole.map_or_else(Vec::new, formats),
+            // Members already get memory of their own on roomy cards; the
+            // overlap threshold is not raised on tight budgets.
+            min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0),
+            automatic: own.is_none(),
+        }
+    }
+
+    fn current() -> &'static Self {
+        static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
+            AliasPolicy::new(
+                std::env::var("LARP_ALIAS_OWN").ok().as_deref(),
+                std::env::var("LARP_ALIAS_WHOLE").ok().as_deref(),
+                std::env::var("LARP_ALIAS_SHARE_MIN").ok().as_deref(),
+            )
+        });
+        &POLICY
+    }
+
+    /// Which members may share memory: counted in distinct shared title
+    /// pages against the smaller member's own page count. The tile packer
+    /// also goes by the pages directly, so a member kept apart there loses
+    /// its pages too (`pages` cleared) or the matrix alone would not keep it
+    /// apart.
+    fn sharing(
+        &self,
+        formats: &[i32],
+        pages: &mut [Vec<[usize; 2]>],
+        by_page: &HashMap<[usize; 2], Vec<usize>>,
+        tiled: bool,
+    ) -> Vec<Vec<bool>> {
+        let n = pages.len();
+        let mut shares = vec![vec![false; n]; n];
+        let own: Vec<_> = formats.iter().map(|f| self.own.contains(f)).collect();
+        if self.min == 0.0 && self.whole.is_empty() {
+            // The usual walk over the pages, with no fractions to count.
+            for there in by_page.values() {
+                for &i in there {
+                    if own[i] {
+                        if tiled {
+                            pages[i].clear();
+                        }
+                    } else {
+                        for &j in there {
+                            shares[i][j] = i != j && !own[j];
+                        }
+                    }
+                }
+            }
+            return shares;
+        }
+        let whole: Vec<_> = formats.iter().map(|f| self.whole.contains(f)).collect();
+        let mut detach = own.clone();
+        let mut counts = vec![0usize; n];
+        for i in 0..n {
+            if own[i] {
+                continue;
+            }
+            counts.fill(0);
+            for page in &pages[i] {
+                for &j in &by_page[page] {
+                    counts[j] += 1;
+                }
+            }
+            for j in i + 1..n {
+                if own[j] || counts[j] == 0 {
+                    continue;
+                }
+                let smaller = if pages[i].len() <= pages[j].len() { i } else { j };
+                let fraction = counts[j] as f64 / pages[smaller].len() as f64;
+                let min = if whole[i] || whole[j] { 1.0 } else { self.min };
+                if fraction >= min {
+                    shares[i][j] = true;
+                    shares[j][i] = true;
+                } else {
+                    detach[smaller] = true;
+                }
+            }
+        }
+        if tiled {
+            for (indices, detach) in pages.iter_mut().zip(detach) {
+                if detach {
+                    indices.clear();
+                }
+            }
+        }
+        shares
+    }
+
+    /// The bytes the rule adds: only the members kept apart can add to the
+    /// heaps, which a layout without the rule has to make as well. (Charging
+    /// the whole pool here refused the rule on most cards under 10 GiB.)
+    fn protected_bytes(&self, members: impl Iterator<Item = (i32, u64)>) -> u64 {
+        members.filter_map(|(format, size)| self.own.contains(&format).then_some(size)).sum()
+    }
+
+    /// Whether the card has room for `bytes` more with the streamed
+    /// textures' reserve kept; always for a rule the player set.
+    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+        !self.automatic
+            || memory.is_some_and(|f| bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve()))
+    }
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
-/// `members` (module comment).
+/// `members` (module comment): with the members of [`AliasPolicy`] kept
+/// apart, or, where the default rule finds no room or heap, without.
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let policy = AliasPolicy::current();
+    match try_layout(members, range, placement, policy) {
+        Err(Why::NoHeap)
+            if policy.automatic
+                && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
+        {
+            // Retry before any place is published: never every member in
+            // memory of its own on a small card for the sake of the rule.
+            tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
+            let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
+            try_layout(members, range, placement, &fallback)
+        }
+        result => result,
+    }
+}
+
+fn try_layout(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    policy: &AliasPolicy,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -531,14 +688,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             spans,
         });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
+    let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
+    let mut shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled);
     // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
@@ -546,50 +697,19 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // produced bright red/blue/purple outlines along water edges and silhouettes over
     // water. Limit host overlap to each pair's common console bytes scaled to host size.
     //
-    // PR #443 (rison1337, issues #295 / #322): even with exact guest page overlap,
-    // the shoreline RGBA32F UAV and R11G11B10_FLOAT RT+UAV have incompatible opaque
-    // native layouts when only partially overlapping — keep them disjoint on both
-    // the tiled (#5693) and placed packers.
+    // PR #443 (rison1337, issues #295 / #322) + BTA6 RDNA2 tiled-swizzle fix:
+    // On D3D12 `64KB_UNDEFINED_SWIZZLE` reserved/tiled resources, host 64 KiB tile
+    // ordering and DCC metadata layout are opaque and do not match console physical
+    // page order. When a float/RT/UAV texture only partially overlaps another texture
+    // (`common < bytes_a || common < bytes_b`), mapping tiles 1-to-1 by console page
+    // clobbers retained pixels of the non-overlapping region (producing neon RGB
+    // rainbow corruption on water reflections and screen edges on AMD RDNA2).
+    // Keep such partially overlapping RT/UAV pairs disjoint on both packers while
+    // retaining full-overlap (`common >= bytes_a && common >= bytes_b`) tile sharing
+    // so AliasPool stays compact (~420-550 MB instead of 1.35 GB).
     let limit_overlap = !tiled && alias_overlap_limit();
-    let common_bytes = |a: &One, b: &One| -> u64 {
-        let mut total = 0u64;
-        for &(pa, a0, a1) in &a.spans {
-            for &(pb, b0, b1) in &b.spans {
-                if pa == pb && a1.min(b1) > a0.max(b0) {
-                    total += (a1.min(b1) - a0.max(b0)) as u64;
-                }
-            }
-        }
-        total
-    };
-    let mut isolate_tiled: Vec<usize> = Vec::new();
-    for i in 0..ones.len() {
-        for j in (i + 1)..ones.len() {
-            if !shares[i][j] {
-                continue;
-            }
-            if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
-                let common = common_bytes(&ones[i], &ones[j]);
-                if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common) {
-                    shares[i][j] = false;
-                    shares[j][i] = false;
-                    if tiled {
-                        // Detach the smaller member from shared guest page indices so
-                        // `tile_layout` allocates tiles using `shares` and never maps
-                        // it onto any tile occupied by its incompatible partner.
-                        let smaller = if ones[i].size <= ones[j].size { i } else { j };
-                        if !isolate_tiled.contains(&smaller) {
-                            isolate_tiled.push(smaller);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for i in isolate_tiled {
-        pages_of[i].clear();
-    }
-    let common: Vec<Vec<u64>> = if limit_overlap {
+    let tiled_safe = if tiled { alias_tiled_safe() } else { 0 };
+    let common: Vec<Vec<u64>> = {
         let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
         for (i, one) in ones.iter().enumerate() {
             for &(page, lo, hi) in &one.spans {
@@ -607,9 +727,72 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
         c
-    } else {
-        Vec::new()
     };
+    let mut isolated_pairs = 0usize;
+    let mut detach_pages: Vec<Vec<[usize; 2]>> = vec![Vec::new(); ones.len()];
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if !shares[i][j] {
+                continue;
+            }
+            let c = common[i][j];
+            let incompatible = incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), c)
+                || (tiled && incompatible_tiled_partial((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), c, tiled_safe));
+            if incompatible {
+                shares[i][j] = false;
+                shares[j][i] = false;
+                isolated_pairs += 1;
+                if tiled {
+                    // Detach the smaller member from pages it shared with its
+                    // incompatible partner so `tile_layout` never puts both on one tile.
+                    let (smaller, larger) = if ones[i].size <= ones[j].size { (i, j) } else { (j, i) };
+                    for &p in &pages_of[smaller] {
+                        if pages_of[larger].contains(&p) && !detach_pages[smaller].contains(&p) {
+                            detach_pages[smaller].push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if tiled && isolated_pairs > 0 {
+        for (i, drop_p) in detach_pages.into_iter().enumerate() {
+            if !drop_p.is_empty() {
+                pages_of[i].retain(|p| !drop_p.contains(p));
+            }
+        }
+        // Final pairwise soundness check on remaining `pages_of`: if any page
+        // still has two members with `shares[i][j] == false` (transitive chain),
+        // detach the smaller one from that page.
+        let mut page_members: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        for (i, ps) in pages_of.iter().enumerate() {
+            for &p in ps {
+                page_members.entry(p).or_default().push(i);
+            }
+        }
+        for (p, ms) in page_members {
+            let mut drop_set: Vec<usize> = Vec::new();
+            for a_idx in 0..ms.len() {
+                for b_idx in (a_idx + 1)..ms.len() {
+                    let (a, b) = (ms[a_idx], ms[b_idx]);
+                    if !shares[a][b] {
+                        let smaller = if ones[a].size <= ones[b].size { a } else { b };
+                        if !drop_set.contains(&smaller) {
+                            drop_set.push(smaller);
+                        }
+                    }
+                }
+            }
+            for idx in drop_set {
+                pages_of[idx].retain(|q| *q != p);
+            }
+        }
+        tracing::info!(
+            mode = tiled_safe,
+            isolated_pairs,
+            "alias pool: isolated incompatible partial-overlap tiled pairs (LARP_ALIAS_TILED_SAFE)"
+        );
+    }
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
     let (offsets, placed) = if tiled {
@@ -685,6 +868,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
+    let protected_bytes = policy.protected_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)));
+    if protected_bytes != 0 && policy.automatic {
+        let memory = crate::cardmem::figures();
+        if !policy.fits(memory, protected_bytes) {
+            tracing::info!(protected_bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+            return Err(Why::NoHeap);
+        }
+    }
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
@@ -736,6 +927,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[2].store(held, Relaxed);
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
+        own_formats = ?policy.own, whole_formats = ?policy.whole, minimum = policy.min, protected_bytes,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
          them share a page",
@@ -1011,6 +1203,81 @@ fn alias_overlap_limit() -> bool {
     })
 }
 
+/// Controls partial-overlap isolation in tiled alias-pool packing (`LARP_ALIAS_TILED_SAFE`):
+/// - `1` (default): isolate partial overlaps where a 3/4-channel HDR float RT/UAV
+///   (`R11G11B10_FLOAT`, `R16G16B16A16_FLOAT`, `R32G32B32A32_FLOAT`) has retained
+///   non-overlapping console bytes (`common < bytes_hdr`), preventing opaque
+///   `64KB_UNDEFINED_SWIZZLE` water/reflection RGB rainbows on RDNA2 while keeping
+///   G-buffer, shadow, and full-overlap tile sharing compact (~450-650 MB).
+/// - `2`: isolate ALL partial overlaps involving any RT/UAV with mismatched layout (~1.29 GB).
+/// - `0`: legacy behavior (only `is_shoreline_float_pair`).
+fn alias_tiled_safe() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_ALIAS_TILED_SAFE").as_deref().map(str::trim) {
+        Ok("0") | Ok("off") => 0,
+        Ok("2") | Ok("strict") => 2,
+        _ => 1,
+    })
+}
+
+fn is_rt_or_uav_texture(d: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).0 != 0
+}
+
+/// Formats sensitive to partial-overlap opaque `64KB_UNDEFINED_SWIZZLE` tile clobbering
+/// on AMD RDNA2: 3/4-channel HDR float color (water/reflections/shoreline) plus 2-channel
+/// RG refraction/normal/specular and RGB10A2 glass/reflection targets.
+fn is_sensitive_rt_uav_format(fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    matches!(
+        fmt,
+        DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+    )
+}
+
+fn is_sensitive_rt_uav(d: &D3D12_RESOURCE_DESC) -> bool {
+    is_rt_or_uav_texture(d) && is_sensitive_rt_uav_format(d.Format)
+}
+
+/// Whether two alias-pool members have an unsafe partial overlap under D3D12
+/// `64KB_UNDEFINED_SWIZZLE` tiled packing (`LARP_ALIAS_TILED_SAFE`).
+/// Full mutual overlap (`common >= bytes_a && common >= bytes_b`) always returns `false`
+/// so full-lifetime temporal aliases continue sharing 100% of their physical tiles.
+fn incompatible_tiled_partial(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+    mode: u8,
+) -> bool {
+    if mode == 0 || (common >= bytes_a && common >= bytes_b) {
+        return false;
+    }
+    if a.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || b.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return false;
+    }
+    if mode >= 2 {
+        let either_rt_uav = is_rt_or_uav_texture(a) || is_rt_or_uav_texture(b);
+        let mismatched_layout = a.Format != b.Format
+            || a.Dimension != b.Dimension
+            || a.Width != b.Width
+            || a.Height != b.Height
+            || a.MipLevels != b.MipLevels;
+        return either_rt_uav && (is_sensitive_rt_uav_format(a.Format) || is_sensitive_rt_uav_format(b.Format) || mismatched_layout);
+    }
+    // Mode 1 (surgical): isolate whenever a sensitive HDR/RG/RGB10A2 RT/UAV texture
+    // itself is only partially overlapped (`common < bytes`), preventing both water RGB
+    // rainbows and 8x8 red/green glass refraction blocks on RDNA2.
+    (is_sensitive_rt_uav(a) && common < bytes_a) || (is_sensitive_rt_uav(b) && common < bytes_b)
+}
+
 /// Quick format/dimension/flag check for the shoreline RGBA32F UAV and
 /// R11G11B10_FLOAT RT+UAV pair (PR #443, rison1337; issues #295 / #322).
 fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
@@ -1056,8 +1323,111 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 }
 
 #[cfg(test)]
+mod alias_policy_tests {
+    use super::*;
+    use crate::cardmem::Figures;
+
+    fn fixture(policy: AliasPolicy, tiled: bool) -> (Vec<Vec<[usize; 2]>>, Vec<Vec<bool>>) {
+        // The first two share all their pages. The third shares only
+        // one, and the last is disjoint from all the others.
+        let mut pages = vec![vec![[0, 1], [0, 2]], vec![[0, 1], [0, 2]], vec![[0, 2], [0, 3]], vec![[1, 2]]];
+        let mut by_page = HashMap::new();
+        for (i, here) in pages.iter().enumerate() {
+            for &page in here {
+                by_page.entry(page).or_insert_with(Vec::new).push(i);
+            }
+        }
+        let shares = policy.sharing(&[26, 10, 28, 28], &mut pages, &by_page, tiled);
+        (pages, shares)
+    }
+
+    #[test]
+    fn water_copy_is_disjoint_in_placed_and_tiled_layouts() {
+        let policy = AliasPolicy::new(None, None, None);
+        assert_eq!(policy.own, [26]);
+        assert!(policy.automatic);
+        let p = PAGE as u64;
+        let (_, placed) = fixture(policy.clone(), false);
+        assert!(placed[0].iter().all(|&v| !v));
+        assert!(placed.iter().all(|row| !row[0]));
+        assert!(placed[1][2] && placed[2][1]);
+        let sizes = [(2 * p, p), (2 * p, p), (2 * p, p), (p, p)];
+        let packed: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .map(|(address, &(size, alignment))| Packed { size, alignment, heap: 0, address })
+            .collect();
+        let (offsets, _) = pack(&packed, &placed, 1);
+        assert_eq!(offsets, [0, 2 * p, 2 * p, 4 * p]);
+        let (pages, tiled) = fixture(policy, true);
+        assert_eq!(tiled, placed);
+        for whole in [[false; 4], [false, true, false, false], [true, false, false, false]] {
+            let (offsets, maps, _) = tile_layout(&sizes, &whole, &pages, &tiled);
+            let tiles = |i: usize| {
+                maps[i].clone().unwrap_or_else(|| {
+                    let from = (offsets[i] / p) as u32;
+                    (from..from + (sizes[i].0 / p) as u32).collect()
+                })
+            };
+            let water = tiles(0);
+            for i in 1..4 {
+                assert!(tiles(i).iter().all(|t| !water.contains(t)));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_own_restores_sharing_and_explicit_lists_override_the_default() {
+        let (pages, baseline) = fixture(AliasPolicy::new(Some(""), None, None), true);
+        assert!(pages.iter().all(|p| !p.is_empty()));
+        assert!(baseline[0][1] && baseline[0][2] && baseline[1][2]);
+        assert!(baseline[3].iter().all(|&v| !v));
+        let policy = AliasPolicy::new(Some("10, 28  invalid"), Some("26"), None);
+        assert_eq!(policy.own, [10, 28]);
+        let (_, shares) = fixture(policy, true);
+        assert!(shares.iter().flatten().all(|&v| !v));
+        let (_, forced) = fixture(AliasPolicy::new(Some("26"), Some("26"), Some("0")), true);
+        assert!(!forced[0][1] && forced[1][2]);
+    }
+
+    #[test]
+    fn whole_and_fraction_thresholds_use_the_original_guest_page_counts() {
+        let (pages, shares) = fixture(AliasPolicy::new(Some(""), Some("26"), None), true);
+        assert!(shares[0][1] && !shares[0][2] && shares[1][2]);
+        assert!(pages[0].is_empty() || pages[2].is_empty());
+        for (setting, partial) in [("0.5", true), ("0.51", false), ("2", false), ("-1", true), ("NaN", true)] {
+            let (_, shares) = fixture(AliasPolicy::new(Some(""), None, Some(setting)), true);
+            assert!(shares[0][1]);
+            assert_eq!(shares[0][2], partial);
+            assert_eq!(shares[1][2], partial);
+            assert!(shares[3].iter().all(|&v| !v));
+        }
+    }
+
+    #[test]
+    fn automatic_isolation_keeps_streaming_reserve_on_an_eight_gib_card() {
+        let auto = AliasPolicy::new(None, None, None);
+        let memory = Figures { system: 8 << 30, budget: 7 << 30, used: 5 << 30 };
+        let room = memory.target() - memory.used - memory.reserve();
+        // Only the isolated members are charged, never the whole pool.
+        let members = [(28, 2 << 30), (26, 32 << 20), (10, 1 << 30), (26, 16 << 20)];
+        let protected = auto.protected_bytes(members.into_iter());
+        assert_eq!(protected, 48 << 20);
+        assert!(auto.fits(Some(memory), protected));
+        assert!(!auto.fits(Some(memory), members.iter().map(|m| m.1).sum()));
+        assert!(!auto.fits(Some(Figures { used: memory.used + room - protected + 1, ..memory }), protected));
+        assert!(auto.fits(Some(memory), room));
+        assert!(!auto.fits(Some(memory), room + 1));
+        assert!(!auto.fits(Some(Figures { used: 8 << 30, ..memory }), 1));
+        assert!(!auto.fits(None, 1));
+        let forced = AliasPolicy::new(Some("26"), None, None);
+        assert!(forced.fits(None, 1));
+    }
+}
+
+#[cfg(test)]
 mod overlap_tests {
-    use super::{allowed_overlap, incompatible_float_alias, tile_layout, PAGE};
+    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_partial, tile_layout, PAGE};
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
@@ -1100,6 +1470,49 @@ mod overlap_tests {
         assert_eq!(b.len(), 2);
         assert!(b.iter().all(|t| !a.contains(t)), "incompatible pair must not share tiles: {a:?} vs {b:?}");
         assert_eq!(top, 6);
+    }
+
+    #[test]
+    fn tiled_partial_overlap_isolates_float_rt_uav_but_keeps_full_overlap() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let hdr = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1056,
+            Height: 592,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let other = D3D12_RESOURCE_DESC {
+            Width: 528,
+            Height: 296,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ..hdr
+        };
+        let full = 4 << 20;
+        let part = 1 << 20;
+        // Partial overlap between HDR RT/UAV textures must be isolated in mode 1.
+        assert!(incompatible_tiled_partial((&hdr, full), (&other, part), part, 1));
+        // Full mutual overlap remains eligible for tile sharing (compact VRAM).
+        assert!(!incompatible_tiled_partial((&hdr, full), (&other, full), full, 1));
+        // Small HDR texture fully contained inside a non-HDR G-buffer stays shareable in mode 1
+        // (its own bytes are 100% covered; the non-HDR partner is not an HDR float RT/UAV).
+        let gbuf = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..hdr
+        };
+        assert!(!incompatible_tiled_partial((&gbuf, full), (&other, part), part, 1));
+        assert!(incompatible_tiled_partial((&gbuf, full), (&other, part), part, 2));
+        // Mode 0 disables the generalized tiled guard.
+        assert!(!incompatible_tiled_partial((&hdr, full), (&other, part), part, 0));
+        // Buffers are never treated as opaque-swizzle textures.
+        let buf = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            ..Default::default()
+        };
+        assert!(!incompatible_tiled_partial((&hdr, full), (&buf, part), part, 1));
     }
 
     #[test]

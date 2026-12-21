@@ -402,7 +402,7 @@ fn record_styled(
 // Opt-out via `LARP_LOADING_SHUFFLE=0`.
 // ---------------------------------------------------------------------------
 
-const MAX_LOADING_SLIDES: usize = 4;
+const MAX_LOADING_SLIDES: usize = 12;
 const MIN_CAPTURE_GAP: Duration = Duration::from_millis(2500);
 const LOW_DRAW_TRIGGER_FRAMES: u32 = 18;
 const WORLD_DRAW_THRESHOLD: u64 = 50;
@@ -413,12 +413,16 @@ const SLIDE_MAX_ZOOM: f32 = 1.035;
 static LOADING_WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
 static LOADING_DRAWN_PREV: AtomicU64 = AtomicU64::new(0);
 
+/// Anti-black-loading-gap ring deck is ON by default (capturing up to 12 real
+/// artworks and retiring 100% on frame 1 of the 3D world). Opt-out via
+/// `LARP_LOADING_SHUFFLE=0`.
 fn loading_shuffle_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_LOADING_SHUFFLE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        !matches!(
+            std::env::var("LARP_LOADING_SHUFFLE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
     })
 }
 
@@ -520,7 +524,9 @@ fn slide_phase(elapsed_s: f32) -> (usize, f32, f32, f32) {
 struct LoadingDeck {
     size: [u32; 2],
     format: i32,
-    slides: Vec<ID3D12Resource>,
+    slides: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    custom_loaded: bool,
+    using_custom: bool,
     write_pos: usize,
     last_capture: Option<Instant>,
     low_draw_streak: u32,
@@ -538,6 +544,8 @@ impl LoadingDeck {
             size: [0, 0],
             format: 0,
             slides: Vec::new(),
+            custom_loaded: false,
+            using_custom: false,
             write_pos: 0,
             last_capture: None,
             low_draw_streak: 0,
@@ -549,7 +557,7 @@ impl LoadingDeck {
 
     fn release_all(&mut self) -> usize {
         let n = self.slides.len();
-        for tex in self.slides.drain(..) {
+        for (tex, _) in self.slides.drain(..) {
             crate::host::retire(tex);
         }
         self.write_pos = 0;
@@ -557,7 +565,137 @@ impl LoadingDeck {
         self.low_draw_streak = 0;
         self.active_since = None;
         self.logged_active = false;
+        self.using_custom = false;
         n
+    }
+
+    /// Parses an uncompressed 24-bit or 32-bit Windows BMP file into top-down RGBA8 pixels.
+    fn decode_bmp_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+            return None;
+        }
+        let data_off = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
+        let dib_size = u32::from_le_bytes(bytes[14..18].try_into().ok()?) as usize;
+        if dib_size < 40 || data_off >= bytes.len() {
+            return None;
+        }
+        let w = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+        let h_raw = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+        let bpp = u16::from_le_bytes(bytes[28..30].try_into().ok()?);
+        let compression = u32::from_le_bytes(bytes[30..34].try_into().ok()?);
+        if w <= 0 || h_raw == 0 || (bpp != 24 && bpp != 32) || (compression != 0 && compression != 3) {
+            return None;
+        }
+        let width = w as u32;
+        let height = h_raw.unsigned_abs();
+        let top_down = h_raw < 0;
+        let bytes_per_px = (bpp / 8) as usize;
+        let src_stride = (width as usize * bytes_per_px).next_multiple_of(4);
+        if data_off.checked_add(src_stride.checked_mul(height as usize)?)? > bytes.len() {
+            return None;
+        }
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        for y in 0..height as usize {
+            let src_y = if top_down { y } else { height as usize - 1 - y };
+            let src_row = &bytes[data_off + src_y * src_stride..data_off + (src_y + 1) * src_stride];
+            let dst_row = &mut rgba[y * width as usize * 4..(y + 1) * width as usize * 4];
+            for x in 0..width as usize {
+                let s = x * bytes_per_px;
+                let d = x * 4;
+                dst_row[d] = src_row[s + 2];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s];
+                dst_row[d + 3] = 255;
+            }
+        }
+        Some((width, height, rgba))
+    }
+
+    /// Loads custom BTA6 loading artworks (`<exe_dir>\assets\loading\*.bmp`) directly onto the GPU.
+    /// When present, prevents capturing menus/save-selector frames during the loading gap.
+    fn try_load_custom(
+        &mut self,
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+    ) {
+        if self.custom_loaded {
+            return;
+        }
+        self.custom_loaded = true;
+        let Ok(exe) = std::env::current_exe() else { return };
+        let Some(dir) = exe.parent().map(|p| p.join("assets").join("loading")) else { return };
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        let mut files: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bmp"))
+            })
+            .collect();
+        files.sort();
+        for path in files.into_iter().take(MAX_LOADING_SLIDES) {
+            let Ok(raw) = std::fs::read(&path) else { continue };
+            let Some((w, h, rgba)) = Self::decode_bmp_rgba(&raw) else { continue };
+            let Some(tex) = Self::make_slide(&host.device, [w, h], DXGI_FORMAT_R8G8B8A8_UNORM) else {
+                continue;
+            };
+            let row_bytes = u64::from(w) * 4;
+            let pitch = row_bytes.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+            let Some((staging, dst_ptr)) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(h)) else {
+                crate::host::retire(tex);
+                continue;
+            };
+            // SAFETY: `dst_ptr` has `pitch * h` writable bytes; `rgba` has `w * 4 * h` bytes.
+            unsafe {
+                for y in 0..h as usize {
+                    std::ptr::copy_nonoverlapping(
+                        rgba.as_ptr().add(y * row_bytes as usize),
+                        dst_ptr.add(y * pitch as usize),
+                        row_bytes as usize,
+                    );
+                }
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&tex),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&staging),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: pitch as u32,
+                            },
+                        },
+                    },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &tex,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            crate::host::retire(staging);
+            self.slides.push((tex, DXGI_FORMAT_R8G8B8A8_UNORM));
+        }
+        if !self.slides.is_empty() {
+            self.using_custom = true;
+            tracing::info!(
+                slides = self.slides.len(),
+                dir = %dir.display(),
+                "loading shuffle: loaded custom BTA6 Sao Goncalo loading artworks (save-selector capture disabled)"
+            );
+        }
     }
 
     fn make_slide(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
@@ -641,18 +779,22 @@ pub(crate) fn loading_present(
 
     let deck_mutex = LOADING_DECK.get_or_init(|| Mutex::new(LoadingDeck::new()));
     let mut deck = deck_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    if (deck.size, deck.format) != (size, format.0) {
+    deck.try_load_custom(host, list);
+    if !deck.using_custom && (deck.size, deck.format) != (size, format.0) {
         deck.release_all();
         deck.size = size;
         deck.format = format.0;
     }
 
     let now = Instant::now();
-    // Phase 1: Passive slide capture during active carousel (4..=40 draws/frame).
+    // Phase 1: Passive slide capture during active carousel (skipped when custom BTA6 artworks exist).
     if (4..=40).contains(&frame_draws) {
         deck.low_draw_streak = 0;
         deck.active_since = None;
         deck.logged_active = false;
+        if deck.using_custom {
+            return;
+        }
         let ready_to_cap = deck.last_capture.is_none_or(|t| now.duration_since(t) >= MIN_CAPTURE_GAP);
         if ready_to_cap {
             if let Some(tex) = LoadingDeck::make_slide(&host.device, size, format) {
@@ -674,10 +816,10 @@ pub(crate) fn loading_present(
                     )]);
                 }
                 if deck.slides.len() < MAX_LOADING_SLIDES {
-                    deck.slides.push(tex);
+                    deck.slides.push((tex, format));
                 } else {
                     let slot = deck.write_pos % MAX_LOADING_SLIDES;
-                    let old = std::mem::replace(&mut deck.slides[slot], tex);
+                    let (old, _) = std::mem::replace(&mut deck.slides[slot], (tex, format));
                     crate::host::retire(old);
                     deck.write_pos = deck.write_pos.wrapping_add(1);
                 }
@@ -695,7 +837,8 @@ pub(crate) fn loading_present(
     // Phase 2: Black loading gap detection (<= 2 draws/frame) -> Fisher-Yates crossfade.
     if frame_draws <= 2 {
         deck.low_draw_streak = deck.low_draw_streak.saturating_add(1);
-        if deck.slides.len() >= 2 && deck.low_draw_streak >= LOW_DRAW_TRIGGER_FRAMES {
+        let min_slides = if deck.using_custom { 1 } else { 2 };
+        if deck.slides.len() >= min_slides && deck.low_draw_streak >= LOW_DRAW_TRIGGER_FRAMES {
             let n = deck.slides.len();
             let started = *deck.active_since.get_or_insert(now);
             if !deck.logged_active {
@@ -704,14 +847,15 @@ pub(crate) fn loading_present(
                 deck.shuffle.reshuffle(n, Some(avoid));
                 tracing::info!(
                     slides = n,
+                    custom = deck.using_custom,
                     "loading shuffle: active over low-draw loading gap (Fisher-Yates + crossfade)"
                 );
             }
             let elapsed_s = now.duration_since(started).as_secs_f32();
             let (step, fade_alpha, zoom_a, zoom_b) = slide_phase(elapsed_s);
             let (idx_a, idx_b) = deck.shuffle.pair(n, step);
-            let tex_a = deck.slides[idx_a].clone();
-            let tex_b = deck.slides[idx_b].clone();
+            let (tex_a, fmt_a) = deck.slides[idx_a].clone();
+            let (tex_b, fmt_b) = deck.slides[idx_b].clone();
             drop(deck);
 
             // SAFETY: `list` is open; `back` is live in `*state`; `tex_a`/`tex_b` are in PIXEL_SHADER_RESOURCE.
@@ -726,9 +870,9 @@ pub(crate) fn loading_present(
                 }
             }
             let target = host.rtv(0, Some(back), None);
-            record_styled(host, list, target, size, format, &tex_a, format, false, None, 1.0, zoom_a, false);
+            record_styled(host, list, target, size, format, &tex_a, fmt_a, false, None, 1.0, zoom_a, false);
             if fade_alpha > 0.002 && idx_b != idx_a {
-                record_styled(host, list, target, size, format, &tex_b, format, true, None, fade_alpha, zoom_b, true);
+                record_styled(host, list, target, size, format, &tex_b, fmt_b, true, None, fade_alpha, zoom_b, true);
             }
         }
     }

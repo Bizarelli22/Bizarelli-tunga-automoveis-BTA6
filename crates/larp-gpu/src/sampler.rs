@@ -118,18 +118,83 @@ impl Fields {
     }
 }
 
-/// `LARP_SECONDARY_BIAS=0` (or `off`) leaves out the title's secondary bias
-/// (word 12), as before; on unless so set.
+/// `LARP_SECONDARY_MIP_BIAS=0` (or `LARP_SECONDARY_BIAS=0`) disables the
+/// title's secondary LOD bias (word 12). Enabled by default with automatic
+/// easing toward 0 (`LARP_TEXTURE_BIAS=auto`, VODKA #4585 / vodka-rdna@eaae223
+/// / larp-more-better v0.6.3): keeps character faces, hair, and fine textures
+/// sharp under FSR/XeSS/DLSS without the raw -1.58/-2.0 moire/shimmer.
 fn secondary_bias_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let off = std::env::var("LARP_SECONDARY_BIAS")
+        let off = std::env::var("LARP_SECONDARY_MIP_BIAS")
+            .or_else(|_| std::env::var("LARP_SECONDARY_BIAS"))
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        if off {
-            tracing::info!("samplers: the title's secondary level bias is left out (LARP_SECONDARY_BIAS=0)");
+        let on = !off;
+        if !on {
+            tracing::info!("samplers: title secondary level bias disabled (LARP_SECONDARY_MIP_BIAS=0)");
         }
-        !off
+        on
     })
+}
+
+/// How far a negative secondary bias is eased toward 0 (`LARP_TEXTURE_BIAS`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Easing {
+    Auto,
+    Fixed(f32),
+}
+
+fn parse_easing(value: Option<&str>) -> Easing {
+    let Some(value) = value.map(str::trim) else {
+        return Easing::Auto;
+    };
+    if ["off", "false", "no"]
+        .iter()
+        .any(|w| value.eq_ignore_ascii_case(w))
+    {
+        return Easing::Fixed(0.0);
+    }
+    match value.parse::<f32>() {
+        Ok(v) if v.is_finite() => Easing::Fixed(v.clamp(0.0, 2.0)),
+        _ => Easing::Auto,
+    }
+}
+
+fn easing() -> Easing {
+    static EASING: OnceLock<Easing> = OnceLock::new();
+    *EASING.get_or_init(|| {
+        let e = parse_easing(std::env::var("LARP_TEXTURE_BIAS").ok().as_deref());
+        tracing::info!(
+            easing = ?e,
+            "samplers: upscaler texture LOD bias easing (LARP_TEXTURE_BIAS)"
+        );
+        e
+    })
+}
+
+/// Minimum automatic easing (Quality's): ensures Native AA and Ultra Quality
+/// sample crisp (~-0.42 relative to output) without oversharpening/moire.
+const QUALITY_EASING: f32 = 0.58;
+
+fn auto_easing(secondary: f32) -> f32 {
+    let x = (-(secondary + 1.0)).max(0.0);
+    let v = if x <= 1.0 {
+        x
+    } else {
+        1.0 + (x - 1.0) * (0.25 / 0.585)
+    };
+    ((v * 100.0).round() / 100.0).max(QUALITY_EASING)
+}
+
+fn eased(secondary: f32, easing: Easing) -> f32 {
+    if secondary >= 0.0 {
+        return secondary;
+    }
+    let by = match easing {
+        Easing::Auto => auto_easing(secondary),
+        Easing::Fixed(v) => v,
+    };
+    (secondary + by).min(0.0)
 }
 
 /// Says each new pair of the title's two biases with what the host takes for
@@ -146,9 +211,13 @@ fn note_bias(first: f32, second: f32, bias: f32) {
 }
 
 /// The title's level bias as the host takes it: words 11 and 12 (see
-/// [`level_bias`]), the second left out under `LARP_SECONDARY_BIAS=0`.
+/// [`level_bias`]), with negative secondary eased toward 0 (`#4585`).
 pub(crate) fn title_bias(words: &[u32; 27]) -> f32 {
-    let second = if secondary_bias_on() { f32::from_bits(words[12]) } else { 0.0 };
+    let second = if secondary_bias_on() {
+        eased(f32::from_bits(words[12]).clamp(-2.0, 31.0 / 16.0), easing())
+    } else {
+        0.0
+    };
     level_bias(f32::from_bits(words[11]), second)
 }
 
@@ -242,16 +311,21 @@ mod tests {
     }
 
     #[test]
-    fn the_secondary_bias_reaches_the_host_sampler() {
-        use super::title_bias;
-        // As the title writes its upscaler's bias: the second word alone.
-        assert_eq!(title_bias(&described(0.0, -2.0)), -2.0);
-        assert_eq!(title_bias(&described(0.0, -1.585)), -1.585);
-        // A description with none has none.
+    fn the_secondary_bias_is_eased_toward_zero_by_default() {
+        use super::{Easing, auto_easing, eased, level_bias, title_bias};
+        // By default (#4585), word 12 is active and eased toward 0 so faces/hair
+        // stay sharp without -1.58/-2.0 moire.
+        assert_eq!(auto_easing(-1.585), 0.59);
+        assert_eq!(auto_easing(-2.0), 1.0);
+        assert!((eased(-1.585, Easing::Auto) - -0.995).abs() < 1e-5);
+        assert_eq!(title_bias(&described(0.0, -2.0)), -1.0);
+        assert!((title_bias(&described(0.0, -1.585)) - -0.995).abs() < 1e-5);
         assert_eq!(title_bias(&described(0.0, 0.0)), 0.0);
-        // The first alone, as before, and the two together.
         assert_eq!(title_bias(&described(0.5, 0.0)), 0.5);
-        assert_eq!(title_bias(&described(0.5, -1.5)), -1.0);
+        assert_eq!(title_bias(&described(0.5, -1.5)), 0.5 + eased(-1.5, Easing::Auto));
+        // Raw level_bias still combines cleanly.
+        assert_eq!(level_bias(0.0, -2.0), -2.0);
+        assert_eq!(level_bias(0.5, -1.5), -1.0);
     }
 
     #[test]

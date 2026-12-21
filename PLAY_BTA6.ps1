@@ -6,8 +6,9 @@ Auto-detects GPU VRAM, system RAM, CPU threads, and monitor resolution to select
 Tier 0..4 memory and streaming profile. Automatically fetches official publisher runtimes
 (Microsoft Direct3D 12 Agility SDK and AMD FidelityFX FSR) via scripts\get-runtimes.ps1 on
 first run if missing.
-Zero hardcoded drive paths: runtime data (bta6_data) and caches (bta6_cache) live beside this
-script unless overridden via -DataDir / -CacheDir or LARP_DATA_DIR / LARP_CACHE_DIR.
+Zero hardcoded drive paths: runtime data (data\) and caches (cache\) live beside this script
+(matching BizasLauncher.exe 1:1, and reading launcher-config.json if present) unless overridden
+via -DataDir / -CacheDir or LARP_DATA_DIR / LARP_CACHE_DIR.
 .EXAMPLE
 .\PLAY_BTA6.ps1 -Target 'D:\Apps\TargetApp\app.exe'
 .EXAMPLE
@@ -39,7 +40,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$here = $PSScriptRoot
+$here = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 
 function Resolve-Bta6RuntimeBinary {
     param([string]$Root)
@@ -63,11 +64,21 @@ function Resolve-TargetExecutable {
         return $InputPath
     }
     if (Test-Path -LiteralPath $InputPath -PathType Container) {
-        $exes = Get-ChildItem -LiteralPath $InputPath -Filter "*.exe" -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -notmatch '^(unins|setup|install|crash|report|launcher|updater)' } |
-            Sort-Object Length -Descending
-        if ($exes -and $exes.Count -gt 0) {
-            return $exes[0].FullName
+        # Check direct folder and common nested subfolders (e.g. "TargetRoot\game\")
+        $searchDirs = @($InputPath)
+        foreach ($sub in @("game", "Game", "Content", "bin")) {
+            $cand = Join-Path $InputPath $sub
+            if (Test-Path -LiteralPath $cand -PathType Container) {
+                $searchDirs += $cand
+            }
+        }
+        foreach ($dir in $searchDirs) {
+            $exes = Get-ChildItem -LiteralPath $dir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -notmatch '^(unins|setup|install|crash|report|launcher|updater|bta6|bizas|vodka|larp|tequila|kelvaroq|victory)' } |
+                Sort-Object Length -Descending
+            if ($exes -and $exes.Count -gt 0) {
+                return $exes[0].FullName
+            }
         }
     }
     return $InputPath
@@ -310,12 +321,28 @@ $finalCardMb  = if ($CardBudgetMb -gt 0) { $CardBudgetMb } else { $profile.CardB
 $finalStream  = if ($StreamBudgetMb -gt 0) { $StreamBudgetMb } else { $profile.StreamBudgetMb }
 $finalRes     = if ($Resolution) { $Resolution } else { $profile.DefaultRes }
 
-$resolvedData  = if ($DataDir) { $DataDir } elseif ($env:LARP_DATA_DIR) { $env:LARP_DATA_DIR } else { Join-Path $here "bta6_data" }
-$resolvedCache = if ($CacheDir) { $CacheDir } elseif ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } else { Join-Path $here "bta6_cache" }
+# Read launcher-config.json beside this script (if present) so PLAY_BTA6.ps1 and
+# BizasLauncher.exe always share the exact same bta6.exe, cache/, data/, and shader-replace/.
+$launcherCfg = $null
+$launcherCfgPath = Join-Path $here "launcher-config.json"
+if (Test-Path -LiteralPath $launcherCfgPath -PathType Leaf) {
+    try {
+        $launcherCfg = Get-Content -LiteralPath $launcherCfgPath -Raw | ConvertFrom-Json
+    } catch {}
+}
+
+$cfgData   = if ($launcherCfg -and $launcherCfg.paths -and $launcherCfg.paths.dataDir) { [string]$launcherCfg.paths.dataDir } else { "" }
+$cfgCache  = if ($launcherCfg -and $launcherCfg.paths -and $launcherCfg.paths.cacheDir) { [string]$launcherCfg.paths.cacheDir } else { "" }
+$cfgShader = if ($launcherCfg -and $launcherCfg.paths -and $launcherCfg.paths.shaderReplace) { [string]$launcherCfg.paths.shaderReplace } else { "" }
+
+$resolvedData  = if ($DataDir) { $DataDir } elseif ($env:LARP_DATA_DIR) { $env:LARP_DATA_DIR } elseif ($cfgData) { $cfgData } else { Join-Path $here "data" }
+$resolvedCache = if ($CacheDir) { $CacheDir } elseif ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } elseif ($cfgCache) { $cfgCache } else { Join-Path $here "cache" }
+$resolvedShader = if ($env:LARP_SHADER_REPLACE) { $env:LARP_SHADER_REPLACE } elseif ($cfgShader -and (Test-Path -LiteralPath $cfgShader -PathType Container)) { $cfgShader } elseif (Test-Path -LiteralPath (Join-Path $runtimeRoot "shader-replace") -PathType Container) { Join-Path $runtimeRoot "shader-replace" } else { "" }
 
 $envNames = @(
     "LARP_CACHE_DIR",
     "LARP_DATA_DIR",
+    "LARP_SHADER_REPLACE",
     "LARP_FSR_PATH",
     "LARP_FRAME_RATE",
     "LARP_ARENA_KEEP",
@@ -325,8 +352,6 @@ $envNames = @(
     "LARP_AMD_GLASS_PREPASS",
     "LARP_HEAP_DIRECT",
     "LARP_SUBMIT_AHEAD",
-    "LARP_FSR_SHADING_CHANGE_SCALE",
-    "LARP_FSR_REACTIVE_SCALE",
     "LARP_RESOLUTION",
     "LARP_ULTRAWIDE",
     "LARP_FRAME_GENERATION"
@@ -340,6 +365,9 @@ $exitCode = 0
 try {
     $env:LARP_CACHE_DIR          = $resolvedCache
     $env:LARP_DATA_DIR           = $resolvedData
+    if ($resolvedShader) {
+        $env:LARP_SHADER_REPLACE = $resolvedShader
+    }
     if (-not $env:LARP_FSR_PATH) {
         $env:LARP_FSR_PATH = Join-Path $runtimeRoot "fsr"
     }
@@ -357,13 +385,6 @@ try {
     }
     if (-not $env:LARP_SUBMIT_AHEAD) {
         $env:LARP_SUBMIT_AHEAD = "1"
-    }
-    # AMD FSR 3.1 KeyValue anti-ghosting tuning for moving shadows (0.00ms GPU overhead, conservative range)
-    if (-not $env:LARP_FSR_SHADING_CHANGE_SCALE) {
-        $env:LARP_FSR_SHADING_CHANGE_SCALE = "1.5"
-    }
-    if (-not $env:LARP_FSR_REACTIVE_SCALE) {
-        $env:LARP_FSR_REACTIVE_SCALE = "1.35"
     }
 
     $standardRes = @("1280x720", "1920x1080", "2560x1440", "3840x2160")
@@ -392,7 +413,7 @@ try {
 
     if ($DryRun) {
         Write-Output "DRYRUN_CMD: `"$exe`" run `"$Target`" --execute --console $finalConsole --stream-budget $finalStream --card-budget $finalCardMb"
-        Write-Output "DRYRUN_ENV: LARP_HEAP_DIRECT=$($env:LARP_HEAP_DIRECT) LARP_SUBMIT_AHEAD=$($env:LARP_SUBMIT_AHEAD) LARP_FSR_SHADING_CHANGE_SCALE=$($env:LARP_FSR_SHADING_CHANGE_SCALE) LARP_FSR_REACTIVE_SCALE=$($env:LARP_FSR_REACTIVE_SCALE) LARP_PRELOAD_NO_DEPTH=$($env:LARP_PRELOAD_NO_DEPTH) LARP_ULTRAWIDE=$($env:LARP_ULTRAWIDE) LARP_RESOLUTION=$($env:LARP_RESOLUTION)"
+        Write-Output "DRYRUN_ENV: LARP_DATA_DIR=$($env:LARP_DATA_DIR) LARP_CACHE_DIR=$($env:LARP_CACHE_DIR) LARP_SHADER_REPLACE=$($env:LARP_SHADER_REPLACE) LARP_HEAP_DIRECT=$($env:LARP_HEAP_DIRECT) LARP_SUBMIT_AHEAD=$($env:LARP_SUBMIT_AHEAD) LARP_PRELOAD_NO_DEPTH=$($env:LARP_PRELOAD_NO_DEPTH) LARP_ULTRAWIDE=$($env:LARP_ULTRAWIDE) LARP_RESOLUTION=$($env:LARP_RESOLUTION)"
         exit 0
     }
 

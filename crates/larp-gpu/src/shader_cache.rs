@@ -186,12 +186,22 @@ fn build() -> &'static [u8; 32] {
         // for them then) plus its reported max wave size for wave-bound folds:
         // known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        hash.update(&[u8::from(larp_shader::emit::join_edges())]);
+        hash.update(&[u8::from(larp_shader::emit::loop_tails_enabled())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether it is AMD's. Nothing for other hosts: their entries stay.
+        // And whether it is AMD's (including RDNA2 & strict FP).
         if larp_shader::emit::host_is_amd() {
             hash.update(b"amd");
+            hash.update(&[
+                u8::from(larp_shader::emit::host_is_rdna2()),
+                u8::from(larp_shader::emit::amd_strict_fp()),
+            ]);
         }
+        hash.update(&[
+            u8::from(larp_shader::emit::uniform_first_lane_enabled()),
+            u8::from(larp_shader::emit::loop_exit_enabled()),
+        ]);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
@@ -693,6 +703,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     })
 }
 

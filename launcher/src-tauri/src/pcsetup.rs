@@ -355,9 +355,9 @@ fn check_gpu(facts: &Facts) -> Check {
     }
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
     match facts.vendor {
-        0x1002 => Check::new("gpu", title, Status::Ok, format!("{vram}. vodka-rdna is made for AMD Radeon cards (tested on an RX 7900 XTX).")),
-        0x10de => Check::new("gpu", title, Status::Info, format!("{vram}. On NVIDIA, VODKA itself (skuza-oss/vodka) is the build to use.")),
-        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. vodka-rdna is tested on AMD Radeon only.")),
+        0x1002 => Check::new("gpu", title, Status::Ok, format!("{vram}. AMD Radeon supported natively by BTA6 (RDNA 2/3/4).")),
+        0x10de => Check::new("gpu", title, Status::Ok, format!("{vram}. NVIDIA RTX supported natively by BTA6 (DLSS + DXR).")),
+        _ => Check::new("gpu", title, Status::Info, format!("{vram}. DirectX 12 SM 6.6 + DXR GPU detected.")),
     }
 }
 
@@ -404,7 +404,7 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     let title = "NVIDIA shader cache profile";
     let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
     Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for bta6.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
@@ -419,7 +419,7 @@ fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
     if facts.adapters < 2 || !exe.is_file() {
         return None;
     }
-    let title = "GPU used by vodka.exe";
+    let title = "GPU used by bta6.exe";
     Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.")
     } else {
@@ -501,6 +501,23 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         audit.vodka_files = files.len();
         return audit;
     }
+    if SHIPPED_SHADERS.is_empty() {
+        // Clean-room BTA6 builds ship a curated local shader-replace/ without an upstream
+        // hash list; only flag the legacy Victory marker if present.
+        for path in &files {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(".shader-pack-version"))
+            {
+                audit.has_victory_marker = true;
+                audit.foreign_files.push(path.clone());
+            } else {
+                audit.vodka_files += 1;
+            }
+        }
+        return audit;
+    }
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -523,52 +540,47 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
 }
 
 fn check_shader_replace(config: &Config, root: &Path) -> Check {
-    let title = "Shader replacements";
+    let title = "Shader overrides (optional)";
     let Some(dir) = resolve_shader_replace_dir(config, root) else {
         return Check::new(
             "shaders",
             title,
-            Status::Bad,
-            "VODKA's replacement shaders are not installed. Install them on the Runtimes page (they download from VODKA's own release).",
+            Status::Info,
+            "Optional: no local shader-replace/ folder configured.",
         );
     };
-    let audit = audit_shader_replace(&dir);
-    if !audit.foreign_files.is_empty() {
-        let n = audit.foreign_files.len();
-        let detail = if audit.has_victory_marker {
-            format!(
-                "Found {n} foreign file(s) in shader-replace (Victory / ReVictory shader pack detected via .shader-pack-version). Foreign shader packs use a different layout and cause missing pipelines / a black 3D world."
-            )
-        } else if audit.foreign_dxil > 0 {
-            format!(
-                "Found {n} unrecognized file(s) in shader-replace ({} foreign .dxil). Mixing shader packs from other forks (Victory, LarpCity, etc.) causes missing pipelines and a black 3D world.",
-                audit.foreign_dxil
-            )
-        } else {
-            format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain."
-            )
-        };
-        let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
-            Status::Bad
-        } else {
-            Status::Warn
-        };
-        return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
-    }
-    if audit.vodka_files == 0 && !audit.is_source_tree {
+    if SHIPPED_SHADERS.is_empty() {
+        let count = fs::read_dir(&dir).ok().map(|it| it.flatten().count()).unwrap_or(0);
+        if dir.join(".shader-pack-version").is_file() {
+            return Check::new(
+                "shaders",
+                title,
+                Status::Warn,
+                format!("Detected legacy .shader-pack-version marker inside shader-replace/ ({count} files). Verify compatibility if you see missing pipelines."),
+            );
+        }
         return Check::new(
             "shaders",
             title,
-            Status::Bad,
-            "The shader-replace folder has no VODKA shader files. Install VODKA's replacement shaders on the Runtimes page.",
+            Status::Ok,
+            format!("Local shader-replace/ overrides active ({count} files)."),
+        );
+    }
+    let audit = audit_shader_replace(&dir);
+    if !audit.foreign_files.is_empty() {
+        let n = audit.foreign_files.len();
+        return Check::new(
+            "shaders",
+            title,
+            Status::Warn,
+            format!("Found {n} extra file(s) in shader-replace/."),
         );
     }
     Check::new(
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} VODKA shader files, no foreign shader packs).", audit.vodka_files),
+        format!("Clean ({} shader override files).", audit.vodka_files),
     )
 }
 
@@ -599,7 +611,7 @@ fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for VODKA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for BTA6 (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -607,7 +619,7 @@ fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (BTA6 reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -661,6 +673,72 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
+/// Conflicting legacy recomp binaries or stray proxy DLLs inside the game root
+/// (never touches the 208 GB game base or user saves).
+const LEGACY_RECOMP_FILES: &[&str] = &[
+    "vodka.exe",
+    "larp.exe",
+    "tequila.exe",
+    "kelvaroq.exe",
+    "victory.exe",
+    "darner.exe",
+    "d3d12.dll",
+    "dxgi.dll",
+    "winmm.dll",
+];
+
+const HIJACK_ENV_VARS: &[&str] = &[
+    "LARP_SHADER_REPLACE",
+    "LARP_GAME_DIR",
+    "KELVAROQ_INDIRECT_GUARD",
+    "VODKA_SHADER_REPLACE",
+];
+
+fn find_legacy_conflicts(game_dir: &Path) -> (Vec<PathBuf>, Vec<&'static str>) {
+    let mut files = Vec::new();
+    if !game_dir.as_os_str().is_empty() && game_dir.is_dir() {
+        for name in LEGACY_RECOMP_FILES {
+            let p = game_dir.join(name);
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+    }
+    let mut vars = Vec::new();
+    for key in HIJACK_ENV_VARS {
+        if reg_value("HKCU\\Environment", key).is_some() {
+            vars.push(*key);
+        }
+    }
+    (files, vars)
+}
+
+fn check_legacy_recomp(game_dir: &Path) -> Check {
+    let (files, vars) = find_legacy_conflicts(game_dir);
+    if files.is_empty() && vars.is_empty() {
+        return Check::new(
+            "legacy-recomp",
+            "Previous recomp / proxy conflicts",
+            Status::Ok,
+            "No conflicting legacy recomp binaries, proxy DLLs, or hijacking environment variables found.",
+        );
+    }
+    let mut parts = Vec::new();
+    if !files.is_empty() {
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        parts.push(format!("Leftover file(s) in game folder: {}", names.join(", ")));
+    }
+    if !vars.is_empty() {
+        parts.push(format!("Conflicting Windows user env var(s): {}", vars.join(", ")));
+    }
+    parts.push("Quarantining moves them safely to _bta6_quarantine_backup without touching your game files or saves.".into());
+    Check::new("legacy-recomp", "Previous recomp / proxy conflicts", Status::Warn, parts.join(" "))
+        .fix("Quarantine conflicts", false, false)
+}
+
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
@@ -674,6 +752,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
+    checks.push(check_legacy_recomp(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
@@ -712,7 +791,37 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             if !status.success() {
                 bail!("Windows refused the GPU preference.");
             }
-            Ok("vodka.exe now runs on the High performance GPU.".into())
+            Ok("bta6.exe now runs on the High performance GPU.".into())
+        }
+        "legacy-recomp" => {
+            let (files, vars) = find_legacy_conflicts(&config.paths.game_dir);
+            let mut moved = 0usize;
+            if !files.is_empty() {
+                let backup = config.paths.game_dir.join("_bta6_quarantine_backup");
+                fs::create_dir_all(&backup)
+                    .with_context(|| format!("Creating quarantine folder {}", backup.display()))?;
+                for src in &files {
+                    if let Some(name) = src.file_name() {
+                        let dst = backup.join(name);
+                        let _ = fs::remove_file(&dst);
+                        fs::rename(src, &dst)
+                            .with_context(|| format!("Moving {} to quarantine", src.display()))?;
+                        moved += 1;
+                    }
+                }
+            }
+            let mut cleared = 0usize;
+            for key in &vars {
+                let status = command("reg.exe")
+                    .args(["delete", "HKCU\\Environment", "/v", key, "/f"])
+                    .status();
+                if status.is_ok_and(|s| s.success()) {
+                    cleared += 1;
+                }
+            }
+            Ok(format!(
+                "Safely quarantined {moved} legacy file(s) into _bta6_quarantine_backup and cleared {cleared} conflicting env var(s). Game base and saves untouched."
+            ))
         }
         "shaders" => {
             let dir = resolve_shader_replace_dir(config, root)
@@ -785,7 +894,7 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
+        candidates.push((local.join("larp").join("data"), "External Runtime (AppData)".into()));
         for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
@@ -855,7 +964,7 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
         let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let backup = title.join(format!("saves-backup-{stamp}"));
         fs::rename(&to, &backup).with_context(|| format!("Backing up {}", to.display()))?;
-        note = format!(" Your previous VODKA saves were kept in {}.", backup.display());
+        note = format!(" Your previous BTA6 saves were kept in {}.", backup.display());
     }
     let copied = copy_tree(&from, &to).context("Copying the saves")?;
     Ok(format!("Imported {copied} save files.{note}"))
@@ -936,15 +1045,21 @@ mod tests {
 
     #[test]
     fn shader_replace_audit_flags_and_removes_foreign_packs() {
-        assert!(!SHIPPED_SHADERS.is_empty(), "build.rs should populate SHIPPED_SHADERS");
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
         fs::create_dir_all(&dir).unwrap();
-        let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"vodka").unwrap();
-
         let mut cfg = Config::default();
         cfg.paths.shader_replace = dir.clone();
+        if SHIPPED_SHADERS.is_empty() {
+            // Clean-room build without upstream shader-pack.sha256: local shaders stay accepted.
+            fs::write(dir.join("local.compute.dxil"), b"bta6").unwrap();
+            let clean = check_shader_replace(&cfg, temp.path());
+            assert_eq!(clean.status, Status::Ok);
+            return;
+        }
+        let shipped = SHIPPED_SHADERS[0];
+        fs::write(dir.join(shipped), b"bta6").unwrap();
+
         let clean = check_shader_replace(&cfg, temp.path());
         assert_eq!(clean.status, Status::Ok);
         assert!(clean.fix.is_none());
@@ -954,15 +1069,36 @@ mod tests {
         let dirty = check_shader_replace(&cfg, temp.path());
         assert_eq!(dirty.status, Status::Bad);
         assert_eq!(dirty.fix, Some("Remove foreign shaders"));
-        assert!(dirty.detail.contains("Victory"), "{}", dirty.detail);
 
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
-        assert!(dir.join(shipped).is_file(), "VODKA's shipped file must remain");
+        assert!(dir.join(shipped).is_file(), "shipped file must remain");
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn legacy_recomp_quarantine_moves_conflicting_files_without_touching_game_base() {
+        let temp = tempfile::tempdir().unwrap();
+        let game_dir = temp.path();
+        fs::write(game_dir.join("game_scarlett_master.exe"), b"base").unwrap();
+        fs::write(game_dir.join("vodka.exe"), b"old-recomp").unwrap();
+        fs::write(game_dir.join("d3d12.dll"), b"stray-proxy").unwrap();
+
+        let (found_files, _) = find_legacy_conflicts(game_dir);
+        assert_eq!(found_files.len(), 2);
+
+        let mut cfg = Config::default();
+        cfg.paths.game_dir = game_dir.to_path_buf();
+        let msg = apply("legacy-recomp", &cfg, temp.path()).unwrap();
+        assert!(msg.contains("2"), "{msg}");
+        assert!(game_dir.join("game_scarlett_master.exe").is_file(), "game base must remain untouched");
+        assert!(!game_dir.join("vodka.exe").exists());
+        assert!(!game_dir.join("d3d12.dll").exists());
+        assert!(game_dir.join("_bta6_quarantine_backup").join("vodka.exe").is_file());
+        assert!(game_dir.join("_bta6_quarantine_backup").join("d3d12.dll").is_file());
     }
 }

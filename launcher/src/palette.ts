@@ -36,6 +36,29 @@ export const CORE_TOKEN_KEYS = ['bg', 'surface', 'fg', 'accent'] as const
 
 export const PALETTE_PRESETS: PalettePreset[] = [
   {
+    id: 'biza',
+    backendPreset: 'ember',
+    name: "Biza's Sovereign",
+    tagline: 'BTA6 obsidian, gold & emerald neon',
+    scheme: 'dark',
+    tokens: {
+      bg: '#080a0e',
+      'bg-elevated': '#101319',
+      surface: '#171b24',
+      'surface-hover': '#212734',
+      border: '#252c3a',
+      'border-strong': '#3b465c',
+      fg: '#f4f6fa',
+      'fg-muted': '#a9b2c4',
+      'fg-subtle': '#6e788d',
+      accent: '#eab308',
+      'accent-fg': '#120e02',
+      ok: '#22c55e',
+      warn: '#f59e0b',
+      danger: '#f87171',
+    },
+  },
+  {
     id: 'ember',
     backendPreset: 'ember',
     name: 'Ember',
@@ -271,5 +294,5 @@ export function formatCssTokensSnippet(theme: Theme): string {
   const active = getPreset(detectActivePreset(theme))
   const resolved = resolveEffectiveTokens(theme)
   const lines = THEME_TOKENS.map(({ key }) => `  --${key}: ${resolved[key]};`)
-  return `/* VODKA Launcher — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
+  return `/* Biza's Launcher (BTA6) — ${active.name} Palette */\n:root {\n  color-scheme: ${active.scheme};\n${lines.join('\n')}\n}\n`
 }

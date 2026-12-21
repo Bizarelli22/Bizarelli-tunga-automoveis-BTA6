@@ -528,7 +528,20 @@ impl HostHeap {
         // used-resource entry names) read a wild address. Every slot starts
         // null instead.
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        // #1272: Keep fallback sampler slots (`count..size`, e.g. decals /
+        // computed indices past the title's slots) on linear-clamp filtering
+        // instead of overwriting them with point samplers.
+        let fill_res = if sampler {
+            let desc = fallback_sampler();
+            for i in count..size {
+                // SAFETY: a live sampler heap, indices in count..size.
+                unsafe { host.device.CreateSampler(&desc, h.cpu(i)) };
+            }
+            h.fill_null(kind, count)
+        } else {
+            h.fill_null(kind, size)
+        };
+        if let Err(e) = fill_res {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -585,6 +598,20 @@ impl HostHeap {
     /// view.
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
+    }
+}
+
+/// Linear clamp for computed indices past the title's sampler slots (#1272).
+fn fallback_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        ..Default::default()
     }
 }
 
@@ -3822,8 +3849,10 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 ///   views of that address again (`super::stage::changed`);
 /// - a host copy is made once, with its twin, before the staged view's own
 ///   host view is made of it, and is kept until the title releases the
-///   texture, which ends the views of it (`super::stage::forgot`; the
-///   textures made for placed views are kept for the run).
+///   texture, which ends the views of it (`super::stage::forgot`; a
+///   texture made for placed views is released after the pager unmaps its
+///   memory, once no submission or staged view holds its host copy:
+///   `crate::resource`'s `PlacedEvicted`).
 pub(crate) struct TextureUse {
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.
