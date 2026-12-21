@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -160,7 +160,7 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let held = hold();
-            private_data().retain(|&(object, _), _| object != this as usize);
+            clear_private_data(this as usize);
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             drop(held);
@@ -173,9 +173,33 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
 
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+/// Number of entries currently stored in [`PRIVATE`]; updated under the lock so
+/// hot `Release` / `GetPrivateData` paths skip acquiring `PRIVATE` when empty.
+static PRIVATE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clear_private_data_in(map: &mut BTreeMap<(usize, Iid), Vec<u8>>, object: usize) -> usize {
+    let start = (object, [0u8; 16]);
+    let end = (object, [u8::MAX; 16]);
+    let keys: Vec<(usize, Iid)> = map.range(start..=end).map(|(&k, _)| k).collect();
+    let removed = keys.len();
+    for key in keys {
+        map.remove(&key);
+    }
+    removed
+}
+
+fn clear_private_data(object: usize) {
+    if PRIVATE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut map = private_data();
+    if clear_private_data_in(&mut map, object) > 0 {
+        PRIVATE_COUNT.store(map.len(), Ordering::Release);
+    }
 }
 
 extern "system" fn get_private_data(
@@ -188,6 +212,10 @@ extern "system" fn get_private_data(
     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    if PRIVATE_COUNT.load(Ordering::Acquire) == 0 {
+        *size = 0;
+        return NOT_FOUND;
+    }
     let map = private_data();
     let Some(value) = map.get(&(this as usize, *id)) else {
         *size = 0;
@@ -225,6 +253,7 @@ extern "system" fn set_private_data(
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
         map.insert((this as usize, id), value.to_vec());
     }
+    PRIVATE_COUNT.store(map.len(), Ordering::Release);
     S_OK
 }
 
@@ -240,13 +269,26 @@ pub(crate) const fn d3d12_object<const N: usize>(mut f: [*const (); N]) -> [*con
 /// The names the title gave its objects, by object, while host objects are
 /// named (`crate::host::names_on`): each is taken by the naming of the
 /// object's host copy ([`title_name`]).
-static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+static NAMED: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> =
+    std::sync::Mutex::new(None);
+/// Number of entries currently stored in [`NAMED`]; skips mutex lock on hot
+/// resource creation paths when host object naming is disabled.
+static NAMED_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The name the title gave object `this`, once: for the name of its host
 /// copy. (Taken, not read: an object that ends with its name still here
 /// would hand it to the next one made at its address.)
 pub(crate) fn title_name(this: This) -> Option<String> {
-    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(this as usize))
+    if NAMED_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut guard = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.as_mut()?;
+    let removed = map.remove(&(this as usize));
+    if removed.is_some() {
+        NAMED_COUNT.store(map.len(), Ordering::Release);
+    }
+    removed
 }
 
 /// The object methods' name setter: names reach our log, and the host copy
@@ -267,7 +309,9 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
             tracing::debug!(%name, "object names: the title names its objects, the first");
         }
         let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        named.get_or_insert_default().insert(this as usize, name);
+        let map = named.get_or_insert_default();
+        map.insert(this as usize, name);
+        NAMED_COUNT.store(map.len(), Ordering::Release);
     }
     S_OK
 }
@@ -402,4 +446,49 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
     table[1] = add_ref as *const ();
     table[2] = release as *const ();
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_private_data_removes_only_matching_object_range_and_updates_count() {
+        let mut map = BTreeMap::new();
+        let id_a = guid(1, 2, 3, [4; 8]);
+        let id_b = guid(5, 6, 7, [8; 8]);
+        map.insert((0x1000, id_a), vec![1, 2]);
+        map.insert((0x1000, id_b), vec![3, 4]);
+        map.insert((0x2000, id_a), vec![5, 6]);
+
+        assert_eq!(clear_private_data_in(&mut map, 0x1000), 2);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&(0x2000, id_a)));
+        assert_eq!(clear_private_data_in(&mut map, 0x1000), 0);
+
+        let fake_obj = 0x3000usize as This;
+        let payload = [0xAAu8, 0xBB, 0xCC];
+        assert_eq!(
+            set_private_data(fake_obj, &id_a, payload.len() as u32, payload.as_ptr()),
+            S_OK
+        );
+        assert!(PRIVATE_COUNT.load(Ordering::Acquire) >= 1);
+
+        let mut out_buf = [0u8; 4];
+        let mut out_size = out_buf.len() as u32;
+        assert_eq!(
+            get_private_data(fake_obj, &id_a, &mut out_size, out_buf.as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!(out_size, 3);
+        assert_eq!(&out_buf[..3], &payload);
+
+        clear_private_data(fake_obj as usize);
+        let mut after_size = 4u32;
+        assert_eq!(
+            get_private_data(fake_obj, &id_a, &mut after_size, out_buf.as_mut_ptr()),
+            NOT_FOUND
+        );
+        assert_eq!(after_size, 0);
+    }
 }

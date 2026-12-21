@@ -44,6 +44,7 @@ use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, flags: u32, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_tight_tier(heaps: *mut c_void) -> u32;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -75,6 +76,7 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const TIGHT_ALIGN: u32 = 4;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -89,13 +91,22 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
+/// Whether D3D12 Tight Alignment Tier 1 (`D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`) is used
+/// on placed textures whenever the driver/Agility SDK supports it (Wave 6C).
+fn pool_tight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_POOL_TIGHT", "placed textures use D3D12 tight alignment when supported")
+}
+
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    u32::from(info_cache()) * INFO_CACHE
+        | u32::from(narrow_search()) * NARROW_SEARCH
+        | u32::from(pool_tight()) * TIGHT_ALIGN
 }
 
 // Larger blocks amortize driver heap creation across bursts of streaming.
-// The two busiest non-target pools each use half of this size. Keep small
-// blocks for constrained cards and respect the launcher's VRAM limit.
+// Keep compact 32 MiB top blocks on < 10 GiB GPUs (e.g. 8 GB RX 6600) so
+// stranded slack stays bounded and heap compaction triggers twice as soon (#871).
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
@@ -108,14 +119,11 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget >= 10 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
-            BLOCK_STREAMING
+        Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
+            BLOCK_COMPACT
         }
-        Some(f) if f.budget >= 5 << 30 && f.target().saturating_sub(f.used) >= 2 << 30 => {
-            BLOCK
-        }
-        Some(_) => BLOCK_COMPACT,
-        None => BLOCK,
+        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        _ => BLOCK,
     }
 }
 
@@ -162,7 +170,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    let tight_tier = unsafe { larp_d3d12ma_tight_tier(allocator.raw) };
                     tracing::info!(
+                        tight_tier,
+                        pool_tight = pool_tight() && tight_tier >= 1,
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
                          (top block {} MiB)",
                         block >> 20
@@ -500,16 +511,18 @@ mod tests {
         let small = card(4 << 30, 0);
         let mid8g = card(6 << 30, 1 << 30);
         let mid8g_tight = card(6 << 30, 5 << 30);
-        let roomy12g = card(11 << 30, 1 << 30);
+        let mid11g = card(11 << 30, 1 << 30);
+        let roomy14g = card(14 << 30, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, mid8g), BLOCK);
+        assert_eq!(select_block_size(None, mid8g), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, mid8g_tight), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, roomy12g), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, card(11 << 30, 8 << 30)), BLOCK);
-        assert_eq!(select_block_size(Some(" 8 "), roomy12g), 8 << 20);
+        assert_eq!(select_block_size(None, mid11g), BLOCK);
+        assert_eq!(select_block_size(None, roomy14g), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(11 << 30, 8 << 30)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some(" 8 "), roomy14g), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy12g), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("257"), roomy14g), BLOCK_STREAMING);
     }
 }

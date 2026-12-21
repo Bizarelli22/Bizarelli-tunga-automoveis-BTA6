@@ -79,6 +79,14 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_TIGHT_ALIGN = 4;
+
+// Agility SDK 1.615+ Tight Placed Resource Alignment ABI (works even with older Windows 10 SDK headers).
+static const D3D12_FEATURE LARP_FEATURE_TIGHT_ALIGNMENT = static_cast<D3D12_FEATURE>(54);
+static const D3D12_RESOURCE_FLAGS LARP_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT = static_cast<D3D12_RESOURCE_FLAGS>(0x400);
+struct LarpTightAlignmentData {
+    UINT32 SupportTier;
+};
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -138,6 +146,9 @@ struct Heaps {
         int pool;
     };
     std::unordered_map<ID3D12Heap*, Held> taken;
+    std::atomic<UINT64> sparse_scan{0};
+    UINT32 tight_tier = 0;
+    bool tight_align = false;
 };
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
@@ -247,6 +258,13 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+    {
+        LarpTightAlignmentData ta = {};
+        if (SUCCEEDED(device->CheckFeatureSupport(LARP_FEATURE_TIGHT_ALIGNMENT, &ta, sizeof(ta)))) {
+            made->tight_tier = ta.SupportTier;
+        }
+        made->tight_align = (flags & LARP_D3D12MA_TIGHT_ALIGN) != 0 && made->tight_tier >= 1;
+    }
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
@@ -272,6 +290,10 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags, Heaps** heaps) {
     *heaps = nullptr;
     return guarded([&] { return create(device, adapter, block, flags, heaps); });
+}
+
+extern "C" UINT32 larp_d3d12ma_tight_tier(Heaps* heaps) noexcept {
+    return heaps ? heaps->tight_tier : 0;
 }
 
 // The most a texture takes at the default alignment for the small alignment to be asked for it.
@@ -396,12 +418,31 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     return made_at(heaps, device, piece, desc, state, texture);
 }
 
+// D3D12 Tight Alignment Tier 1 (Agility SDK 1.615+): lets textures of any size avoid 64 KiB
+// tail padding inside placed heaps whenever the driver reports a smaller footprint.
+static bool on_tight(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
+    if (!heaps->tight_align || desc->Alignment != 0 || desc->SampleDesc.Count != 1 ||
+        desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                        LARP_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT)))
+        return false;
+    const D3D12_RESOURCE_FLAGS orig_flags = desc->Flags;
+    desc->Flags = static_cast<D3D12_RESOURCE_FLAGS>(orig_flags | LARP_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT);
+    const D3D12_RESOURCE_ALLOCATION_INFO tight = allocation_info(heaps, device, desc);
+    if (tight.SizeInBytes != UINT64_MAX && tight.SizeInBytes > 0 && tight.Alignment > 0 &&
+        tight.SizeInBytes < whole->SizeInBytes) {
+        *whole = tight;
+        return true;
+    }
+    desc->Flags = orig_flags;
+    return false;
+}
+
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
 // `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
 // where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
-// 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
-// device said it places on 4 KiB and then does not is placed at the default alignment.
+// tight/4 KiB alignment, and `saved` is what that took less than the default alignment would have.
 static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                               UINT64* bytes, UINT32* how, UINT64* saved) {
@@ -409,6 +450,17 @@ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RE
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+    if (on_tight(heaps, device, &desc, &info)) {
+        *bytes = info.SizeInBytes;
+        const bool small_pool = info.SizeInBytes <= SMALL_MOST;
+        if (SUCCEEDED(place(heaps, device, &desc, &info, small_pool, state, grow, texture, how))) {
+            *how += 4;
+            *saved = whole.SizeInBytes - info.SizeInBytes;
+            return S_OK;
+        }
+        desc = *asked;
+        info = whole;
+    }
     if (on_4k(heaps, device, &desc, &info)) {
         *bytes = info.SizeInBytes;
         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
@@ -491,10 +543,15 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
             }
         }
         std::sort(found.begin(), found.end());
-        // Written only once the list is whole: a failure above leaves the empty answer.
-        for (const auto& [taken, heap] : found) {
-            if (*count == cap) break;
-            sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
+        // Rotate page across scans (#1675/#1580) so a permanently blocked prefix never starves the tail.
+        UINT64 start_idx = 0;
+        if (cap && found.size() > cap) {
+            const UINT64 pages = 1 + (found.size() - 1) / cap;
+            const UINT64 scan = heaps->sparse_scan.fetch_add(1, std::memory_order_relaxed);
+            start_idx = (scan % pages) * cap;
+        }
+        for (UINT64 i = start_idx; i < found.size() && *count < cap; ++i) {
+            sparse[(*count)++] = reinterpret_cast<UINT64>(found[i].second);
         }
         *free = elsewhere;
         return S_OK;

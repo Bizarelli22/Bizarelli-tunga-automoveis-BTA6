@@ -1120,6 +1120,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
+        copy.note_drawn();
         list.uses(resource, &copy, state);
     }
 }

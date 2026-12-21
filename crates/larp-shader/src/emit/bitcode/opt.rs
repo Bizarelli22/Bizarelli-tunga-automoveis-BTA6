@@ -263,6 +263,8 @@ pub(crate) struct Usage {
     pub discard: bool,
     /// A UAV store, atomic, or counter update.
     pub uav_writes: bool,
+    /// A 16-bit value (a half, or the 16-bit integer of its bits).
+    pub native16: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -5335,11 +5337,14 @@ impl Module {
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
+                let (V::Const(xi), V::Const(yi)) = (a, b) else {
                     return None;
                 };
+                if !matches!(self.types[self.consts[xi as usize].0.0 as usize], TypeDef::Float) {
+                    return None;
+                }
                 let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
+                    (&self.consts[xi as usize].1, &self.consts[yi as usize].1)
                 else {
                     return None;
                 };
@@ -8124,7 +8129,7 @@ impl Module {
                     let ty = self.insts[p as usize].ty;
                     let select_legal = matches!(
                         self.types[ty.0 as usize],
-                        TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                        TypeDef::Int(_) | TypeDef::Half | TypeDef::Float | TypeDef::Double
                     );
                     if vt != vf && !select_legal {
                         phis_ok = false;
@@ -13204,6 +13209,7 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
+                u.native16 |= matches!(self.types[inst.ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
                 for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
                 let Op::Call(f, args) = &inst.op else {
                     continue;

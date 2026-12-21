@@ -1845,6 +1845,24 @@ fn create() -> windows::core::Result<Host> {
             let asked = std::env::var("LARP_HOST_WAVE").ok().and_then(|v| v.trim().parse::<u32>().ok());
             larp_shader::emit::set_host_max_wave(asked.filter(|w| *w == 32 || *w == 64).unwrap_or(o1.WaveLaneCountMax));
         }
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native16_supported = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        // Wave 6C: auto-promote native SM 6.2 FP16 (level 2) on capable GPUs unless explicitly overridden.
+        // Pre-SM 6.2 GPUs fall back automatically to level 0 (f32).
+        if native16_supported && std::env::var_os("LARP_NATIVE_F16").is_none() {
+            std::env::set_var("LARP_NATIVE_F16", "2");
+        }
+        larp_shader::emit::set_native_16bit(native16_supported);
+        if larp_shader::emit::native_16bit() {
+            tracing::info!(
+                level = larp_shader::emit::native_16bit_level(),
+                supported = native16_supported,
+                "host device: native SM 6.2 16-bit shader math enabled (LARP_NATIVE_F16)"
+            );
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

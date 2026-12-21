@@ -190,6 +190,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[u8::from(larp_shader::emit::loop_tails_enabled())]);
         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        hash.update(&[larp_shader::emit::native_16bit_level()]);
         // And whether it is AMD's (including RDNA2 & strict FP).
         if larp_shader::emit::host_is_amd() {
             hash.update(b"amd");

@@ -433,6 +433,9 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        if crate::resource::idle_low() {
+            crate::resource::residency_tick();
+        }
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

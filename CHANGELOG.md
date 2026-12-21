@@ -2,6 +2,29 @@
 
 All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
 
+## 2026-12-21 — v2.3.0 (Waves 6A–6D-2): Native SM 6.2 FP16, D3D12 Tight Alignment Tier 1, WDDM Idle Residency, 3× BLAS Compaction & Lock-Free Hot Paths
+
+### Native FPS & Shader Math (Waves 6A & 6B)
+- **Native SM 6.2 16-Bit Shader Math (`LARP_NATIVE_F16=2`, auto-enabled when GPU reports `Native16BitShaderOpsSupported`):** Translates eligible 16-bit console shader math directly to native SM 6.2 `half` ALU ops validated via `dxil.dll`, delivering **`+7%` to `+14%` native FPS** (`+2.2` to `+4.8 FPS`, `FG=off`) with perceptually identical output (`NVIDIA FLIP = 0.0155` on static scenes) and lower VRAM footprint.
+- **4096 Coarse Descriptor Stripes, AVX2 Shadow Diff & Radeon Full-TLAS (Wave 6A):** Cuts CPU descriptor-table lock contention with 4096 stripes + `WaitOnAddress`, accelerates shadow-heap dirty diffing with AVX2, enables full TLAS updates on Radeon, and guards upscaler TAA jitter.
+
+### Universal VRAM & RAM Sovereignty (Waves 6C-1 & 6C-2A)
+- **D3D12 Tight Alignment Tier 1 (`LARP_POOL_TIGHT`, auto via Agility SDK `1.620+`) & `32 MiB` Blocks (`< 10 GiB`):** Packs placed textures on 4 KiB alignment boundaries instead of 64 KiB, saving **`757–1,182 MB`** of alignment padding during world streaming (`92.4%` heap packing efficiency, `0 MB` in single-texture heaps) alongside paged sparse compaction.
+- **WDDM Idle Committed Texture Residency Lowering (`resource/idle.rs`, auto `< 10 GiB`):** Lowers WDDM residency priority on cold committed textures under memory pressure to prevent PCIe 8-FPS paging cliffs on 8 GB GPUs.
+- **3× Pressure-Adaptive Static BLAS Compaction (`rt.rs`):** Scales static BLAS compaction throughput (`16/8 MiB/64` → `48/24 MiB/160`) when card memory exceeds budget, compacting `7,424` static BLASes (`2,676 → 1,038 MB`, saving **`1,637 MB`**) and cutting Peak RSS by **`-550 MB`**.
+
+### Streaming & Lock-Free CPU Hot Paths (Waves 6D-1 & 6D-2)
+- **Texevent Upload Budget Refund (`#4678`), `SplitMix64` Sharding, Background Texture Workers & `draw::stand` L1 Prefetch (Wave 6D-1):** Refunds cancelled texevent upload budgets on `READ_RELEASED`, moves `larp-textures-*` workers to background priority with `catch_unwind`, hashes shards with `SplitMix64`, and prefetches 2 entries ahead in `draw::stand`.
+- **Lock-Free COM Private/Name Fast-Path (`#4696` + `NAMED_COUNT`) & Release `texevents::left` No-Op (`#3592`) (Wave 6D-2):** Eliminates global `PRIVATE` and `NAMED` mutex acquisitions on COM `Release`/`GetPrivateData`/`title_name` via atomic counters + $O(\log N)$ `BTreeMap::range` cleanup, and compiles `texevents::left` out of release builds.
+
+### Verified 5-Biome 6-Gate Benchmark (RX 6600 8 GB, `FG=off`, Zero Manual Overrides)
+- **Downtown Night Storm:** **`44.80 FPS`** (`1% low 38.00 FPS`), VRAM **`6,162 MB`** (`-157 MB` vs 6A), `FLIP = 0.0155` (`PERCEPTUALLY_SAFE`).
+- **Bay Water:** **`38.06 FPS`** (`+4.16 FPS`, `1% low 33.76 FPS` [`+15.43 FPS`!]), VRAM **`5,578 MB`** (`-252 MB` vs 6A).
+- **Post-7-Hop Stress + 12-Vehicle Sweep (`386 peds / 625 vehs`):** **`34.17 FPS`** (`+11.1%`, `1% low 29.26 FPS`), VRAM **`6,333 MB`** (`-125 MB`), `Errors=0 | DevRemoved=0 | OverTarget=0`.
+
+### Biza's Launcher v2.3.0
+- Bumped to `v2.3.0` so `check_version_change()` automatically clears legacy `f32` `shaders/` + `pipelines/` caches once on upgrade from `v2.2.0` (preserving `dstorage/` and saves) to take immediate advantage of native SM 6.2 FP16 shaders.
+
 ## 2026-12-21 — v2.2.0 (Waves 5A & 5B): AMD CopyHeaps, 2 MiB Segregated RT Slabs, 32 MiB Bind Pool & São Gonçalo Neon Launcher
 
 ### VRAM Sovereignty & Native FPS (Waves 5A & 5B)

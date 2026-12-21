@@ -52,7 +52,10 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 104] = [
+const RUNTIME_ONLY: [&str; 111] = [
+    "LARP_DESCRIPTOR_COARSE_STRIPES",
+    "LARP_RT_FULL_TLAS",
+    "LARP_ALLOW_TAA_OFF",
     "LARP_RT_COMPACT_SEGREGATE",
     "LARP_RT_SLAB_MB",
     "LARP_PACK_COPIES",
@@ -103,6 +106,7 @@ const RUNTIME_ONLY: [&str; 104] = [
     "LARP_MIPS_READ_POOL",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
+    "LARP_POOL_TIGHT",
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_BG_ECORES",
@@ -156,6 +160,9 @@ const RUNTIME_ONLY: [&str; 104] = [
     "LARP_JOIN_WAKE",
     "LARP_WAIT_SPIN_US",
     "LARP_RESIDENCY_PRIORITY",
+    "LARP_RESIDENCY_IDLE_LOW",
+    "LARP_RT_COMPACT_PRESSURE_BOOST",
+    "LARP_STAND_PREFETCH",
     "LARP_VRAM_DRAIN_RECOVER",
 ];
 /// Nor do those with these prefixes.
@@ -557,6 +564,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(&float_bits.to_le_bytes());
+    hash.update(&[larp_shader::emit::native_16bit_level()]);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());

@@ -1834,6 +1834,36 @@ fn segregate_slabs() -> bool {
     *ON.get_or_init(|| rt_default_on(std::env::var("LARP_RT_COMPACT_SEGREGATE").ok().as_deref()))
 }
 
+/// Whether TLAS updates (`top == true`) are promoted to full builds with matching
+/// full-build scratch sizing (`LARP_RT_FULL_TLAS`, default ON on AMD Radeon GPUs
+/// to prevent TLAS refit hangs and dropped far RT instances; `=0` opts out, `=1`
+/// forces on any GPU).
+fn full_tlas_builds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = full_tlas_for(
+            host().is_some_and(|h| h.is_amd()),
+            std::env::var("LARP_RT_FULL_TLAS").ok().as_deref(),
+        );
+        if on {
+            tracing::info!("host ray tracing: full TLAS builds enabled (LARP_RT_FULL_TLAS=0 to opt out)");
+        }
+        on
+    })
+}
+
+fn full_tlas_for(is_amd: bool, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => is_amd,
+    }
+}
+
+fn update_scratch(full_tlas: bool, scratch: u64, update: u64) -> u64 {
+    if full_tlas { scratch } else { update }
+}
+
 fn rt_default_on(value: Option<&str>) -> bool {
     value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -1902,11 +1932,24 @@ fn static_compact_enabled() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_RT_STATIC_COMPACT", "async static BLAS compaction")
 }
 
-/// Budgeted per-TLAS compaction limits (avoids frame-time spikes during world load).
+/// Budgeted per-TLAS compaction limits (avoids frame-time spikes during world load;
+/// scales up 3x under VRAM pressure to drain stale cross-zone BLAS slabs quickly).
 const STATIC_COMPACT_MAX_COPIES: usize = 16;
 const STATIC_COMPACT_MAX_BYTES: u64 = 8 << 20;
 const STATIC_COMPACT_MAX_SCAN: usize = 64;
+const STATIC_COMPACT_PRESSURE_COPIES: usize = 48;
+const STATIC_COMPACT_PRESSURE_BYTES: u64 = 24 << 20;
+const STATIC_COMPACT_PRESSURE_SCAN: usize = 160;
 const STATIC_COMPACT_QUEUE_CAP: usize = 16_384;
+
+fn static_compact_pressure_boost() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_RT_COMPACT_PRESSURE_BOOST",
+        "boost per-TLAS static BLAS compaction budget under VRAM pressure",
+    )
+}
 
 /// Pending static `rehydrated()` structure addresses awaiting GPU `PostBuild` compacted size.
 static COMPACT_PENDING: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
@@ -1953,10 +1996,16 @@ fn drain_static_compactions(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     if !static_compact_enabled() || COMPACT_PENDING_LEN.load(Ordering::Relaxed) == 0 {
         return;
     }
+    let under_pressure = static_compact_pressure_boost()
+        && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    let max_copies = if under_pressure { STATIC_COMPACT_PRESSURE_COPIES } else { STATIC_COMPACT_MAX_COPIES };
+    let max_bytes = if under_pressure { STATIC_COMPACT_PRESSURE_BYTES } else { STATIC_COMPACT_MAX_BYTES };
+    let max_scan = if under_pressure { STATIC_COMPACT_PRESSURE_SCAN } else { STATIC_COMPACT_MAX_SCAN };
+
     let mut batch: Vec<u64> = Vec::new();
     {
         let mut q = COMPACT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        let take_n = q.len().min(STATIC_COMPACT_MAX_SCAN);
+        let take_n = q.len().min(max_scan);
         batch.reserve(take_n);
         for _ in 0..take_n {
             if let Some(dest) = q.pop_front() {
@@ -1976,7 +2025,7 @@ fn drain_static_compactions(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     let mut bytes_done = 0u64;
 
     for (idx, dest) in batch.iter().copied().enumerate() {
-        if copies_done >= STATIC_COMPACT_MAX_COPIES || bytes_done >= STATIC_COMPACT_MAX_BYTES {
+        if copies_done >= max_copies || bytes_done >= max_bytes {
             requeue.extend_from_slice(&batch[idx..]);
             break;
         }
@@ -3848,7 +3897,9 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let full_tlas = h.top && full_tlas_builds();
+        let flags = if full_tlas { h.flags & !0x20 } else { h.flags };
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
@@ -3867,7 +3918,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
             let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
-            Some([result, scratch, info.UpdateScratchDataSizeInBytes])
+            let update = update_scratch(top && full_tlas_builds(), scratch, info.UpdateScratchDataSizeInBytes);
+            Some([result, scratch, update])
         }
         Err(r) => {
             r.zero();
@@ -4490,6 +4542,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 )
             });
             let mut flags = job.flags;
+            if job.top && full_tlas_builds() {
+                flags &= !0x20;
+            }
             let geom_sig = geom_signature(job.top, job.count, &job.geometries);
             let update = flags & 0x20 != 0;
             if update
@@ -7468,5 +7523,16 @@ mod triangles_shader_tests {
         let _b = runs.take(256).unwrap();
         runs.give(a, 512);
         assert!(runs.can_fit(512) && !runs.can_fit(513));
+    }
+
+    #[test]
+    fn full_tlas_defaults_on_for_amd_with_overrides_and_matching_scratch() {
+        use super::{full_tlas_for, update_scratch};
+        assert!(full_tlas_for(true, None));
+        assert!(!full_tlas_for(false, None));
+        assert!(!full_tlas_for(true, Some("0")));
+        assert!(full_tlas_for(false, Some("1")));
+        assert_eq!(update_scratch(true, 4096, 1024), 4096);
+        assert_eq!(update_scratch(false, 4096, 1024), 1024);
     }
 }

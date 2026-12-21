@@ -103,6 +103,7 @@ pub struct EffectiveSettings {
     pub rx9000: bool,
     pub nvidia: bool,
     pub float_bits: u32,
+    pub native16: u8,
     pub view_heap: u32,
     pub view_title: u32,
     pub facts: TranslatorFacts,
@@ -136,6 +137,7 @@ pub fn effective_settings() -> EffectiveSettings {
             rx9000: host_rx_9000(),
             nvidia: host_nvidia(),
             float_bits: host_float_bits(),
+            native16: native_16bit_level(),
             view_heap: view_heap_limit(),
             view_title: view_title_limit(),
             facts: translator_facts(),
@@ -188,6 +190,7 @@ impl EffectiveSettings {
             rx9000,
             nvidia,
             float_bits,
+            native16,
             view_heap,
             view_title,
             facts,
@@ -222,6 +225,7 @@ impl EffectiveSettings {
         for n in [float_bits, view_heap, view_title] {
             out.extend(n.to_le_bytes())
         }
+        out.push(*native16);
         out.extend([wine, join_edges, loop_exit, uniform_first_lane].map(|v| u8::from(*v)));
         let mut exclusions = kill_exclusions.to_vec();
         exclusions.sort_unstable();

@@ -60,6 +60,14 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+fn protect_jitter() -> bool {
+    jitter_required(larp_gpu::dlss::wanted(), std::env::var("LARP_ALLOW_TAA_OFF").ok().as_deref())
+}
+
+fn jitter_required(external: bool, allow_off: Option<&str>) -> bool {
+    external && !allow_off.is_some_and(|v| v.trim() == "1")
+}
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -67,6 +75,23 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+    }
+
+    /// Value to write into the live settings block: preserves camera jitter
+    /// when an external temporal upscaler (FSR/DLSS/XeSS) is active and a user
+    /// accidentally leaves `taa = 0`, unless `LARP_ALLOW_TAA_OFF=1`.
+    fn block_value(&self, protect: bool, title: Option<f64>) -> Option<f64> {
+        let value = self.written();
+        if protect && self.def.key == "taa" && value == Some(0.0) {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| {
+                tracing::warn!(
+                    "settings: ignoring taa = 0 to preserve temporal upscaler jitter (LARP_ALLOW_TAA_OFF=1 to override)"
+                )
+            });
+            return Some(title.filter(|&v| v > 0.0).unwrap_or(1.0));
+        }
+        value
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -794,13 +819,15 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let protect = protect_jitter();
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        let title_for_block = if first { Some(was) } else { o.title.or(Some(was)) };
+        match o.block_value(protect, title_for_block) {
             None => {
                 if first
                     || o.title.is_none()

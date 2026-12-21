@@ -1139,6 +1139,7 @@ fn read_late(late: &Late, by_drain: bool) {
         return;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
+    let mut charge_epoch = 0u64;
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
@@ -1146,6 +1147,7 @@ fn read_late(late: &Late, by_drain: bool) {
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
+                    charge_epoch = q.bytes_epoch;
                 }
                 cut
             },
@@ -1166,7 +1168,16 @@ fn read_late(late: &Late, by_drain: bool) {
     });
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
-        // Released while it was read: the bytes may be anything.
+        // Released while it was read (#4678): refund the worker's upload-budget charge
+        // cleanly if the same drain epoch is still active so high-speed driving never
+        // starves background detiling against BOUND.
+        if counted > 0 {
+            with_queue(|q| {
+                if q.bytes_epoch == charge_epoch {
+                    q.bytes = q.bytes.saturating_sub(counted);
+                }
+            });
+        }
         add(READ_RELEASED, 1);
         return;
     }
@@ -1216,14 +1227,16 @@ fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
     }
 }
 
-/// Deterministic shard index for a texture's title address so every [`Late`]
-/// targeting the same texture runs on the same worker in strict FIFO order.
+/// Deterministic SplitMix64 shard index for a texture's title page so aligned
+/// strides spread evenly across workers while updates for one texture stay FIFO.
 fn texevent_shard_for(address: u64, shards: usize) -> usize {
     if shards <= 1 {
         return 0;
     }
-    let mixed = (address >> 12) ^ (address >> 24);
-    (mixed as usize) % shards
+    let mut x = address >> 12;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((x ^ (x >> 31)) as usize) % shards
 }
 
 /// Hands `late` to a small sharded pool of texture worker threads (started on
@@ -1246,8 +1259,19 @@ fn send_late(late: &Arc<Late>) {
                 more: std::sync::Condvar::new(),
             });
             let s = shard.clone();
+            let name = format!("larp-textures-{i}");
+            let worker_name = name.clone();
             let work = move || {
-                crate::host::frame_thread();
+                // Keep texture detilers on background affinity instead of high-priority
+                // frame_thread() so streaming bursts never preempt the render/submit thread.
+                if std::panic::catch_unwind(|| {
+                    larp_tracy::thread_name(&worker_name);
+                    crate::host::background_thread(true);
+                })
+                .is_err()
+                {
+                    tracing::warn!("{worker_name}: background worker setup panicked, continuing");
+                }
                 loop {
                     let next = {
                         let mut q = s.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -1261,7 +1285,7 @@ fn send_late(late: &Arc<Late>) {
                     read_late(&next, false);
                 }
             };
-            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+            match std::thread::Builder::new().name(name).spawn(work) {
                 Ok(_) => shards.push(shard),
                 Err(e) if shards.is_empty() => {
                     tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
@@ -1299,6 +1323,7 @@ struct Queue {
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
+    bytes_epoch: u64,
     arena: Option<Arena>,
     /// Arenas made and not cut from yet, for the next that is short of room
     /// (`LARP_UPLOAD_ARENA_SHARED`, [`upload_then`]).
@@ -2024,7 +2049,8 @@ pub(crate) fn slot_written(handle: u64) {
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
-/// texture object lies at its address (counted).
+/// texture object lies at its address (counted only in diagnostics builds, #3592).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn left(view: &View) {
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
@@ -2036,6 +2062,10 @@ pub(crate) fn left(view: &View) {
         }
     }
 }
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn left(_view: &View) {}
 
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
@@ -4270,6 +4300,7 @@ pub(crate) fn take() -> Option<Drained> {
                 return Ok(None);
             }
             q.bytes = 0;
+            q.bytes_epoch = q.bytes_epoch.wrapping_add(1);
             Ok(Some((
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),

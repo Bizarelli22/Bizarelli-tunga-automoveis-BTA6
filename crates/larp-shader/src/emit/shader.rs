@@ -301,6 +301,9 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// LowPrecisionPresent and UseNativeLowPrecision: 16-bit types as DXC's
+    /// `-enable-16bit-types` makes them.
+    pub const NATIVE16: u64 = 1 << 5 | 1 << 23;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     /// Inline ray queries (`crate::emit::sites`).
@@ -345,6 +348,33 @@ pub(crate) struct Geometry {
 /// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How far translations use DXIL's native 16-bit types, where the host runs them
+/// (`D3D12_OPTIONS4.Native16BitShaderOpsSupported`), as `LARP_NATIVE_F16` says:
+/// 0 not at all (default until A/B validated); 1 for narrowing an f32 to a half
+/// (`fptrunc`, 1 op instead of ~19-40); 2 also for sums, differences, products and
+/// fused multiply-adds of halves computed directly as DXIL `half`.
+static NATIVE16: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// See [`NATIVE16`]: `supported` is the host device's answer.
+pub fn set_native_16bit(supported: bool) {
+    let wanted = std::env::var("LARP_NATIVE_F16")
+        .ok()
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .map_or(0, |l| l.min(2));
+    NATIVE16.store(if supported { wanted } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
+}
+
+/// See [`NATIVE16`]: its level.
+pub fn native_16bit_level() -> u8 {
+    NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// See [`NATIVE16`]: halves narrowed natively.
+pub fn native_16bit() -> bool {
+    native_16bit_level() >= 1
+}
 
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
@@ -1061,7 +1091,13 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
-            let used = self.m.usage();
+        }
+        let used = self.m.usage();
+        if used.native16 {
+            self.flags |= flags::NATIVE16;
+            self.m.native16 = true;
+        }
+        if passes != 0 {
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
@@ -1571,6 +1607,9 @@ impl Shader {
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
         }
+        if self.flags & flags::NATIVE16 != 0 {
+            features |= 0x4_0000;
+        }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
@@ -1809,6 +1848,52 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn native_f16_shader_validates_with_dxil() {
+        use super::super::bitcode::{Bin, Cast};
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_uav = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let f32t = s.t.f32;
+        let i32t = s.t.i32;
+        let ht = s.m.half();
+        let i16t = s.m.int(16);
+        let a = s.m.f32(1.5f32.to_bits());
+        let c = s.m.f32(0.25f32.to_bits());
+        let ha = s.m.cast(b, Cast::FpTrunc, a, ht);
+        let hc = s.m.cast(b, Cast::FpTrunc, c, ht);
+        let hsum = s.m.bin(b, Bin::Add, ha, hc);
+        let hfma = s.op(b, "tertiary.f16", Attr::ReadNone, ht, 46, &[ha, hc, hsum]);
+        let hsat = s.op(b, "unary.f16", Attr::ReadNone, ht, 7, &[hfma]);
+        let neg0 = s.m.f16(0x8000);
+        let hneg = s.m.bin(b, Bin::Sub, neg0, hsat);
+        let bits16 = s.m.cast(b, Cast::Bitcast, hneg, i16t);
+        let bits32 = s.m.cast(b, Cast::ZExt, bits16, i32t);
+        let back = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits32]);
+        let out_i32 = s.m.cast(b, Cast::Bitcast, back, i32t);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        let four = s.m.i32(4);
+        let voidt = s.t.void;
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            voidt,
+            140,
+            &[h_uav, zero, undef, out_i32, undef, undef, undef, mask, four],
+        );
+        s.m.terminate(b, Term::Ret);
+        let mut dxbc = s.finish();
+        assert_eq!(&dxbc[..4], b"DXBC");
+        if let Some(path) = super::super::validator::Validator::default_path() {
+            let mut validator = super::super::validator::Validator::load(Some(&path)).unwrap();
+            validator.validate(&mut dxbc).unwrap();
+        }
     }
 
     #[test]

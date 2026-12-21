@@ -125,24 +125,23 @@ O **BTA6** e o **Biza's Launcher** são mantidos de forma independente, gratuita
 
 ### 1. Evolução de Desempenho Nativo (`FG=off`) & Estabilidade
 
-| Métrica (Estresse 3D Contínuo, DXR ON, `FG=off`) | Baseline Inicial (`ad46860`) | Release `v2.1.0` (Waves 1–4C) | **BTA6 `v2.2.0` (Waves 1–5B + Launcher v2.2)** | Ganho Verificado |
+| Métrica (Estresse Multi-Bioma & Cidade, DXR ON, `FG=off`) | Baseline Inicial (`ad46860`) | Release `v2.2.0` (Waves 1–5B) | **BTA6 `v2.3.0` (Waves 6A–6D-2 + Launcher v2.3)** | Ganho Verificado |
 | :--- | :---: | :---: | :---: | :---: |
-| **FPS Médio Nativo (`FG=off`, cidade/mundo)** | `35.60 FPS` | `41.56 – 42.02 FPS` | **`42.45 FPS`** *(p50 `42.35`, pico **`52.2 FPS`**)* | **`+6.85 FPS` (`+19%` nativo real)** |
-| **WorldFPS Mínimo (`min`)** | `~25 FPS` | `31.0 – 32.3 FPS` | **`31.0 – 32.3 FPS`** *(média mundo `38.56 FPS`)* | **Piso nativo sólido acima de 30 FPS** |
-| **1% Low (FPS nativo)** | `25.46 FPS` | `28.61 – 31.86 FPS` | **`30.52 FPS`** *(baía/cidade dinâmica)* | **`+5.06 FPS` (`+20%`)** |
-| **0.1% Low (FPS nativo)** | `18.64 FPS` | `25.63 – 28.37 FPS` | **`22.71 – 28.37 FPS`** | **Zero travamento de paging** |
-| **VRAM em Uso (`card_mb` na RX 6600 8 GB)** | `6.265+ MB` *(perto do teto)* | `6.135 – 6.265 MB` | **`5.836 – 5.837 MB`** de `6.539 MB` | **`702 MB` de folga livre em 8 GB!** |
-| **`named by no pool` (Padding 256 KiB AMD)** | `~1.126 MB` (`1,1 GB`) | `~1.126 MB` | **`921 – 928 MB`** | **`-200 MB` via `copyheaps` 4×64 KiB** |
-| **`RayTracing` VRAM Pool** | `355 – 452 MB` | `355 – 452 MB` | **`287 MB`** *(2.304 BLAS compactados: `414 MB` salvos)* | **`-68 a -165 MB` via slabs `2 MiB` + segregação** |
-| **`Bind` + `Copies` VRAM Pools** | `178 + 720 MB` | `178 + 720 MB` | **`97–162 MB` + `634 MB`** | **`-100 a -165 MB` combinados** |
-| **Stutter (`> 50 ms`) & Warm Preload** | `> 0.25%` · `~18 s` | `0.0%` · `40 – 280 ms` | **`0.0 – 0.17%` · `1 – 181 ms`** | **Boot instantâneo e frame pacing limpo** |
-| **RAM do Processo (`Slope Priv`)** | `9.802 MB` *(crescendo)* | `9.068 MB` | **`9.047 – 9.248 MB`** (`-538 MB/min`, `STABLE_PLATEAU`) | **Platô estável sem vazamento** |
-| **Água, Vidros, Cabelos & Pós-Pause** | Rastro na água, flash/mancha pós-pause | Limpo em `0,5 s` pós-pause | **Zero rastro, zero mancha pós-pause, cabelo/rosto nítidos** | **`Errors=0`, `DevRemoved=0`, `92/92` shaders** |
+| **FPS Médio Nativo (`FG=off`, cidade / tempestade)** | `35.60 FPS` | `42.45 FPS` | **`44.80 FPS`** *(tempestade noite)* · **`38.06 FPS`** *(baía)* | **`+7%` a `+14%` nativo sobre 6A (`+26%` vs baseline)** |
+| **1% Low Nativo (Baía / Tempestade / Pós-Stress)** | `25.46 FPS` | `30.52 FPS` | **`38.00 FPS`** *(noite)* · **`33.76 FPS`** *(baía, `+15.43`!)* | **Fim dos micro-travamentos em 8 GB** |
+| **Estresse Extremo Pós-7-Hops (`386 peds / 625 carros`)** | `~8 FPS` *(queda WDDM)* | `30.76 FPS` *(6A `FP16=0`)* | **`34.17 FPS`** (`1% 29.26`, `0.1% 17.18`) | **`+11.1%` nativo mesmo no pior caso** |
+| **VRAM em Uso (`card_mb` na RX 6600 8 GB)** | `6.265+ MB` *(estouro)* | `5.837 MB` | **`5.578 – 6.333 MB`** *(mesmo após 7 teleports no mapa!)* | **`-125` a `-252 MB` + `757–1.182 MB` padding salvos** |
+| **Compactação BLAS Ray Tracing (Estáticas)** | `355 – 452 MB` | `287 MB` (`414 MB` salvos) | **`7.424` BLASes: `2.676 → 1.038 MB`** (**`1.637 MB` salvos!**) | **Compactação adaptativa `3×` sob pressão** |
+| **RAM do Processo (`Peak RSS` Pós-Stress)** | `9.802 MB` *(crescendo)* | `9.047 – 9.248 MB` | **`8.573 – 9.646 MB`** (`-550 MB` vs 6B) | **Platô estável sem vazamento** |
+| **Fidelidade Visual (`NVIDIA FLIP`, `Errors`, `DevRemoved`)** | Rastro na água, flash/mancha | Limpo (`92/92` shaders) | **`FLIP = 0.0155` (`PERCEPTUALLY_SAFE`), `Errors=0`, `DevRemoved=0`** | **100% fiel ao console com SM 6.2 FP16 nativo** |
 
 ### 2. Arquitetura das Otimizações Implementadas
 
 | Subsistema | O que foi implementado | Benefício Direto |
 | :--- | :--- | :--- |
+| **SM 6.2 FP16 Nativo (`LARP_NATIVE_F16=2`), 4096 Stripes & AVX2 Shadow Diff (Waves 6A–6B)** | Tradução direta de instruções 16-bit para operações nativas SM 6.2 `half` (auto-ativado em GPUs com `Native16BitShaderOpsSupported`), 4096 stripes de descritores com `WaitOnAddress`, diff AVX2 de shadow heap, full-TLAS Radeon e guarda de jitter TAA. | **`+7%` a `+14%` FPS nativo real** (`+2.2` a `+4.8 FPS`, `FG=off`), menor uso de registradores na GPU e fidelidade idêntica (`FLIP = 0.0155`). |
+| **D3D12 Tight Alignment Tier 1 (`LARP_POOL_TIGHT`), WDDM Idle Residency & 3× BLAS Compaction (Waves 6C-1–6C-2A)** | Empacotamento de texturas placed em fronteiras de `4 KiB` via D3D12 Agility SDK `1.620+`, blocos compactos `32 MiB` (`< 10 GiB`), rebaixamento automático de residência WDDM em texturas frias (`resource/idle.rs`) e compactação adaptativa `3×` de BLAS estáticas sob pressão. | **`757–1.182 MB`** de padding de alinhamento economizados no streaming, **`1.637 MB`** salvos em `7.424` BLAS estáticas, `-252 MB` VRAM na baía e `-550 MB` Peak RSS. |
+| **Texevents Refund (`#4678`), `SplitMix64`, L1 Prefetch & COM Lock-Free (`#4696`/`#3592`) (Waves 6D-1–6D-2)** | Reembolso de cota em uploads cancelados, workers de textura em prioridade de fundo, prefetch L1 em `draw::stand`, contadores atômicos `PRIVATE_COUNT`/`NAMED_COUNT` + limpeza $O(\log N)$ em `object.rs` e `texevents::left` no-op em release. | Elimina contenção de mutexes globais e aumenta `1% low` para **`38.00 FPS`** em tempestade noturna e **`33.76 FPS`** na baía (`+15.43 FPS`). |
 | **Empacotamento AMD `copyheaps` (`LARP_PACK_COPIES=1`) + `memory_saver` + `pager` UI Guard (Wave 5A)** | Empacota 4 buffers pequenos (`<= 192 KiB`) em heaps compartilhados de `256 KiB` em GPUs AMD `< 17 GiB` (eliminando o desperdício de `4×` do padding do driver AMD), amplia `ALIAS_SHARE_UNDER` até `16 GB`, protege categorias de mapa/UI (`<= 64 MiB`), decodifica BCPack em faixas na stack (`8 MiB → 8 KiB/thread`) e solta sombras ociosas em RAM mais cedo em PCs `<= 24 GiB`. | Corta `~200 MB` de VRAM "invisível" (`named by no pool`) e `~86 MB` de `Copies` na RX 6600, sem jamais travar carregamento de mapa ou UI. |
 | **Slabs RT `2 MiB`, Segregação Total de BLAS & Pool `Bind` de `32 MiB` (Wave 5B)** | Reduz slabs compartilhados de Ray Tracing para `2 MiB` em GPUs `< 10 GiB` (2 slabs por heap `CardTilesFixed` de `4 MiB`), seleciona o slab mais cheio (*busiest-first*), direciona cópias compactadas do próprio título para `COMPACTED_SLABS` (`LARP_RT_COMPACT_SEGREGATE=1`), e substitui buffers fixos de `1 MiB` por lista de comando por um pool compartilhado de `32 MiB` (`256 KiB` inicial). | **`414 MB`** economizados em `2.304` BLAS estáticos, `RayTracing` reduzido para **`287 MB`**, `card_mb` estabilizado em **`5.837 MB`** (**`702 MB` de folga livre** em 8 GB VRAM) com **`42,45 FPS`** médios nativos (`FG=off`). |
 | **Evicção de Texturas em Sessões Longas (`LARP_PLACED_UNMAP_EVICT=1`)** | Quando o pager desmapeia memória de bairros/objetos antigos, o motor desanexa o intervalo GPU em lote, invalida views staged e aposenta as cópias D3D12 atrás das submissões em voo (`placed_evicted_held=0`), aliado a `LARP_RESIDENCY_PRIORITY=1` (`HIGH`), `LARP_VRAM_DRAIN_RECOVER=1` e `texheap` em 3 faixas (`32/64/128 MiB`). | Mantém a VRAM em platô estável por horas seguidas (`-453 MB` Peak RSS, `-47%` pior frame) e impede a queda progressiva para `~8 FPS` e flashes de texturas reutilizadas. |
@@ -156,6 +155,10 @@ O **BTA6** e o **Biza's Launcher** são mantidos de forma independente, gratuita
 
 | Variável | Padrão | Função |
 | :--- | :---: | :--- |
+| `LARP_NATIVE_F16` | `auto` *(`2` em SM 6.2+)* | Ativa matemática nativa 16-bit (`half` ALU) em shaders compatíveis (`0` desliga, `1` conservador, `2` completo). |
+| `LARP_POOL_TIGHT` | `auto` *(ON Tier 1+)* | Alinhamento `4 KiB` D3D12 Tight Alignment para texturas placed (`757–1.182 MB` de padding salvos; `0` desliga). |
+| `LARP_RESIDENCY_IDLE_LOW` | `auto` *(ON `<10 GB`)* | Rebaixa prioridade WDDM de texturas committed frias sob pressão de VRAM (`0` desliga). |
+| `LARP_STAND_PREFETCH` | `1` *(binário)* | Prefetch L1 de 2 entradas à frente no loop quente `draw::stand` (`0` desliga). |
 | `LARP_PACK_COPIES` | `auto` *(ON em AMD `<17 GB`)* | Empacota 4 buffers pequenos (`<= 192 KiB`) em heaps de `256 KiB` eliminando padding 4× AMD (`0` desliga). |
 | `LARP_RT_SLAB_MB` / `LARP_RT_COMPACT_SEGREGATE` | `2` (`<10 GB`) / `1` | Slabs RT de `2 MiB` em GPUs 8 GB + segregação de BLAS compactados em `COMPACTED_SLABS` (*busiest-first*). |
 | `LARP_MEMORY_SAVER` | `auto` *(ON `<=24 GB` RAM)* | Solta cópias ociosas em RAM após `5s/3s` em vez de `10s/5s` (`1` força ON, `0` desliga). |

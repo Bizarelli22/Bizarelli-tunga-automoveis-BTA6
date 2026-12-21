@@ -1150,6 +1150,7 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
+        copy.note_drawn();
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let resource = copy.texture.as_raw();

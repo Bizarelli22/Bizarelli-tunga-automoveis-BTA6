@@ -6622,7 +6622,24 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            #[cfg(target_arch = "x86_64")]
+            let prefetch = {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                crate::perf_flags::env_bool(&ON, "LARP_STAND_PREFETCH", "prefetch staged descriptor records")
+            };
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                if prefetch && let Some(&next_e) = built.entries.get(i + 2) {
+                    let nk = next_e & tablefill::INDEX;
+                    if nk < in_heap {
+                        // SAFETY: handle(nk) lies inside the mapped title descriptor heap (< in_heap).
+                        unsafe {
+                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                handle(nk) as *const i8,
+                            );
+                        }
+                    }
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
