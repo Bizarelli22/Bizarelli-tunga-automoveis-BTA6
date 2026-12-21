@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 111] = [
+const RUNTIME_ONLY: [&str; 115] = [
     "LARP_DESCRIPTOR_COARSE_STRIPES",
     "LARP_RT_FULL_TLAS",
     "LARP_ALLOW_TAA_OFF",
@@ -163,6 +163,10 @@ const RUNTIME_ONLY: [&str; 111] = [
     "LARP_RESIDENCY_IDLE_LOW",
     "LARP_RT_COMPACT_PRESSURE_BOOST",
     "LARP_STAND_PREFETCH",
+    "LARP_TEXEVENTS_DEFER_BLOCKED",
+    "LARP_TEXEVENTS_WAIT_LOG",
+    "LARP_DSTORAGE_BARRIER_PRIO",
+    "LARP_RR_FRESH_FRAMES",
     "LARP_VRAM_DRAIN_RECOVER",
 ];
 /// Nor do those with these prefixes.

@@ -563,6 +563,10 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// Pinned indirect argument/count `Shadow` Arcs moved out across `prepare_with`
+    /// and restored on return to eliminate multi-core `Arc` refcount ping-pong per draw.
+    indirect_args_pin: Option<IndirectPin>,
+    indirect_count_pin: Option<IndirectPin>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -605,6 +609,44 @@ struct RectIndirectCache {
 }
 // SAFETY: D3D12 resources are free-threaded COM objects.
 unsafe impl Send for RectIndirectCache {}
+
+/// Pinned `Shadow` span kept on [`State`] so consecutive `execute_indirect`
+/// draws reading the same indirect argument or count buffer reuse the `Arc`
+/// via `Option::take()` without atomic refcount increment/decrement traffic.
+struct IndirectPin {
+    seq: u64,
+    frame: u64,
+    from: u64,
+    until: u64,
+    entry_end: u64,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+}
+
+impl IndirectPin {
+    #[inline]
+    fn matches(&self, seq: u64, frame: u64, address: u64, end: u64) -> bool {
+        self.seq == seq && self.frame == frame && self.from <= address && address < self.until && end <= self.entry_end
+    }
+}
+
+enum IndirectShadow {
+    Fed(&'static std::sync::Arc<crate::shadow::Shadow>),
+    Pinned(IndirectPin),
+    Owned(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl std::ops::Deref for IndirectShadow {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Fed(s) => s,
+            Self::Pinned(p) => &p.shadow,
+            Self::Owned(s) => s,
+        }
+    }
+}
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -713,6 +755,43 @@ impl Memo {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
         }
+    }
+
+    /// Resolves an indirect argument or count buffer into an [`IndirectShadow`],
+    /// taking `pin` by move when it already covers `(address, len)` at the current
+    /// `(seq, frame)` so consecutive draws avoid `Arc::clone`/`Arc::drop`.
+    fn take_indirect(
+        &mut self,
+        pin: &mut Option<IndirectPin>,
+        address: u64,
+        len: u64,
+        asker: Asker,
+    ) -> Option<IndirectShadow> {
+        if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+            return Some(IndirectShadow::Fed(fed));
+        }
+        let end = address.checked_add(len.max(1))?;
+        let seq = crate::descriptor::stage::seq();
+        let frame = crate::frame::current();
+        if let Some(p) = pin.as_ref()
+            && p.matches(seq, frame, address, end)
+        {
+            p.shadow.used_again();
+            return Some(IndirectShadow::Pinned(pin.take().unwrap()));
+        }
+        let shadow = self.find_ref(address, len, asker)?.clone();
+        // `find_ref` places real spans at MRU slot 0 (`self.range_bounds[0]`).
+        if self.range_count > 0
+            && self.seq == seq
+            && self.frame == frame
+            && let (from, until, entry_end) = self.range_bounds[0]
+            && from <= address
+            && address < until
+            && end <= entry_end
+        {
+            return Some(IndirectShadow::Pinned(IndirectPin { seq, frame, from, until, entry_end, shadow }));
+        }
+        Some(IndirectShadow::Owned(shadow))
     }
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
@@ -1024,6 +1103,8 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
+        self.indirect_args_pin = None;
+        self.indirect_count_pin = None;
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -2836,6 +2917,8 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            indirect_args_pin,
+            indirect_count_pin,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -2919,6 +3002,8 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *rect_indirect_cache = None;
+        *indirect_args_pin = None;
+        *indirect_count_pin = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -7889,14 +7974,23 @@ impl State {
             self.note_hair_tables(p);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        let Some(args) = self
+            .memo
+            .take_indirect(&mut self.indirect_args_pin, arguments, len, Asker::Indirect)
+        else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+            Some(at) => match self
+                .memo
+                .take_indirect(&mut self.indirect_count_pin, at, 4, Asker::Indirect)
+            {
                 Some(s) => Some((s, at)),
                 None => {
+                    if let IndirectShadow::Pinned(p) = args {
+                        self.indirect_args_pin = Some(p);
+                    }
                     why("count outside title buffers");
                     return false;
                 }
@@ -8122,6 +8216,12 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        if let IndirectShadow::Pinned(p) = args {
+            self.indirect_args_pin = Some(p);
+        }
+        if let Some((IndirectShadow::Pinned(p), _)) = counter {
+            self.indirect_count_pin = Some(p);
+        }
         if kind == DISPATCH {
             inc_dispatched();
         } else {
