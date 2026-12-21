@@ -1,60 +1,75 @@
-name: Relatar Bug / Problema no BTA6
-description: Relate um crash, stutter, erro grafico ou problema de execucao no BTA6.
-title: "[Bug] "
-labels: ["bug"]
+name: Bug Report / Crash / Visual Issue
+description: Report a crash, VRAM/RAM issue, performance drop, or visual bug in BTA6 or Biza's Launcher.
+labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Obrigado por testar o **BTA6**!
-        Antes de abrir a issue, verifique se esta usando a versao mais recente da branch `main` e o driver de video atualizado.
-        **Nao anexe arquivos do jogo, saves pessoais ou DLLs proprietarias.**
+        Please fill in the hardware and version details below so the root cause can be reproduced accurately.
+        **Note:** Do not upload copyrighted game files or saves.
 
   - type: input
-    id: hardware
+    id: bta6_version
     attributes:
-      label: Hardware (GPU / VRAM / CPU / RAM)
-      placeholder: "Ex.: RX 6600 8 GB / Ryzen 7 5700X / 32 GB DDR4 / Windows 11 24H2"
+      label: BTA6 / Biza's Launcher Version
+      placeholder: "e.g., v2.3.0 (bta6.exe SHA256 or release tag)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (Proton / Wine / VKD3D-Proton)
     validations:
       required: true
 
   - type: input
-    id: driver
+    id: gpu_driver
     attributes:
-      label: Versao do Driver de Video
-      placeholder: "Ex.: AMD Adrenalin 26.x / NVIDIA 5xx.xx"
+      label: GPU, VRAM & Driver Version
+      placeholder: "e.g., RX 6600 8 GB (Adrenalin 26.x) / RTX 4070 12 GB (57x.xx) / Arc B580"
     validations:
       required: true
 
   - type: input
+    id: cpu_ram
+    attributes:
+      label: CPU & System RAM
+      placeholder: "e.g., Ryzen 7 5700X, 32 GB DDR4"
+    validations:
+      required: true
+
+  - type: dropdown
     id: profile
     attributes:
-      label: Perfil / Launcher / Resolucao
-      placeholder: "Ex.: PLAY_BTA6.ps1 (Tier 2), series-s, 1366x768, FSR Ultra Quality + FG 2x"
+      label: Console Profile & Upscaler
+      options:
+        - Series S + FSR
+        - Series S + DLSS
+        - Series S + XeSS
+        - Series X + FSR
+        - Series X + DLSS
+        - Series X + XeSS
+        - Other (specify below)
     validations:
       required: true
 
   - type: textarea
     id: description
     attributes:
-      label: O que aconteceu e como reproduzir
-      description: Descreva o comportamento observado (crash, TDR, artefato grafico, stutter, erro de compilacao).
+      label: What happened?
+      description: Describe the issue clearly (location on map, weather/time of day, FPS/VRAM behavior, or crash offset).
+      placeholder: "Explain steps to reproduce and expected vs. actual behavior."
     validations:
       required: true
 
   - type: textarea
     id: logs
     attributes:
-      label: Trecho do log / settings.ini (sem caminhos pessoais sensiveis)
-      description: Cole as linhas relevantes do log de erro ou das configuracoes graficas usadas.
+      label: Relevant Log Excerpt (run.log / crashes.log)
+      description: Paste any ERROR, WARN, DEVICE_REMOVED, or crash offset lines (redact personal usernames if needed).
       render: text
-    validations:
-      required: false
-
-  - type: checkboxes
-    id: compliance
-    attributes:
-      label: Confirmacao de Escopo
-      options:
-        - label: Confirmo que este relato trata exclusivamente do runtime/driver e nao contem nem solicita arquivos proprietarios de terceiros.
-          required: true

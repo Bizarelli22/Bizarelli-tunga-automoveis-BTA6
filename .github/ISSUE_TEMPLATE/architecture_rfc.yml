@@ -1,0 +1,43 @@
+name: Architecture / Performance RFC
+description: Track a root-cause structural inefficiency, synchronization issue, or shader/allocator optimization.
+labels: ["architecture", "performance"]
+body:
+  - type: input
+    id: subsystem
+    attributes:
+      label: Subsystem & Code Reference (file:line)
+      placeholder: "e.g., crates/larp-gpu/src/barriers.rs:8-15"
+    validations:
+      required: true
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Current Behavior / Hidden Cost
+      description: Quantify CPU/GPU frametime, 1% low, VRAM/PCIe bandwidth, or synchronization cost.
+    validations:
+      required: true
+
+  - type: textarea
+    id: root_cause
+    attributes:
+      label: Underlying Root Cause
+      description: Explain why the current workaround or upstream limitation exists from first principles.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Definitive Fix & Collateral Risks
+      description: Detail the architectural change, multi-GPU (AMD/NVIDIA/Intel) and Linux/Proton safety, and cache impact.
+    validations:
+      required: true
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification Criteria (Zero-Regression Gate)
+      description: Unit tests, multi-biome frametime/1% low CI95%, VRAM/RAM ceilings, and perceptual visual check.
+    validations:
+      required: true
