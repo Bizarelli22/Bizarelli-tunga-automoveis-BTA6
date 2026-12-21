@@ -713,9 +713,55 @@ fn find_legacy_conflicts(game_dir: &Path) -> (Vec<PathBuf>, Vec<&'static str>) {
     (files, vars)
 }
 
+fn quarantined_files(game_dir: &Path) -> Vec<PathBuf> {
+    if game_dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let backup = game_dir.join("_bta6_quarantine_backup");
+    let Ok(entries) = fs::read_dir(&backup) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() || p.is_dir())
+        .collect()
+}
+
+#[cfg(windows)]
+fn open_folder_in_explorer(dir: &Path) -> Result<()> {
+    let explorer = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .context("The Windows folder could not be located")?
+        .join("explorer.exe");
+    command(explorer)
+        .arg(dir)
+        .spawn()
+        .with_context(|| format!("Opening {}", dir.display()))?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_folder_in_explorer(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
 fn check_legacy_recomp(game_dir: &Path) -> Check {
     let (files, vars) = find_legacy_conflicts(game_dir);
     if files.is_empty() && vars.is_empty() {
+        let kept = quarantined_files(game_dir);
+        if !kept.is_empty() {
+            return Check::new(
+                "legacy-recomp-open",
+                "Previous recomp / proxy conflicts",
+                Status::Ok,
+                format!(
+                    "No active conflicts. {} isolated item(s) saved in _bta6_quarantine_backup — open the folder to keep or delete them optionally.",
+                    kept.len()
+                ),
+            )
+            .fix("Open quarantine folder", false, false);
+        }
         return Check::new(
             "legacy-recomp",
             "Previous recomp / proxy conflicts",
@@ -734,9 +780,9 @@ fn check_legacy_recomp(game_dir: &Path) -> Check {
     if !vars.is_empty() {
         parts.push(format!("Conflicting Windows user env var(s): {}", vars.join(", ")));
     }
-    parts.push("Quarantining moves them safely to _bta6_quarantine_backup without touching your game files or saves.".into());
+    parts.push("Quarantining moves them safely to _bta6_quarantine_backup and opens the folder so you choose whether to keep or delete them.".into());
     Check::new("legacy-recomp", "Previous recomp / proxy conflicts", Status::Warn, parts.join(" "))
-        .fix("Quarantine conflicts", false, false)
+        .fix("Quarantine & open folder", false, false)
 }
 
 /// Every check, for the launcher's config and the settings it read.
@@ -793,11 +839,19 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
             }
             Ok("bta6.exe now runs on the High performance GPU.".into())
         }
+        "legacy-recomp-open" => {
+            let backup = config.paths.game_dir.join("_bta6_quarantine_backup");
+            if !backup.is_dir() {
+                bail!("Quarantine folder does not exist yet.");
+            }
+            open_folder_in_explorer(&backup)?;
+            Ok(format!("Opened quarantine folder: {}", backup.display()))
+        }
         "legacy-recomp" => {
             let (files, vars) = find_legacy_conflicts(&config.paths.game_dir);
             let mut moved = 0usize;
+            let backup = config.paths.game_dir.join("_bta6_quarantine_backup");
             if !files.is_empty() {
-                let backup = config.paths.game_dir.join("_bta6_quarantine_backup");
                 fs::create_dir_all(&backup)
                     .with_context(|| format!("Creating quarantine folder {}", backup.display()))?;
                 for src in &files {
@@ -819,8 +873,13 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                     cleared += 1;
                 }
             }
+            #[cfg(not(test))]
+            if moved > 0 {
+                let _ = open_folder_in_explorer(&backup);
+            }
             Ok(format!(
-                "Safely quarantined {moved} legacy file(s) into _bta6_quarantine_backup and cleared {cleared} conflicting env var(s). Game base and saves untouched."
+                "Safely moved {moved} legacy file(s) into {} and cleared {cleared} env var(s). You can review, keep, or delete them there.",
+                backup.display()
             ))
         }
         "shaders" => {

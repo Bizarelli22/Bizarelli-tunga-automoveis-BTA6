@@ -169,6 +169,8 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     'Auto-saved': 'Salvo automaticamente',
     'Reset tab': 'Redefinir aba',
     'Check updates': 'Verificar atualizações',
+    'Open quarantine folder': 'Abrir pasta de quarentena',
+    'Quarantine & open folder': 'Isolar e abrir pasta',
     'Appearance & Language': 'Aparência e idioma',
     'Launcher Language': 'Idioma do launcher',
     "Changes the language of the Biza's Launcher interface.": "Altera o idioma da interface do Biza's Launcher (Auto acompanha o Windows).",

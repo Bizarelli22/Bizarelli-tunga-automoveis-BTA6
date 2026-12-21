@@ -3594,8 +3594,10 @@ async function applySetupFix(id: string): Promise<boolean> {
 }
 
 async function applyAllSetupFixes(): Promise<void> {
-  // Links (AMD notice, driver page) are not fixes: leave them to their buttons.
-  const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
+  // Links and folder-open buttons are not fixes: leave them to their own buttons.
+  const fixable = setupChecks.filter(
+    c => c.fix && c.id !== 'gpu' && c.id !== 'driver' && c.id !== 'legacy-recomp-open',
+  )
   for (const check of fixable) await applySetupFix(check.id)
   await refreshSetup()
   const reboot = fixable.some(c => c.reboot)
@@ -3623,7 +3625,7 @@ function renderSetupRow(check: SetupCheck): string {
         ${
           check.fix
             ? `<button type="button" class="btn sm ${check.status === 'bad' ? 'primary' : ''}" data-action="setup-fix" data-fix="${esc(check.id)}"${busy || setupBusy ? ' disabled' : ''} title="${esc(flags)}">
-                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? 'Applying…' : check.fix)}</span>
+                ${busy ? icons.refresh : icons.check}<span>${esc(busy ? 'Applying…' : t(check.fix))}</span>
               </button>`
             : ''
         }
