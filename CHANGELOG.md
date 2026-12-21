@@ -13,14 +13,18 @@ All notable engineering optimizations and stability changes introduced in this p
 - **WDDM Idle Committed Texture Residency Lowering (`resource/idle.rs`, auto `< 10 GiB`):** Lowers WDDM residency priority on cold committed textures under memory pressure to prevent PCIe 8-FPS paging cliffs on 8 GB GPUs.
 - **3× Pressure-Adaptive Static BLAS Compaction (`rt.rs`):** Scales static BLAS compaction throughput (`16/8 MiB/64` → `48/24 MiB/160`) when card memory exceeds budget, compacting `7,424` static BLASes (`2,676 → 1,038 MB`, saving **`1,637 MB`**) and cutting Peak RSS by **`-550 MB`**.
 
-### Streaming & Lock-Free CPU Hot Paths (Waves 6D-1 & 6D-2)
+### Streaming, Command-List & Multi-GPU Hot Paths (Waves 6D-1, 6D-2, 7A & 7B)
 - **Texevent Upload Budget Refund (`#4678`), `SplitMix64` Sharding, Background Texture Workers & `draw::stand` L1 Prefetch (Wave 6D-1):** Refunds cancelled texevent upload budgets on `READ_RELEASED`, moves `larp-textures-*` workers to background priority with `catch_unwind`, hashes shards with `SplitMix64`, and prefetches 2 entries ahead in `draw::stand`.
 - **Lock-Free COM Private/Name Fast-Path (`#4696` + `NAMED_COUNT`) & Release `texevents::left` No-Op (`#3592`) (Wave 6D-2):** Eliminates global `PRIVATE` and `NAMED` mutex acquisitions on COM `Release`/`GetPrivateData`/`title_name` via atomic counters + $O(\log N)$ `BTreeMap::range` cleanup, and compiles `texevents::left` out of release builds.
+- **High-Speed Driving Streaming & DirectStorage Tail Protection (Wave 7A):** Adds per-address blocked-read deferral in `texevents.rs` (`LARP_TEXEVENTS_DEFER_BLOCKED=1`, `#2796`) with `ReadBy::DrainOnly` ordering and >2 s drain stall diagnostics (`LARP_TEXEVENTS_WAIT_LOG=1`, `#4608`), plus DirectStorage polled realtime barrier tail priority (`LARP_DSTORAGE_BARRIER_PRIO=1`, `#3791`).
+- **Zero-Refcount Indirect Draw Pinning & Ray Reconstruction Hygiene (Wave 7B):** Moves indirect argument/count `Arc<Shadow>` spans into `State::indirect_args_pin` / `indirect_count_pin` (`IndirectPin`) to eliminate multi-core atomic refcount ping-pong on thousands of `execute_indirect` calls per frame, converts `rr::Map::slots()` to a zero-alloc iterator, and adds camera freshness gating (`LARP_RR_FRESH_FRAMES`).
 
 ### Verified 5-Biome 6-Gate Benchmark (RX 6600 8 GB, `FG=off`, Zero Manual Overrides)
-- **Downtown Night Storm:** **`44.80 FPS`** (`1% low 38.00 FPS`), VRAM **`6,162 MB`** (`-157 MB` vs 6A), `FLIP = 0.0155` (`PERCEPTUALLY_SAFE`).
-- **Bay Water:** **`38.06 FPS`** (`+4.16 FPS`, `1% low 33.76 FPS` [`+15.43 FPS`!]), VRAM **`5,578 MB`** (`-252 MB` vs 6A).
-- **Post-7-Hop Stress + 12-Vehicle Sweep (`386 peds / 625 vehs`):** **`34.17 FPS`** (`+11.1%`, `1% low 29.26 FPS`), VRAM **`6,333 MB`** (`-125 MB`), `Errors=0 | DevRemoved=0 | OverTarget=0`.
+- **Downtown Night Storm:** **`45.91 FPS`** (`1% low 38.06 FPS`, `0.1% 22.46 FPS`), VRAM **`6,245 MB`** (`-74 MB` vs 6A).
+- **Grassrivers Foliage:** **`29.41 FPS`** (`1% low 26.25 FPS`, `82 peds`), `+0.98 FPS` vs 6A.
+- **Bay Water:** **`39.24 FPS`** (`+5.36 FPS`, `1% low 34.11 FPS` [`+15.78 FPS`!]), VRAM **`5,606 MB`** (`-224 MB` vs 6A).
+- **Port Gellhorn / Ocean Beach Hops:** **`34.05 FPS`** / **`34.93 FPS`** (`+3.46` / `+3.57 FPS` vs 6A).
+- **Post-7-Hop Stress + 12-Vehicle Sweep (`412 peds / 620 vehs`):** **`34.86 FPS`** (`+13.3%`, `1% low 31.03 FPS`), **`PeakRSS = 9,538.8 MB`**, `Errors=0 | DevRemoved=0 | OverTarget=0`.
 
 ### Biza's Launcher v2.3.0
 - Bumped to `v2.3.0` so `check_version_change()` automatically clears legacy `f32` `shaders/` + `pipelines/` caches once on upgrade from `v2.2.0` (preserving `dstorage/` and saves) to take immediate advantage of native SM 6.2 FP16 shaders.
