@@ -3980,53 +3980,71 @@ function applyBestPreset(enableDlssFg = false): void {
     if (recTexture === 'default') delete values.texture_detail
     else values.texture_detail = recTexture
 
+    const prevFg = values.frame_generation
+    const prevGen = values.frame_generator
+    const hadFg = prevFg === '2x' || prevFg === '3x' || prevFg === '4x'
+    if (hadFg && config.launch.vsync) {
+      config.launch.vsync = false
+      config.launch.allowTearing = false
+      void saveConfig('Auto-Calibrado (DWM sem tearing para FG)').catch(() => undefined)
+    }
+
     if (nvidia) {
+      const keepGen = prevGen === 'xess' || prevGen === 'fsr' ? prevGen : 'dlss'
+      const nextFg = hadFg ? (keepGen === 'dlss' ? prevFg : '2x') : (enableDlssFg ? '2x' : 'off')
       pendingSettingWrites.upscaler = 'dlss'
       pendingSettingWrites.upscaler_mode = 'quality'
-      pendingSettingWrites.frame_generation = enableDlssFg ? '2x' : 'off'
-      pendingSettingWrites.frame_generator = 'dlss'
+      pendingSettingWrites.frame_generation = nextFg
+      pendingSettingWrites.frame_generator = keepGen
       pendingSettingWrites.reflex = 'on'
       pendingSettingWrites.frame_rate = '60'
       values.upscaler = 'dlss'
       values.upscaler_mode = 'quality'
-      values.frame_generation = enableDlssFg ? '2x' : 'off'
-      values.frame_generator = 'dlss'
+      values.frame_generation = nextFg
+      values.frame_generator = keepGen
       values.reflex = 'on'
       values.frame_rate = '60'
       void flushSettingWrites(
-        enableDlssFg
-          ? `RTX Auto-Calibrado (${profileLabel} · DLSS Quality + FG 2× + Reflex)`
+        nextFg !== 'off'
+          ? `RTX Auto-Calibrado (${profileLabel} · DLSS Quality + FG ${nextFg} ${keepGen.toUpperCase()} + Reflex)`
           : `RTX Auto-Calibrado (${profileLabel} · DLSS Quality · FPS Nativo · Reflex On)`,
       )
     } else if (intel) {
+      const nextFg = hadFg ? prevFg : 'off'
       pendingSettingWrites.upscaler = 'xess'
       pendingSettingWrites.upscaler_mode = 'quality'
-      pendingSettingWrites.frame_generation = 'off'
+      pendingSettingWrites.frame_generation = nextFg
       pendingSettingWrites.frame_generator = 'xess'
       pendingSettingWrites.frame_rate = '60'
       values.upscaler = 'xess'
       values.upscaler_mode = 'quality'
-      values.frame_generation = 'off'
+      values.frame_generation = nextFg
       values.frame_generator = 'xess'
       values.frame_rate = '60'
       void flushSettingWrites(
-        `Intel Arc Auto-Calibrado (${profileLabel} · XeSS Quality · FPS Nativo · 60 FPS cap)`,
+        nextFg !== 'off'
+          ? `Intel Arc Auto-Calibrado (${profileLabel} · XeSS Quality + FG ${nextFg} · 60 FPS cap)`
+          : `Intel Arc Auto-Calibrado (${profileLabel} · XeSS Quality · FPS Nativo · 60 FPS cap)`,
       )
     } else {
+      const keepGen = prevGen === 'xess' ? 'xess' : 'fsr'
+      const nextFg = hadFg ? '2x' : 'off'
       pendingSettingWrites.upscaler = 'fsr'
       pendingSettingWrites.upscaler_mode = 'ultra quality'
-      pendingSettingWrites.upscaler_sharpening = '0.3'
-      pendingSettingWrites.frame_generation = 'off'
-      pendingSettingWrites.frame_generator = 'fsr'
+      pendingSettingWrites.upscaler_sharpening = '0.1'
+      pendingSettingWrites.frame_generation = nextFg
+      pendingSettingWrites.frame_generator = keepGen
       pendingSettingWrites.frame_rate = '60'
       values.upscaler = 'fsr'
       values.upscaler_mode = 'ultra quality'
-      values.upscaler_sharpening = '0.3'
-      values.frame_generation = 'off'
-      values.frame_generator = 'fsr'
+      values.upscaler_sharpening = '0.1'
+      values.frame_generation = nextFg
+      values.frame_generator = keepGen
       values.frame_rate = '60'
       void flushSettingWrites(
-        `AMD Auto-Calibrado (${profileLabel} · FSR Ultra Quality · Nitidez 0.3 · FPS Nativo · 60 FPS cap)`,
+        nextFg !== 'off'
+          ? `AMD Auto-Calibrado (${profileLabel} · FSR Ultra Quality · FG 2× ${keepGen.toUpperCase()} preservado)`
+          : `AMD Auto-Calibrado (${profileLabel} · FSR Ultra Quality · FPS Nativo · 60 FPS cap)`,
       )
     }
     refreshSettingsViewPreservingFocus()

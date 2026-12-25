@@ -383,10 +383,11 @@ pub(crate) extern "system" fn wait(
     // Smooth Frame Pacing (#2566, LARP_FRAME_PACING): adaptive blocking-flip
     // hold when GPU/CPU-bound below the title's cap; automatically suspends
     // while DLSS/FSR/XeSS Frame Generation is active.
+    let fg_active = crate::dlssfg::running().is_some() || crate::xefg::presents();
     let adaptive_flip = kind == FLIP
         && limit >= interval
         && framepace::enabled()
-        && crate::dlssfg::running().is_none();
+        && !fg_active;
     let mut sampled_flip = false;
     if adaptive_flip {
         let interval_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
@@ -396,7 +397,7 @@ pub(crate) extern "system" fn wait(
             wait = wait.max(hold);
         }
         sampled_flip = true;
-    } else if kind == FLIP && crate::dlssfg::running().is_some() {
+    } else if kind == FLIP && fg_active {
         *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     let wait_us = wait.min(limit).as_micros() as u64;

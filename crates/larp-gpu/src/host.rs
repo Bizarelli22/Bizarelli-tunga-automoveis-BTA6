@@ -14636,11 +14636,22 @@ pub(crate) fn vsync_requested() -> bool {
 }
 
 /// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.
-/// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
-/// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
-/// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
+/// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR paths and on
+/// Streamline DLSS-G when `is_vsync_support_available` is supported. Under
+/// Intel XeSS FG (`xefg::presents()`), `Present(1, 0)` synchronizes both real
+/// and generated frames to VBlanks (quantizing 60 Hz output down to 40 FPS),
+/// so we use tear-free DWM flip `Present(0, 0)` (with `ALLOW_TEARING=false`).
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     if vsync_requested() {
+        if crate::xefg::presents() {
+            static SAID_XEFG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID_XEFG.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "VSync: using tear-free DWM Present(0, 0) while Intel XeSS FG is active to avoid 40 FPS VBlank quantization"
+                );
+            }
+            return (0, DXGI_PRESENT(0));
+        }
         if crate::streamline::active()
             && crate::dlssfg::dlss_wanted()
             && crate::streamline::dlssg_vsync_supported() == Some(false)
