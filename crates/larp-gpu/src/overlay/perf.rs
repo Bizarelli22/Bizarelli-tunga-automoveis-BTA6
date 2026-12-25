@@ -715,23 +715,16 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
-            let mut head = Vec::new();
-            if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
-                let mut after = rate.chars().count() as u16 * 2 + 1;
-                head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(super::super::ok_rgb())));
-                    after += width + 1;
-                }
-                head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+            let (head, sub_row) = if n > 0 {
+                let native_ms = sum / n as f32;
+                let native_fps = n as f32 * 1000.0 / sum;
+                fps_headline_and_subrow(native_fps, native_ms, shown)
             } else {
-                head.push(span(0, "-", Tone::Dim));
-                head.push(span(3, "fps", Tone::Dim));
-            }
+                (
+                    vec![span(0, "-", Tone::Dim), span(3, "fps", Tone::Dim)],
+                    line("frame gen", "0 fps", Tone::Dim),
+                )
+            };
             let mode = Size::of(self.toggles);
             let mode_badge = if mode == Size::Simple { "COMPACT · F9" } else { "FULL · F9" };
             let mut rows = vec![
@@ -743,6 +736,7 @@ mod sampler {
                     ],
                 },
                 Row { band: Band::Head, spans: head },
+                sub_row,
             ];
             if mode == Size::Simple {
                 if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
@@ -859,6 +853,33 @@ mod sampler {
         }
     }
 
+    /// Builds the large headline FPS row and the smaller secondary row beneath it:
+    /// - When Frame Generation is active (`shown_fg_fps = Some(fg)`), the larger FG output
+    ///   FPS takes the primary headline (`Tone::Heading`) and the native render FPS drops
+    ///   into the compact row below (`native`).
+    /// - When Frame Generation is off (`None`), the native FPS stays in the primary headline
+    ///   and the compact row below displays `0 fps` (`frame gen`).
+    fn fps_headline_and_subrow(native_fps: f32, native_ms: f32, shown_fg_fps: Option<f64>) -> (Vec<Span>, Row) {
+        let mut head = Vec::with_capacity(3);
+        if let Some(fg) = shown_fg_fps.filter(|&v| v.is_finite() && v > 0.5) {
+            let big = format!("{fg:.0}");
+            let after = big.chars().count() as u16 * 2 + 1;
+            head.push(span(0, big, Tone::Heading));
+            head.push(span(after, "fps", Tone::Dim));
+            head.push(right(format!("{:.1} ms", 1000.0 / fg), Tone::Value));
+            let sub = line("native", rate_and_time(native_ms), Tone::Rgb(super::super::ok_rgb()));
+            (head, sub)
+        } else {
+            let big = format!("{native_fps:.0}");
+            let after = big.chars().count() as u16 * 2 + 1;
+            head.push(span(0, big, Tone::Heading));
+            head.push(span(after, "fps", Tone::Dim));
+            head.push(right(format!("{native_ms:.1} ms"), Tone::Value));
+            let sub = line("frame gen", "0 fps", Tone::Dim);
+            (head, sub)
+        }
+    }
+
     /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
     fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
         let mut out = Vec::with_capacity(2);
@@ -885,6 +906,25 @@ mod sampler {
     mod tests {
         use super::*;
         use crate::framewarp::OverlayStats;
+
+        #[test]
+        fn fps_headline_promotes_frame_gen_and_demotes_native_to_subrow() {
+            // FG OFF: big headline = native FPS, compact sub-row = 0 fps.
+            let (head_off, sub_off) = fps_headline_and_subrow(45.0, 22.2, None);
+            assert_eq!(head_off[0].text, "45");
+            assert_eq!(sub_off.spans[0].text, "frame gen");
+            assert_eq!(sub_off.spans[1].text, "0 fps");
+
+            // FG ON: big headline = FG output FPS, compact sub-row = native FPS + ms.
+            let (head_on, sub_on) = fps_headline_and_subrow(39.0, 25.6, Some(78.0));
+            assert_eq!(head_on[0].text, "78");
+            assert_eq!(sub_on.spans[0].text, "native");
+            assert!(sub_on.spans[1].text.contains("39 fps"));
+            assert!(sub_on.spans[1].text.contains("25.6 ms"));
+            assert!(
+                sub_on.spans[0].text.len() + 1 + sub_on.spans[1].text.len() <= COLUMNS as usize
+            );
+        }
 
         #[test]
         fn framewarp_overlay_rows_fit_columns() {
