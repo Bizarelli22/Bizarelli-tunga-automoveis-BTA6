@@ -3967,6 +3967,9 @@ function applyBestPreset(enableDlssFg = false): void {
         timecycle_quality: 'medium',
         shadow_alpha_tinted_shadows: 'on',
         manual_mip_bias: '-0.5',
+        dark_edges: 'off',
+        vignette: 'off',
+        aim_vignette: 'off',
       }
       for (const [k, v] of Object.entries(studioSeriesS)) {
         pendingSettingWrites[k] = v

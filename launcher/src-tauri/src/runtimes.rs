@@ -344,7 +344,7 @@ fn package_tier(id: &str, vendor: &str) -> (&'static str, &'static str) {
         },
         "xess" => match vendor {
             "intel" => ("recommended", "Recommended for your Intel Arc GPU"),
-            _ => ("optional", "Optional cross-vendor Intel XeSS upscaler"),
+            _ => ("optional", "Optional Intel XeSS upscaler & Neural Frame Generation 2× (cleanest anti-ghosting on AMD/NVIDIA)"),
         },
         _ => ("optional", "Optional component"),
     }
