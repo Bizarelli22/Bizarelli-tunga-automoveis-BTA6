@@ -62,7 +62,7 @@ fn threshold() -> f32 {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .map_or(0.12, |v| v.clamp(0.02, 0.40))
+            .map_or(0.15, |v| v.clamp(0.02, 0.45))
     })
 }
 
@@ -73,7 +73,7 @@ fn max_reactive() -> f32 {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .map_or(0.72, |v| v.clamp(0.10, 0.95))
+            .map_or(0.65, |v| v.clamp(0.10, 0.95))
     })
 }
 
@@ -182,28 +182,64 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
     float y_prev = g_prev_luma.SampleLevel(g_linear_clamp, uv_prev, 0.0);
 
-    // 4-neighbor cross variance box protects thin foliage/fences from jitter shimmer:
-    // if reprojected luma lies inside the immediate neighborhood range, treat as jitter.
-    float y_n = load_luma(pos + int2(0, -1), max_p, hdr);
-    float y_s = load_luma(pos + int2(0,  1), max_p, hdr);
-    float y_w = load_luma(pos + int2(-1, 0), max_p, hdr);
-    float y_e = load_luma(pos + int2( 1, 0), max_p, hdr);
+    // Full 3x3 neighborhood envelope protects thin geometry and stochastic 1-spp
+    // RTGI/shadow noise from triggering false reactive stippling ("spongy" lighting
+    // or foamy shadows behind moving cars), while preserving full smear rejection
+    // on spatially coherent parallax reflections (water, car glass/hood).
+    float y_n  = load_luma(pos + int2( 0, -1), max_p, hdr);
+    float y_s  = load_luma(pos + int2( 0,  1), max_p, hdr);
+    float y_w  = load_luma(pos + int2(-1,  0), max_p, hdr);
+    float y_e  = load_luma(pos + int2( 1,  0), max_p, hdr);
+    float y_nw = load_luma(pos + int2(-1, -1), max_p, hdr);
+    float y_ne = load_luma(pos + int2( 1, -1), max_p, hdr);
+    float y_sw = load_luma(pos + int2(-1,  1), max_p, hdr);
+    float y_se = load_luma(pos + int2( 1,  1), max_p, hdr);
 
-    float y_min = min(y_curr, min(min(y_n, y_s), min(y_w, y_e)));
-    float y_max = max(y_curr, max(max(y_n, y_s), max(y_w, y_e)));
+    float y_min = min(y_curr, min(min(min(y_n, y_s), min(y_w, y_e)), min(min(y_nw, y_ne), min(y_sw, y_se))));
+    float y_max = max(y_curr, max(max(max(y_n, y_s), max(y_w, y_e)), max(max(y_nw, y_ne), max(y_sw, y_se))));
+    float mean_8 = (y_n + y_s + y_w + y_e + y_nw + y_ne + y_sw + y_se) * 0.125;
 
     float out_of_box = max(0.0, max(y_prev - y_max, y_min - y_prev));
-    float denom = max(max(y_curr, y_prev), 0.04);
+    // Higher shadow luminance floor (0.12) keeps dark RTGI / vehicle shadow noise
+    // under TAA accumulation instead of punching stipple holes in shaded surfaces.
+    float denom = max(max(y_curr, y_prev), 0.12);
     float rel = out_of_box / denom;
 
-    float hi = max(g_threshold + 0.30, 0.45);
+    float hi = max(g_threshold + 0.30, 0.50);
     float r = smoothstep(g_threshold, hi, rel) * g_max_reactive;
-    // Preserve multi-frame FSR TAA smoothing on fine high-contrast micro-detail
-    // (hair strands, beard stubble, eyelashes, fences) while keeping full smear
-    // rejection on smooth surfaces (water, car glass, hood, matte walls).
+    // Anisotropic streak coherence (0.00 ms extra — reuses the 8 loaded neighbors):
+    // Falling rain streaks, wind-blown leaves, sparks, and thin spray are coherent
+    // along one axis (vertical or diagonal) while contrasting sharply across it,
+    // AND have high temporal out_of_box discrepancy (no per-particle MVs).
+    // Isotropic 1x1 stochastic RTGI/vehicle-shadow stipple differs from ALL 8
+    // neighbors simultaneously (best_axis stays high -> streak == 0), while static
+    // thin fences/blinds have valid MVs (out_of_box ~= 0 -> r ~= 0, zero shimmer).
+    float axis_ns   = max(abs(y_curr - y_n),  abs(y_curr - y_s));
+    float axis_we   = max(abs(y_curr - y_w),  abs(y_curr - y_e));
+    float axis_nwse = max(abs(y_curr - y_nw), abs(y_curr - y_se));
+    float axis_nesw = max(abs(y_curr - y_ne), abs(y_curr - y_sw));
+    float best_axis = min(min(axis_ns, axis_we), min(axis_nwse, axis_nesw));
+    float ortho_contrast = max(max(axis_ns, axis_we), max(axis_nwse, axis_nesw)) - best_axis;
+    float streak = smoothstep(0.03, 0.12, ortho_contrast) * (1.0 - smoothstep(0.02, 0.09, best_axis));
+
+    // Suppress isolated single-pixel isotropic stochastic noise spikes (stipple/foam)
+    // while keeping coherent multi-pixel water/glass reflections AND anisotropic
+    // moving rain/particle streaks reactive.
+    float dot_noise = abs(y_curr - mean_8);
+    float dot_damp = lerp(1.0 - smoothstep(0.035, 0.11, dot_noise), 1.0, streak);
+    // Preserve multi-frame FSR TAA smoothing on fine static micro-detail (hair, fences),
+    // but exempt temporally novel moving streaks (rain/leaves/spray) so FSR never erases them.
+    // Note: 1-px bright rain streaks over a dark sky sit inside their own 3x3 [y_min, y_max]
+    // envelope (since y_prev == sky == y_min -> out_of_box == 0). For pixels already proven
+    // directionally coherent (`streak > 0`, which rejects 1x1 isotropic RTGI/shadow stipple),
+    // measure direct positive temporal novelty `max(0, y_curr - y_prev) / max(y_curr, 0.08)`
+    // so bright falling rain streaks survive FSR 4.1.2 without causing dark fence shimmer.
     float hf_damp = 1.0 - smoothstep(0.18, 0.42, y_max - y_min);
-    r *= lerp(0.35, 1.0, hf_damp);
-    g_reactive[pos] = saturate(r);
+    r *= dot_damp * lerp(0.35, 1.0, max(hf_damp, streak));
+    float streak_pos_rel = max(0.0, y_curr - y_prev) / max(y_curr, 0.08);
+    float streak_nov = max(smoothstep(0.10, 0.35, rel), smoothstep(0.22, 0.55, streak_pos_rel));
+    float streak_boost = streak * streak_nov * 0.85;
+    g_reactive[pos] = saturate(max(r, streak_boost));
 }
 "#;
 

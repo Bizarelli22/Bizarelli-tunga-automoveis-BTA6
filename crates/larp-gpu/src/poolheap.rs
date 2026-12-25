@@ -39,7 +39,7 @@
 //! placed whole in the same heap, over the pages of its own. The mappings
 //! go to the graphics queue ahead of the next submission's lists
 //! ([`send`]). A drive as a Series S: 389 MB for the 644 resources.
-//! (larpcity/larp#5693).
+//! (upstream PR #5693).
 //!
 //! **The members** are the title's objects at addresses in the pool
 //! ([`member`], at `crate::resource` `create_at_address`; [`gone`] at their
@@ -119,7 +119,7 @@ struct Place {
 
 /// Where a host copy goes ([`texture`], [`buffer_where`]): placed in a heap at an
 /// offset, or reserved with its tiles mapped to the heap's tiles named
-/// ([`map`]) (larpcity/larp#5693).
+/// ([`map`]) (upstream PR #5693).
 pub(crate) enum Where {
     Placed(ID3D12Heap, u64),
     Tiled(ID3D12Heap, Arc<[u32]>),
@@ -143,6 +143,10 @@ struct State {
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
+    /// Retired alias-pool bytes `(placement, bytes)` preserved across transient
+    /// `Why::Busy` retries during a live renderer reset so `AliasPolicy::fits`
+    /// never double-counts retiring heaps against their replacement.
+    retired_credit: (u64, u64),
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
@@ -197,7 +201,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, goes: placed in a heap or reserved with its tiles mapped
-/// (larpcity/larp#5693). `None`: it is made with memory of its own.
+/// (upstream PR #5693). `None`: it is made with memory of its own.
 pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let found = place(address, desc);
     if found.is_some() {
@@ -207,7 +211,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 }
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
-/// bytes (on 64 KiB) (larpcity/larp#5693).
+/// bytes (on 64 KiB) (upstream PR #5693).
 pub(crate) fn buffer_where(address: usize, size: u64) -> Option<Where> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
@@ -262,6 +266,57 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+/// Opt-out toggle (`LARP_ALIAS_RETIRE_DEMOTE`, default ON): when a frame reset
+/// replaces an older alias-pool layout, immediately demote retired heaps from
+/// `D3D12_RESIDENCY_PRIORITY_HIGH` to `D3D12_RESIDENCY_PRIORITY_MINIMUM` so any
+/// transient resource still holding an old heap cannot pin multiple 650 MiB
+/// alias pools in VRAM (Wave 9A fix for 666 -> 2617 MB AliasPool cascade).
+fn retire_demote_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_ALIAS_RETIRE_DEMOTE", "demote retired alias-pool heaps to MINIMUM residency")
+}
+
+/// Demotes retired alias-pool heaps to `D3D12_RESIDENCY_PRIORITY_MINIMUM` so
+/// WDDM can immediately page them out if any old in-flight resource still holds
+/// a COM reference via [`hold`]. Returns total bytes of the retired heaps.
+fn retire_layouts(retired: Vec<Layout>) -> u64 {
+    let mut retired_bytes = 0u64;
+    if retired.is_empty() {
+        return 0;
+    }
+    let dev1 = if retire_demote_enabled() {
+        crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok())
+    } else {
+        None
+    };
+    let mut demoted = 0usize;
+    for layout in retired {
+        for heap in &layout.heaps {
+            // SAFETY: plain GetDesc query on a live D3D12 heap.
+            let sz = unsafe { heap.GetDesc().SizeInBytes };
+            retired_bytes = retired_bytes.saturating_add(sz);
+            if let Some(ref d1) = dev1
+                && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
+            {
+                let objects = [Some(pageable)];
+                let priorities = [windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_MINIMUM];
+                // SAFETY: single valid heap pageable and matching priority pointer.
+                if unsafe { d1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }.is_ok() {
+                    demoted += 1;
+                }
+            }
+        }
+    }
+    if retired_bytes > 0 {
+        tracing::info!(
+            retired_mb = retired_bytes >> 20,
+            demoted_heaps = demoted,
+            "alias pool: retired previous layout heaps (demoted residency priority)"
+        );
+    }
+    retired_bytes
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
@@ -272,16 +327,43 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
+        // the title freed: demote their residency priority immediately so WDDM
+        // never keeps multiple 650 MiB retired pools pinned at HIGH priority.
         let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+        let mut kept = Vec::with_capacity(s.layouts.len());
+        let mut retired = Vec::new();
+        for layout in s.layouts.drain(..) {
+            if layout.placement == placement && live.contains(&layout.range) {
+                kept.push(layout);
+            } else {
+                retired.push(layout);
+            }
+        }
+        s.layouts = kept;
+        let retired_now = retire_layouts(retired);
+        if s.retired_credit.0 != placement {
+            s.retired_credit = (placement, retired_now);
+        } else {
+            s.retired_credit.1 = s.retired_credit.1.saturating_add(retired_now);
+        }
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
-        match lay_out(&s.members, range, placement) {
-            Ok(layout) => s.layouts.push(layout),
+        let credit = s.retired_credit.1;
+        match lay_out(&s.members, range, placement, credit) {
+            Ok(layout) => {
+                let placed_bytes: u64 = layout
+                    .heaps
+                    .iter()
+                    .map(|h| {
+                        // SAFETY: plain GetDesc query on a live D3D12 heap.
+                        unsafe { h.GetDesc().SizeInBytes }
+                    })
+                    .sum();
+                s.retired_credit.1 = s.retired_credit.1.saturating_sub(placed_bytes);
+                s.layouts.push(layout);
+            }
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
@@ -567,14 +649,35 @@ impl AliasPolicy {
         !self.automatic
             || memory.is_some_and(|f| bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve()))
     }
+
+    /// Like [`fits`], discounting `retired_bytes` from `memory.used` when
+    /// replacing a retired alias-pool layout whose heaps are still awaiting
+    /// COM release after in-flight frames retire.
+    fn fits_after_retire(
+        &self,
+        memory: Option<crate::cardmem::Figures>,
+        bytes: u64,
+        retired_bytes: u64,
+    ) -> bool {
+        let adjusted = memory.map(|mut f| {
+            f.used = f.used.saturating_sub(retired_bytes);
+            f
+        });
+        self.fits(adjusted, bytes)
+    }
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment): with the members of [`AliasPolicy`] kept
 /// apart, or, where the default rule finds no room or heap, without.
-fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+fn lay_out(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    retired_bytes: u64,
+) -> Result<Layout, Why> {
     let policy = AliasPolicy::current();
-    match try_layout(members, range, placement, policy) {
+    match try_layout(members, range, placement, policy, retired_bytes) {
         Err(Why::NoHeap)
             if policy.automatic
                 && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
@@ -583,7 +686,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             // memory of its own on a small card for the sake of the rule.
             tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
             let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
-            try_layout(members, range, placement, &fallback)
+            try_layout(members, range, placement, &fallback, retired_bytes)
         }
         result => result,
     }
@@ -594,6 +697,7 @@ fn try_layout(
     range: (usize, usize),
     placement: u64,
     policy: &AliasPolicy,
+    retired_bytes: u64,
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
@@ -608,7 +712,7 @@ fn try_layout(
         size: u64,
         alignment: u64,
         heap: usize,
-        /// Console byte span and per-page sub-ranges (`larpcity/larp#1816`).
+        /// Console byte span and per-page sub-ranges (`upstream PR #1816`).
         bytes: u64,
         spans: Vec<([usize; 2], usize, usize)>,
     }
@@ -690,7 +794,7 @@ fn try_layout(
     }
     let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
     let mut shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled);
-    // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
+    // Issue #215 / upstream #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
     // UNDEFINED barrier. Allowing arbitrary host overlap overwrote those bytes and
@@ -799,7 +903,7 @@ fn try_layout(
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
         // and stencil, which the host refuses in tiles; a 3D texture under
         // the third tier) is placed whole in the same heap
-        // (larpcity/larp#5693).
+        // (upstream PR #5693).
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
@@ -871,8 +975,8 @@ fn try_layout(
     let protected_bytes = policy.protected_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)));
     if protected_bytes != 0 && policy.automatic {
         let memory = crate::cardmem::figures();
-        if !policy.fits(memory, protected_bytes) {
-            tracing::info!(protected_bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+        if !policy.fits_after_retire(memory, protected_bytes, retired_bytes) {
+            tracing::info!(protected_bytes, retired_bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
             return Err(Why::NoHeap);
         }
     }
@@ -901,12 +1005,12 @@ fn try_layout(
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        // larpcity #3789 / #4650: the pool's members are the title's render targets and
+        // upstream #3789 / #4650: the pool's members are the title's render targets and
         // depth buffers. Left at WDDM's default priority on cards under 10 GiB, this heap
         // (about 0.5 GiB) is the first thing the system moves to PC memory when a new heap
         // needs room, and the wait for the card then stays at ~100 ms a frame (#4650:
         // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
-        // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
+        // upstream does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
         // turns it off).
         if alias_pool_high()
             && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
@@ -1192,7 +1296,7 @@ fn alias_pool_high() -> bool {
 }
 
 /// Whether alias-pool host overlaps are bounded to each pair's common console bytes
-/// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; issue #215 / larpcity #1816).
+/// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; issue #215 / upstream #1816).
 fn alias_overlap_limit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1423,6 +1527,25 @@ mod alias_policy_tests {
         let forced = AliasPolicy::new(Some("26"), None, None);
         assert!(forced.fits(None, 1));
     }
+
+    #[test]
+    fn retired_credit_prevents_double_counting_during_live_reset() {
+        let auto = AliasPolicy::new(None, None, None);
+        // 8 GiB card near target during a live renderer reset while the prior
+        // 654 MiB alias-pool heap is still retiring in COM.
+        let base = Figures { system: 8 << 30, budget: 7 << 30, used: 0 };
+        let protected = 80 << 20;
+        let retired = 654 << 20;
+        let memory = Figures {
+            used: base.target().saturating_sub(base.reserve()).saturating_sub(protected) + (200 << 20),
+            ..base
+        };
+        assert!(!auto.fits(Some(memory), protected), "without retired credit, old pool falsely fails headroom");
+        assert!(
+            auto.fits_after_retire(Some(memory), protected, retired),
+            "discounting retired alias-pool bytes keeps R11G11B10 isolation without retry cascade"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1528,7 +1651,7 @@ mod overlap_tests {
 
 #[cfg(test)]
 mod tiled_layout_tests {
-    // Ported from larpcity/larp#5693.
+    // Ported from upstream PR #5693.
     use super::*;
 
     #[test]

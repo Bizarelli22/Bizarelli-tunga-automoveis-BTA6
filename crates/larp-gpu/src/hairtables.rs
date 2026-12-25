@@ -1,5 +1,5 @@
 //! The two tables of the hair's colours, read when the title records their
-//! copy (#1881 / larpcity/larp#3450: hair flickers grey at 30-45 FPS).
+//! copy (#1881 / upstream PR #3450: hair flickers grey at 30-45 FPS).
 //!
 //! The title keeps the colours of the hair on screen in two small textures,
 //! a row for each, and copies both whole from a buffer every frame. A hair's

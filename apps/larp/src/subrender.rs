@@ -740,11 +740,37 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Adaptive default recording thread count when `LARP_SUBRENDER_WORKERS` is
+/// unset: avoids 8-thread oversubscription and keeps async compute on <=8
+/// logical-CPU rigs (4c/8t, 6c/6t, 4c/4t), scales to 6 on 6c/12t, and keeps
+/// full `most` (8) on 8c/16t+ CPUs.
+fn adaptive_default(logical: usize, most: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    if logical <= 8 {
+        None
+    } else if logical <= 12 {
+        Some(6.min(most))
+    } else {
+        Some(most)
+    }
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else [`adaptive_default`].
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let logical = larp_core::logical_cpus();
+        let picked = adaptive_default(logical, most);
+        if picked.is_none() {
+            tracing::info!(
+                logical,
+                workers = BUILT,
+                "recording threads: keeping stock {BUILT} workers on <=8 logical CPUs (set LARP_SUBRENDER_WORKERS=6..8 to override)"
+            );
+        }
+        return picked;
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n <= BUILT => {
@@ -924,4 +950,21 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_default_scales_with_logical_cpus() {
+        assert_eq!(adaptive_default(4, 8), None);
+        assert_eq!(adaptive_default(6, 8), None);
+        assert_eq!(adaptive_default(8, 8), None);
+        assert_eq!(adaptive_default(10, 8), Some(6));
+        assert_eq!(adaptive_default(12, 8), Some(6));
+        assert_eq!(adaptive_default(16, 8), Some(8));
+        assert_eq!(adaptive_default(24, 8), Some(8));
+        assert_eq!(adaptive_default(16, 5), None);
+    }
 }

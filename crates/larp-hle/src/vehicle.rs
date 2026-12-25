@@ -69,7 +69,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// Vehicle ECS component table (`0x144db6340`) & tag manager (`0x1401a2a90`, `0x144efb330`):
-/// GTA VI checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
+/// the title checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
 /// 21 times in its own vehicle input dispatcher (`0x1412ae4e0`) to suppress driving controls.
 const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
 const VEH_COMP_MAP: usize = 0x0abb_dff0;
@@ -134,6 +134,7 @@ static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::Auto as u8);
+static TWO_WHEELER: AtomicBool = AtomicBool::new(false);
 static LAST_MOUSE_MOVE_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -420,9 +421,11 @@ pub fn seat() -> Seat {
             }
         }
     };
+    let two_wheel = seat == Seat::Driver && matches!(veh_type, Some(2 | 7 | 8));
+    TWO_WHEELER.store(two_wheel, Ordering::Relaxed);
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
+        tracing::debug!(?seat, ?veh_type, two_wheel, wheelchair, "vehicle controls: seat changed");
     }
     if LAST_WHEELCHAIR.swap(wheelchair, Ordering::Relaxed) != wheelchair && wheelchair {
         tracing::info!(
@@ -431,6 +434,12 @@ pub fn seat() -> Seat {
         );
     }
     seat
+}
+
+/// True when the local player is driving a motorcycle, bicycle, or quad (`eVehicleType` 2, 7, 8)
+/// where Shift/Ctrl lean applies (4-wheel cars keep Ctrl free for Horn/LS).
+pub fn is_two_wheeler() -> bool {
+    TWO_WHEELER.load(Ordering::Relaxed)
 }
 
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
@@ -468,7 +477,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
-/// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
+/// Whether the title's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);

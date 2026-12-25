@@ -187,7 +187,7 @@ pub fn xinput_connected() -> bool {
 }
 
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
-/// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
+/// dynamic light bar and USB PadHaptics hooks (ported from upstream/larp
 /// #1525/#1380/#1672). Call once the title is mapped, before it runs.
 pub fn install_dualsense_triggers() {
     #[cfg(windows)]
@@ -198,7 +198,7 @@ pub fn install_dualsense_triggers() {
 }
 
 /// Stops rumble and releases DualSense adaptive triggers on all open
-/// PlayStation pads (larpcity/larp#875); `true` when a pad was told to.
+/// PlayStation pads (upstream PR #875); `true` when a pad was told to.
 pub fn stop_playstation_rumble() -> bool {
     #[cfg(windows)]
     {
@@ -441,15 +441,36 @@ fn external_lab_open() -> bool {
 }
 
 /// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads (joined) and keyboard. While the menu (or BTA6 Lab)
-/// takes the input the title gets a pad at rest and no keys.
+/// held on the host's pads (joined) and keyboard. Unified `InputFocusArbiter`
+/// across `BTA6 Lab (F4)`, `F10 Settings`, and `F9 Telemetry` (strictly
+/// non-modal): while any modal overlay owns focus — and until keys/buttons are
+/// released after `F4` closes — the title gets a pad at rest and no keys.
 fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
+    static LAB_WAS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAB_SWALLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     if external_lab_open() {
+        LAB_WAS_OPEN.store(true, Ordering::Relaxed);
+        LAB_SWALLOW.store(true, Ordering::Relaxed);
         menu::force_close();
         mnk::MENU_OPEN.store(true, Ordering::Relaxed);
+        crate::native_actions::clear_wheel();
         larp_gpu::framewarp::set_menu_locked(true);
         return (PadState::default(), Vec::new());
+    }
+    if LAB_WAS_OPEN.swap(false, Ordering::Relaxed) {
+        crate::mouselook::clear_motion();
+        crate::native_actions::clear_wheel();
+    }
+    if LAB_SWALLOW.load(Ordering::Relaxed) {
+        let anything = !keys.is_empty() || pad.pressed();
+        if anything {
+            mnk::MENU_OPEN.store(true, Ordering::Relaxed);
+            larp_gpu::framewarp::set_menu_locked(true);
+            return (PadState::default(), Vec::new());
+        }
+        LAB_SWALLOW.store(false, Ordering::Relaxed);
     }
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -490,6 +511,24 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    if mnk::menu_open() {
+        if mnk::wasd_menu_nav() {
+            for (vk, action) in [(b'W', menu::UP), (b'S', menu::DOWN), (b'A', menu::LEFT), (b'D', menu::RIGHT)] {
+                if keys.iter().any(|k| k.virtual_key == vk) {
+                    held |= action;
+                }
+            }
+        }
+        if keys.iter().any(|k| k.virtual_key == 0x08 /* Backspace */) {
+            held |= menu::RESET_ROW;
+        }
+        match mnk::take_menu_wheel_step() {
+            s if s > 0 => held |= menu::UP,
+            s if s < 0 => held |= menu::DOWN,
+            _ => {}
+        }
+        held |= mnk::take_menu_mouse_actions();
+    }
     if pad_menu_toggle {
         held |= menu::TOGGLE;
     }
@@ -594,7 +633,7 @@ impl Device {
             supported_input: kind(index),
             // Low and high frequency, plus the trigger motors when the
             // DualSense hooks are on (their levels drive the trigger rumble
-            // fallback; larpcity/larp#1525).
+            // fallback; upstream PR #1525).
             rumble_motors: if index == PAD {
                 if playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {

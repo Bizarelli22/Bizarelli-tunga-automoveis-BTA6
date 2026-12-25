@@ -36,6 +36,12 @@ pub const ACTION_KEYS: &[&str] = &[
     "SwitchShoulder",
     "Dive",
     "VehicleAim",
+    "Reload",
+    "MeleeAttack",
+    "VehicleDuck",
+    "VehicleHorn",
+    "ConvertibleRoof",
+    "VehicleMenu",
     "Handbrake",
     "AircraftYawLeft",
     "AircraftYawRight",
@@ -55,6 +61,12 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "SwitchShoulder",
     "Dive",
     "VehicleAim",
+    "Reload",
+    "MeleeAttack",
+    "VehicleDuck",
+    "VehicleHorn",
+    "ConvertibleRoof",
+    "VehicleMenu",
     "Handbrake",
     "AircraftYawLeft",
     "AircraftYawRight",
@@ -76,8 +88,18 @@ pub struct Bindings {
     pub sensitivity: f32,
     pub native_aim: bool,
     pub aim_sensitivity: f32,
+    pub aim_ads_scale: f32,
+    pub vehicle_sens_scale: f32,
+    pub first_person_sens_scale: f32,
+    pub aim_mode: String,
+    pub crouch_mode: String,
     pub invert_y: bool,
     pub menu_mouse: bool,
+    pub wasd_menu_nav: bool,
+    pub vehicle_shift_confirm: String,
+    pub menu_side_buttons: String,
+    pub show_alt_prompt: bool,
+    pub hold_threshold_ms: u32,
     pub prompts: String,
     pub keyboard_driving: bool,
     pub vehicle_auto_center: String,
@@ -96,7 +118,7 @@ impl Default for Bindings {
             ("MoveLeft", &["A"][..]),
             ("MoveRight", &["D"][..]),
             // Default is empty because A = Shift, Enter maps Shift directly to
-            // Run/Sprint on GTA VI's Classic scheme without crouching.
+            // Run/Sprint on the title's Classic scheme without crouching.
             ("Sprint", &[][..]),
             ("RT", &["Mouse1"][..]),
             ("LT", &["Mouse2"][..]),
@@ -119,6 +141,12 @@ impl Default for Bindings {
             ("SwitchShoulder", &["X"][..]),
             ("Dive", &["Ctrl"][..]),
             ("VehicleAim", &["Mouse2"][..]),
+            ("Reload", &["R"][..]),
+            ("MeleeAttack", &[][..]),
+            ("VehicleDuck", &["X"][..]),
+            ("VehicleHorn", &["E"][..]),
+            ("ConvertibleRoof", &["T"][..]),
+            ("VehicleMenu", &["Z"][..]),
             ("Handbrake", &["Space"][..]),
             ("AircraftYawLeft", &["Q"][..]),
             ("AircraftYawRight", &["E"][..]),
@@ -138,8 +166,18 @@ impl Default for Bindings {
             sensitivity: 0.135,
             native_aim: true,
             aim_sensitivity: 0.0015,
+            aim_ads_scale: 1.0,
+            vehicle_sens_scale: 1.0,
+            first_person_sens_scale: 1.0,
+            aim_mode: "hold".to_owned(),
+            crouch_mode: "hold".to_owned(),
             invert_y: false,
             menu_mouse: true,
+            wasd_menu_nav: true,
+            vehicle_shift_confirm: "auto".to_owned(),
+            menu_side_buttons: "confirm".to_owned(),
+            show_alt_prompt: true,
+            hold_threshold_ms: 280,
             prompts: "auto".to_owned(),
             keyboard_driving: true,
             vehicle_auto_center: "auto".to_owned(),
@@ -196,11 +234,37 @@ fn normalize_prompts(input: &str) -> Option<&'static str> {
     }
 }
 
+fn normalize_hold_toggle(input: &str) -> Option<&'static str> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "hold" | "0" | "off" => Some("hold"),
+        "toggle" | "1" | "on" => Some("toggle"),
+        _ => None,
+    }
+}
+
 fn normalize_auto_center(input: &str) -> Option<&'static str> {
     match input.trim().to_ascii_lowercase().as_str() {
         "auto" | "delay" | "pc" => Some("auto"),
         "0" | "off" | "false" | "no" | "never" => Some("off"),
         "1" | "on" | "true" | "yes" | "stock" => Some("on"),
+        _ => None,
+    }
+}
+
+fn normalize_vehicle_shift_confirm(input: &str) -> Option<&'static str> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "auto" | "smart" => Some("auto"),
+        "1" | "on" | "true" | "yes" | "always" => Some("on"),
+        "0" | "off" | "false" | "no" | "never" => Some("off"),
+        _ => None,
+    }
+}
+
+fn normalize_menu_side_buttons(input: &str) -> Option<&'static str> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "confirm" | "confirm_back" | "ab" | "accept" => Some("confirm"),
+        "tabs" | "shoulders" | "lbrb" => Some("tabs"),
+        "bindings" | "custom" | "keys" => Some("bindings"),
         _ => None,
     }
 }
@@ -266,6 +330,17 @@ pub fn normalize_key(token: &str) -> Result<String> {
         "UP" => "Up",
         "RIGHT" => "Right",
         "DOWN" => "Down",
+        "SEMICOLON" => "Semicolon",
+        "EQUALS" | "PLUS" => "Equals",
+        "COMMA" => "Comma",
+        "MINUS" => "Minus",
+        "PERIOD" | "DOT" => "Period",
+        "SLASH" => "Slash",
+        "GRAVE" | "TILDE" => "Grave",
+        "LBRACKET" => "LBracket",
+        "BACKSLASH" => "Backslash",
+        "RBRACKET" => "RBracket",
+        "QUOTE" | "APOSTROPHE" => "Quote",
         _ => bail!("Unsupported key binding: {trimmed}"),
     };
     Ok(named.to_owned())
@@ -284,8 +359,18 @@ pub fn parse(text: &str) -> Result<Bindings> {
         sensitivity: 0.135,
         native_aim: true,
         aim_sensitivity: 0.0015,
+        aim_ads_scale: 1.0,
+        vehicle_sens_scale: 1.0,
+        first_person_sens_scale: 1.0,
+        aim_mode: "hold".to_owned(),
+        crouch_mode: "hold".to_owned(),
         invert_y: false,
         menu_mouse: true,
+        wasd_menu_nav: defaults.wasd_menu_nav,
+        vehicle_shift_confirm: defaults.vehicle_shift_confirm.clone(),
+        menu_side_buttons: defaults.menu_side_buttons.clone(),
+        show_alt_prompt: defaults.show_alt_prompt,
+        hold_threshold_ms: defaults.hold_threshold_ms,
         prompts: defaults.prompts.clone(),
         keyboard_driving: defaults.keyboard_driving,
         vehicle_auto_center: defaults.vehicle_auto_center.clone(),
@@ -331,6 +416,42 @@ pub fn parse(text: &str) -> Result<Bindings> {
             b.aim_sensitivity = parsed;
             continue;
         }
+        if key.eq_ignore_ascii_case("AimAdsScale") {
+            b.aim_ads_scale = val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.2..=3.0).contains(v))
+                .with_context(|| format!("bindings.ini line {line_no}: invalid AimAdsScale"))?;
+            continue;
+        }
+        if key.eq_ignore_ascii_case("VehicleSensScale") {
+            b.vehicle_sens_scale = val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.2..=3.0).contains(v))
+                .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleSensScale"))?;
+            continue;
+        }
+        if key.eq_ignore_ascii_case("FirstPersonSensScale") {
+            b.first_person_sens_scale = val
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.2..=3.0).contains(v))
+                .with_context(|| format!("bindings.ini line {line_no}: invalid FirstPersonSensScale"))?;
+            continue;
+        }
+        if key.eq_ignore_ascii_case("AimMode") {
+            b.aim_mode = normalize_hold_toggle(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid AimMode"))?
+                .to_owned();
+            continue;
+        }
+        if key.eq_ignore_ascii_case("CrouchMode") {
+            b.crouch_mode = normalize_hold_toggle(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid CrouchMode"))?
+                .to_owned();
+            continue;
+        }
         if key.eq_ignore_ascii_case("NativeAim") {
             b.native_aim = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid NativeAim"))?;
@@ -344,6 +465,40 @@ pub fn parse(text: &str) -> Result<Bindings> {
         if key.eq_ignore_ascii_case("MenuMouse") {
             b.menu_mouse = parse_flag(val)
                 .with_context(|| format!("bindings.ini line {line_no}: invalid MenuMouse"))?;
+            continue;
+        }
+        if key.eq_ignore_ascii_case("WasdMenuNav") || key.eq_ignore_ascii_case("wasd_menu_nav") {
+            b.wasd_menu_nav = parse_flag(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid WasdMenuNav"))?;
+            continue;
+        }
+        if key.eq_ignore_ascii_case("VehicleShiftConfirm")
+            || key.eq_ignore_ascii_case("vehicle_shift_confirm")
+        {
+            b.vehicle_shift_confirm = normalize_vehicle_shift_confirm(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleShiftConfirm"))?
+                .to_owned();
+            continue;
+        }
+        if key.eq_ignore_ascii_case("MenuSideButtons")
+            || key.eq_ignore_ascii_case("menu_side_buttons")
+        {
+            b.menu_side_buttons = normalize_menu_side_buttons(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid MenuSideButtons"))?
+                .to_owned();
+            continue;
+        }
+        if key.eq_ignore_ascii_case("ShowAltPrompt") || key.eq_ignore_ascii_case("show_alt_prompt") {
+            b.show_alt_prompt = parse_flag(val)
+                .with_context(|| format!("bindings.ini line {line_no}: invalid ShowAltPrompt"))?;
+            continue;
+        }
+        if key.eq_ignore_ascii_case("HoldThresholdMs") || key.eq_ignore_ascii_case("hold_threshold_ms") {
+            b.hold_threshold_ms = val
+                .parse::<u32>()
+                .ok()
+                .filter(|ms| (150..=700).contains(ms))
+                .with_context(|| format!("bindings.ini line {line_no}: invalid HoldThresholdMs"))?;
             continue;
         }
         if key.eq_ignore_ascii_case("Prompts") {
@@ -420,12 +575,28 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
         b.aim_sensitivity.is_finite() && (0.00005..=0.05).contains(&b.aim_sensitivity),
         "1:1 Aim sensitivity must be between 0.00005 and 0.05"
     );
+    b.aim_ads_scale = if b.aim_ads_scale.is_finite() { b.aim_ads_scale.clamp(0.2, 3.0) } else { 1.0 };
+    b.vehicle_sens_scale = if b.vehicle_sens_scale.is_finite() { b.vehicle_sens_scale.clamp(0.2, 3.0) } else { 1.0 };
+    b.first_person_sens_scale = if b.first_person_sens_scale.is_finite() { b.first_person_sens_scale.clamp(0.2, 3.0) } else { 1.0 };
+    b.aim_mode = normalize_hold_toggle(&b.aim_mode)
+        .context("Aim mode must be hold or toggle")?
+        .to_owned();
+    b.crouch_mode = normalize_hold_toggle(&b.crouch_mode)
+        .context("Crouch mode must be hold or toggle")?
+        .to_owned();
     b.sprint_mode = normalize_sprint_mode(&b.sprint_mode)
         .context("Sprint mode must be click, hold, tap, or holda")?
         .to_owned();
     b.prompts = normalize_prompts(&b.prompts)
         .context("Prompts must be auto, keys, xbox, or playstation")?
         .to_owned();
+    b.vehicle_shift_confirm = normalize_vehicle_shift_confirm(&b.vehicle_shift_confirm)
+        .context("VehicleShiftConfirm must be auto, on, or off")?
+        .to_owned();
+    b.menu_side_buttons = normalize_menu_side_buttons(&b.menu_side_buttons)
+        .context("MenuSideButtons must be confirm, tabs, or bindings")?
+        .to_owned();
+    b.hold_threshold_ms = b.hold_threshold_ms.clamp(150, 700);
     b.vehicle_auto_center = normalize_auto_center(&b.vehicle_auto_center)
         .context("Vehicle auto-center must be auto, off, or on")?
         .to_owned();
@@ -467,8 +638,18 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str(&format!("Sensitivity = {}\n", b.sensitivity));
     out.push_str(&format!("NativeAim = {}\n", u8::from(b.native_aim)));
     out.push_str(&format!("AimSensitivity = {}\n", b.aim_sensitivity));
+    out.push_str(&format!("AimAdsScale = {}\n", b.aim_ads_scale));
+    out.push_str(&format!("VehicleSensScale = {}\n", b.vehicle_sens_scale));
+    out.push_str(&format!("FirstPersonSensScale = {}\n", b.first_person_sens_scale));
+    out.push_str(&format!("AimMode = {}\n", b.aim_mode));
+    out.push_str(&format!("CrouchMode = {}\n", b.crouch_mode));
     out.push_str(&format!("InvertY = {}\n", u8::from(b.invert_y)));
     out.push_str(&format!("MenuMouse = {}\n", u8::from(b.menu_mouse)));
+    out.push_str(&format!("WasdMenuNav = {}\n", u8::from(b.wasd_menu_nav)));
+    out.push_str(&format!("VehicleShiftConfirm = {}\n", b.vehicle_shift_confirm));
+    out.push_str(&format!("MenuSideButtons = {}\n", b.menu_side_buttons));
+    out.push_str(&format!("ShowAltPrompt = {}\n", u8::from(b.show_alt_prompt)));
+    out.push_str(&format!("HoldThresholdMs = {}\n", b.hold_threshold_ms));
     out.push_str(&format!("Prompts = {}\n", b.prompts));
     out.push_str(&format!("KeyboardDriving = {}\n", u8::from(b.keyboard_driving)));
     out.push_str(&format!("VehicleAutoCenter = {}\n", b.vehicle_auto_center));
@@ -491,6 +672,12 @@ pub fn format_ini(b: &Bindings) -> String {
         "SwitchShoulder",
         "Dive",
         "VehicleAim",
+        "Reload",
+        "MeleeAttack",
+        "VehicleDuck",
+        "VehicleHorn",
+        "ConvertibleRoof",
+        "VehicleMenu",
         "Handbrake",
         "AircraftYawLeft",
         "AircraftYawRight",
@@ -588,6 +775,10 @@ mod tests {
         assert!(parsed.native_actions);
         assert!(parsed.keyboard_driving);
         assert_eq!(parsed.keys["Headlights"], vec!["H"]);
+        assert_eq!(parsed.keys["Reload"], vec!["R"]);
+        assert_eq!(parsed.aim_ads_scale, 1.0);
+        assert_eq!(parsed.aim_mode, "hold");
+        assert_eq!(parsed.crouch_mode, "hold");
         assert_eq!(parsed.keys["Focus"], vec!["CapsLock", "Mouse4"]);
     }
 

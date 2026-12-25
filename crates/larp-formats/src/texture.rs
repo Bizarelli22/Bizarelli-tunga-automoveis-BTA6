@@ -936,7 +936,7 @@ impl Layout {
             }
         };
 
-        // Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/larp#3635`).
+        // Multi-threaded row-band detile for large (>= 16 MiB) mips (`upstream PR #3635`).
         const PARALLEL_MIN_BYTES: usize = 16 << 20;
         let units = depth as usize * tile_rows;
         let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;

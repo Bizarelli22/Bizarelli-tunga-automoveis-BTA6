@@ -3192,7 +3192,7 @@ static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD's (`VendorId == 0x1002`):
-/// the AMD-only forms below are on then. From larpcity/larp's AMD builds.
+/// the AMD-only forms below are on then. From upstream/larp's AMD builds.
 pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
     super::key::settings_changed();
@@ -3340,7 +3340,7 @@ thread_local! {
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
-/// stages of a graphics pipeline (`super::shader::USER_ZERO`, LarpCity #2811); compute programs
+/// stages of a graphics pipeline (`super::shader::USER_ZERO`, upstream #2811); compute programs
 /// and other GPUs read their rows as before.
 fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
@@ -4910,7 +4910,7 @@ impl<'a> Lower<'a> {
     /// lane whose number differs in one bit, step by step; two host waves of 32 then exchange
     /// their halves' sums for the last addition. The high half of the result is lane 0's,
     /// which no `v_add_f16` writes.
-    /// Masked wave64 port from LarpCity #5857 and #5459 via lucasreis1, vodka-rdna #51.
+    /// Masked wave64 port from upstream #5857 and #5459 via lucasreis1, vodka-rdna #51.
     /// On a host wave of 64 lanes where not every lane runs, the lanes that are elsewhere
     /// count as the console's do (it masks them to +0): a partner's partial sum is read from
     /// the first lane there is of the partner's run of lanes, and is +0 without one. Two host
@@ -5209,7 +5209,7 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
-        // LarpCity #6131. When lanes leave a loop independently, the two halves can
+        // upstream #6131. When lanes leave a loop independently, the two halves can
         // wait for each other forever, including at an exchange in the loop test itself.
         let loop_barriers = self.halves.is_some()
             && !self.meets.is_empty()
@@ -6943,7 +6943,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
-    /// to nearest (ported from `larpcity/larp` #3251).
+    /// to nearest (ported from `upstream/larp` #3251).
     fn rcp_rounded(&mut self, a: V, r: V) -> V {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -14199,7 +14199,7 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // Correct 1-ULP host reciprocal error where a whole-number rounding reads
-                // it soon after (ported from `larpcity/larp` #3251; fixes 4x4 SSR squares).
+                // it soon after (ported from `upstream/larp` #3251; fixes 4x4 SSR squares).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
@@ -19453,7 +19453,7 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
     }
 }
 
-/// The largest exponent field [`Lower::rcp_rounded`] corrects (`larpcity/larp` #3251).
+/// The largest exponent field [`Lower::rcp_rounded`] corrects (`upstream/larp` #3251).
 const RCP_EXP_MAX: u32 = 251;
 
 /// Roundings to a whole number: a reciprocal they read soon after is corrected

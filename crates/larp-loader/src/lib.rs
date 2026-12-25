@@ -22,11 +22,13 @@
 //!    on, pass every thread start and end on to the attached images.
 
 pub mod callhook;
+pub mod ccd_pair_lookup;
 mod console_insn;
 mod crash;
 mod detour;
 pub mod ps5_rumble;
 pub mod range_allocator;
+pub mod spin_fixes;
 pub mod vehicle_notch;
 mod hooks;
 pub mod prepare;
@@ -46,7 +48,9 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 pub use after::call_after;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{
+    DetourError, absolute_jump, call_site, call_stub, detour, jump_stub, near_data, patch, replace, restore_bytes,
+};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

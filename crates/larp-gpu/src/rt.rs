@@ -257,6 +257,15 @@ fn ready() -> Option<&'static Ready> {
 /// over unbuilt structures ([`drop_unbuilt`]) does not cover it: it is the first tracing
 /// frames meeting the world's loading, not what is traced. Held back, 8 of 8 boots kept the
 /// device, and the lighting was the same once they ran.
+static HOLD_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the initial post-load `LARP_RT_HOLD_FRAMES` window is currently holding
+/// ray-tracing dispatches back (1 relaxed atomic load). Used by `planes::loading_present`
+/// to keep the loading veil up over the brief ~1–2 s RT settling window on AMD.
+pub(crate) fn hold_active() -> bool {
+    HOLD_ACTIVE.load(Ordering::Relaxed)
+}
+
 fn held() -> bool {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
@@ -272,6 +281,7 @@ fn held() -> bool {
         n
     });
     if frames == 0 {
+        HOLD_ACTIVE.store(false, Ordering::Relaxed);
         return false;
     }
     static START: AtomicU64 = AtomicU64::new(0);
@@ -284,7 +294,9 @@ fn held() -> bool {
     if rearm(now, last, builds.wrapping_sub(last_builds)) {
         START.store(now, Ordering::Relaxed);
     }
-    now < START.load(Ordering::Relaxed).saturating_add(frames)
+    let active = now < START.load(Ordering::Relaxed).saturating_add(frames);
+    HOLD_ACTIVE.store(active, Ordering::Relaxed);
+    active
 }
 
 /// Whether [`held`] starts holding back again at frame `now`, the last dispatch that traced

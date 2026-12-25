@@ -366,3 +366,89 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
 }
+
+/// 14-byte position-independent absolute jump: `jmp qword ptr [rip+0]; <addr>`.
+pub const fn absolute_jump(target: usize) -> [u8; 14] {
+    let b = (target as u64).to_le_bytes();
+    [
+        0xFF, 0x25, 0, 0, 0, 0,
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]
+}
+
+/// Places `stub` (up to one page, position-independent x86-64 code that jumps
+/// back to verified continuations/epilogues) in an executable page within
+/// 32-bit `jmp` reach of `target`, and overwrites `old` (`>= 5` bytes, whole
+/// instructions) with `E9 rel32` + `0x90` padding. On any error, `target` is
+/// untouched.
+///
+/// # Safety
+/// `target` is mapped idle code whose exact bytes are `old`; no branch enters
+/// mid-sequence; `stub` preserves all live registers/stack invariants expected
+/// by its jump targets.
+pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+    if !(5..=PAGE).contains(&old.len()) {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() || stub.len() > PAGE {
+        return Err(DetourError::Length(stub.len()));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let reserve = stub.len().next_multiple_of(16);
+    let at = {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + reserve <= PAGE;
+        let index = match pages.iter().position(serves) {
+            Some(index) => index,
+            None => {
+                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+                pages.push((page as usize, 0));
+                pages.len() - 1
+            }
+        };
+        let (page, used) = pages[index];
+        // SAFETY: our executable page, writable briefly before restoring RX.
+        unsafe {
+            let mut was = 0u32;
+            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+                return Err(DetourError::Protect(page));
+            }
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
+            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+        }
+        pages[index].1 = used + reserve;
+        page + used
+    };
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0x90u8; old.len()];
+    new[0] = 0xE9;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: verified above, idle code by contract.
+    unsafe { patch(target, old, &new) }
+}
+
+/// Restores `original` bytes over a previously patched site at `target` (used
+/// for atomic rollback when a multi-site patch fails partway through).
+///
+/// # Safety
+/// `target` is mapped idle code of at least `original.len()` bytes.
+pub unsafe fn restore_bytes(target: usize, original: &[u8]) -> Result<(), DetourError> {
+    if original.is_empty() {
+        return Err(DetourError::Length(0));
+    }
+    // SAFETY: mapped idle code by contract.
+    unsafe {
+        let mut before = 0u32;
+        if VirtualProtect(target as *const _, original.len(), PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+            return Err(DetourError::Protect(target));
+        }
+        std::ptr::copy_nonoverlapping(original.as_ptr(), target as *mut u8, original.len());
+        VirtualProtect(target as *const _, original.len(), before, &mut before);
+        FlushInstructionCache(GetCurrentProcess(), target as *const _, original.len());
+    }
+    Ok(())
+}

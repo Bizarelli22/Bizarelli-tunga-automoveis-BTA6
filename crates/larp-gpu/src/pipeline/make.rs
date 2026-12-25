@@ -1605,24 +1605,33 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
+/// The progress panel: unified BTA6 Neon header, count, percentage, and bar.
 fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
+    const COLUMNS: u16 = 52;
+    let pct = if of == 0 { 100 } else { ((made * 100) / of).min(100) };
+    let pct_text = format!("{pct}%");
     let count = format!("{made} / {of}");
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
     Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
-                band: Band::Plain,
+                band: Band::Title,
                 spans: vec![
-                    Span { column: 0, text: "BTA6 · Compiling pipelines".into(), tone: Tone::Heading },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
+                    Span { column: 0, text: "BTA6 · SHADER PIPELINES".into(), tone: Tone::Value },
+                    Span { column: COLUMNS.saturating_sub(pct_text.len() as u16), text: pct_text, tone: Tone::Heading },
                 ],
             },
             Row {
-                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
+                band: Band::Plain,
+                spans: vec![
+                    Span { column: 0, text: "Compiling host pipelines".into(), tone: Tone::Dim },
+                    Span { column: COLUMNS.saturating_sub(count.len() as u16), text: count, tone: Tone::Value },
+                ],
+            },
+            Row {
+                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 5 },
                 spans: Vec::new(),
             },
         ],
@@ -1798,7 +1807,7 @@ impl Queue {
 
     /// The first queued graphics pipeline in `lane` none of whose shaders
     /// another worker is compiling for the first time, within [`GRAPHICS_SCAN`]
-    /// of the front; else the front one (larpcity/larp#4434: -14% cold CPU).
+    /// of the front; else the front one (upstream PR #4434: -14% cold CPU).
     fn pop_from_graphics(
         lane: &mut VecDeque<Arc<Pending>>,
         compiling: &[(usize, usize)],
@@ -1855,7 +1864,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = larp_core::logical_cpus();
         let default = (logical / 6).clamp(1, 3);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
@@ -1867,10 +1876,48 @@ fn in_world_worker_cap() -> usize {
     })
 }
 
+/// Wakes all sleeping pipeline workers (e.g. when entering a save-loading gap so
+/// `loading_worker_cap()` engages immediately without waiting for the next push).
+pub(crate) fn wake_workers() {
+    let _guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    AVAILABLE.notify_all();
+}
+
+/// How many pipeline workers may run concurrently during a low-draw save-loading
+/// screen (after the startup menu hold ended, before 3D world draws begin):
+/// `(logical / 2).clamp(2, 6)` gated by RAM headroom (`>= 3 GiB` free),
+/// opt-out via `LARP_LOADING_PIPELINE_BOOST=0`.
+fn loading_worker_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let base = in_world_worker_cap();
+        let enabled = !matches!(
+            std::env::var("LARP_LOADING_PIPELINE_BOOST").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        );
+        if !enabled {
+            return base;
+        }
+        let logical = larp_core::logical_cpus();
+        let cap = (logical / 2).clamp(2, 6).max(base);
+        tracing::info!(
+            loading_cap = cap,
+            in_world_cap = base,
+            logical,
+            "host pipeline workers: save-loading concurrency boost (LARP_LOADING_PIPELINE_BOOST)"
+        );
+        cap
+    })
+}
+
+fn has_loading_ram_headroom() -> bool {
+    memory_status().is_none_or(|m| (m.ull_avail_phys >> 30) >= 3)
+}
+
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = larp_core::logical_cpus();
         (logical / 3).clamp(2, 3).max(in_world_worker_cap())
     })
 }
@@ -1884,16 +1931,23 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
+    let loading_cap = loading_worker_cap();
     let req_cap = in_world_requested_cap();
     loop {
         if leaves(worker, steady, holding_input()) {
             queue.done(worker);
             return None;
         }
-        // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
-        // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
-        // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
-        let popped = if bulk_building() || worker < cap {
+        let active_cap = if crate::planes::in_loading_screen() && has_loading_ram_headroom() {
+            loading_cap
+        } else {
+            cap
+        };
+        // During gameplay (!bulk_building()), cap background QUEUED workers to
+        // `in_world_worker_cap()` (2 on 6C/12T), raise to `loading_worker_cap()`
+        // during save-loading screens, and let up to `req_cap` drain on-screen
+        // REQUESTED pipelines quickly.
+        let popped = if bulk_building() || worker < active_cap {
             queue.pop(worker)
         } else if worker < req_cap {
             queue.pop_requested(worker)
@@ -1974,7 +2028,7 @@ impl Drop for Traced<'_> {
 
 /// Whether the program `hash` (a [`Shader`]'s, its first 16 hex digits) is the breakable-glass
 /// alpha prepass on an AMD card that leaves it out: `amdxc64` crashes compiling it on RX 9000
-/// (from larpcity/larp) and on RDNA 2 / RX 6000 (issues #41, #47), so it is left out there and
+/// (from upstream/larp) and on RDNA 2 / RX 6000 (issues #41, #47), so it is left out there and
 /// on AMD cards not known to compile it.
 /// RX 7000 / RDNA 3 cards ([`GLASS_SAFE`]) make it: an RX 7900 XTX compiled and ran it,
 /// and without it car glass drew black or flickered (issues #23, #24, #25).
@@ -2034,7 +2088,7 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 
 /// Startup menu-hold burst worker count: up to 100% of logical processors
 /// (capped at 24 and by RAM) while the title waits at its menu; extra workers
-/// past `steady` exit once the hold ends (`larpcity/larp`).
+/// past `steady` exit once the hold ends (`upstream/larp`).
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
@@ -2043,7 +2097,7 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
 fn worker_count() -> (usize, usize) {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = larp_core::logical_cpus();
     let ram_gib = total_ram_gib();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
         .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))

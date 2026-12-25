@@ -70,7 +70,7 @@ const SPARE_IDLE_MS: u64 = 5_000;
 const SPARE_IDLE_OVER_MS: u64 = 1_000;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
-/// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
+/// fixed-heap sizing of Upstream PR #5692 (commit `15e0c686`), without the
 /// PR's chunk moves. Its chunks are the ray tracing structures' single
 /// tiles (`crate::rt` `BLOCK_CHUNK`, 64 KiB) and the positions' pool's
 /// 1 MiB (`crate::rt` `POOL_CHUNK`), let go in no order and never moved, so
@@ -108,7 +108,7 @@ pub(crate) enum Kind {
     Shared = 3,
     /// The card's memory for [`Tiles`] of chunks that never move: ray
     /// tracing's structures and positions' pool (`crate::sparse`), in heaps
-    /// of [`FIXED_TILE_HEAP`] apart from the buffers a frame makes (LarpCity
+    /// of [`FIXED_TILE_HEAP`] apart from the buffers a frame makes (upstream
     /// #5692). Chosen by [`tiles`] only; callers ask for [`Kind::Card`].
     CardTilesFixed = 4,
     /// The card's memory for [`Tiles`] of long-lived streamed geometry chunks
@@ -124,19 +124,19 @@ const KINDS: usize = 6;
 /// heap goes back only when every piece of it is free, and the buffers a
 /// frame makes come and go a few megabytes at a time: half the size lets a
 /// heap empty sooner, and the spare kept empty is half as large.
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 const SMALL_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 fn heap_size_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
 }
 
 /// The heaps' size for the run, by the adapter's memory at the first heap.
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 fn heap_size() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     if let Some(&size) = SIZE.get() {
@@ -236,8 +236,8 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
 // Adapted from iPixzl/larp's upload burst handling. Keep VODKA's
 // five independent heap kinds, variable sizes and card pressure policy.
 static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
-const UPLOAD_LIMIT: usize = 8;
-const UPLOAD_IDLE_MS: u64 = 10_000;
+const UPLOAD_LIMIT: usize = 3;
+const UPLOAD_IDLE_MS: u64 = 4_000;
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn needs_room(pool: &Pool) -> bool {
@@ -268,7 +268,7 @@ fn request_growth(device: &ID3D12Device) {
 }
 
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bool {
-    pressure || (empty > 2 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS))
+    pressure || (empty > 1 && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS))
 }
 
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
@@ -582,9 +582,9 @@ mod tests {
 
     #[test]
     fn upload_bursts_hold_spares_only_while_useful() {
-        assert!(!trim_upload(3, Some(20), UPLOAD_IDLE_MS + 19, false));
-        assert!(trim_upload(3, Some(20), UPLOAD_IDLE_MS + 20, false));
-        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, false));
+        assert!(!trim_upload(2, Some(20), UPLOAD_IDLE_MS + 19, false));
+        assert!(trim_upload(2, Some(20), UPLOAD_IDLE_MS + 20, false));
+        assert!(!trim_upload(1, Some(20), UPLOAD_IDLE_MS + 20, false));
         assert!(trim_upload(1, Some(20), 20, true));
     }
 
@@ -607,7 +607,7 @@ mod tests {
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
         assert_eq!(heap_size_of(Kind::CardGeometryTiles), GEOM_TILE_HEAP);
         assert_eq!(heap_size_of(Kind::Card), heap_size());
-        // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
+        // (Upstream PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
         // several of the largest to a heap.
@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
-        // (LarpCity PR #5691.)
+        // (Upstream PR #5691.)
         assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
         assert_eq!(heap_size_for(12 << 30), HEAP);
         assert_eq!(heap_size_for(0), HEAP);

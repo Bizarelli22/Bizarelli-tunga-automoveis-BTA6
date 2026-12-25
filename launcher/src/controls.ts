@@ -315,11 +315,27 @@ export interface KeybindActionMeta {
   description: string
 }
 
+export type KeybindContext = 'all' | 'combat' | 'vehicles' | 'movement' | 'ui'
+
 export interface KeybindGroupMeta {
   title: string
+  context: Exclude<KeybindContext, 'all'>
   collapsible?: boolean
   actions: KeybindActionMeta[]
 }
+
+export const keybindContextTabs: { id: KeybindContext; label: string }[] = [
+  { id: 'all', label: 'Todos' },
+  { id: 'combat', label: 'A Pé & Combate' },
+  { id: 'vehicles', label: 'Veículos & Aeronaves' },
+  { id: 'movement', label: 'Movimento & Minigames' },
+  { id: 'ui', label: 'Menus & Câmera' },
+]
+
+export const holdToggleOptions: SegmentedOption[] = [
+  { value: 'hold', label: 'Hold' },
+  { value: 'toggle', label: 'Toggle' },
+]
 
 export const sprintModeOptions: SegmentedOption[] = [
   { value: 'tap', label: 'Tap A' },
@@ -341,21 +357,53 @@ export const autoCenterOptions: SegmentedOption[] = [
   { value: 'on', label: 'Stock' },
 ]
 
+export const vehicleShiftConfirmOptions: SegmentedOption[] = [
+  { value: 'auto', label: 'Auto (Parado / Celular)' },
+  { value: 'on', label: 'Sempre Confirmar' },
+  { value: 'off', label: 'Off (Só Enter)' },
+]
+
+export const menuSideButtonsOptions: SegmentedOption[] = [
+  { value: 'confirm', label: 'M4 Confirmar / M5 Voltar' },
+  { value: 'tabs', label: 'Abas (LB / RB)' },
+  { value: 'bindings', label: 'Seguir Binds' },
+]
+
+export const qolDriveStyleOptions: SegmentedOption[] = [
+  { value: 'normal', label: 'Normal' },
+  { value: 'fast', label: 'Rápido' },
+  { value: 'cautious', label: 'Cauteloso' },
+]
+
+export const qolTriggerOptions: SegmentedOption[] = [
+  { value: 'tap', label: 'Toque (Tap)' },
+  { value: 'hold', label: 'Segurar (Hold)' },
+  { value: 'double_tap', label: '2× Toque' },
+]
+
 export const keybindGroups: KeybindGroupMeta[] = [
   {
-    title: 'Native PC Actions',
+    title: 'Native PC Actions (Decoupled)',
+    context: 'combat',
     actions: [
-      { key: 'Headlights', label: 'Headlights', pad: 'Native', description: 'Toggles vehicle headlights without ducking (H by default).' },
+      { key: 'Reload', label: 'Reload Weapon', pad: 'Native', description: 'Dedicated native INPUT_RELOAD (R by default; fully decoupled from Melee when MeleeAttack is bound).' },
+      { key: 'MeleeAttack', label: 'Melee Attack (Decoupled)', pad: 'Native', description: 'Dedicated native melee strike separated from Reload (unbound by default; bind e.g. Mouse4/Z to decouple).' },
       { key: 'QuickThrow', label: 'Quick Throw / Detonate', pad: 'Native', description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
       { key: 'SwitchShoulder', label: 'Swap Camera Shoulder', pad: 'Native', description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
       { key: 'Dive', label: 'Dive Underwater', pad: 'Native', description: 'Dives underwater while swimming (Ctrl by default).' },
-      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
       { key: 'Focus', label: 'Focus / Special Ability', pad: 'LS+RS', description: 'Single-button Focus / Special trigger (CapsLock or Mouse4 by default).' },
     ],
   },
   {
     title: 'Vehicles & Aircraft',
+    context: 'vehicles',
     actions: [
+      { key: 'VehicleHorn', label: 'Horn (Buzina)', pad: 'Native', description: 'Dedicated car & bike horn (E by default; Ctrl also honks in 4-wheel cars).' },
+      { key: 'Headlights', label: 'Headlights (Faróis)', pad: 'Native', description: 'Toggles vehicle headlights without ducking (H by default).' },
+      { key: 'ConvertibleRoof', label: 'Convertible Roof / Sunroof (Teto)', pad: 'Native', description: 'Raises or lowers convertible roof / sunroof while stopped (T by default).' },
+      { key: 'VehicleMenu', label: 'Vehicle Menu (Portas / Capô / Mala)', pad: 'Native', description: 'Opens the native vehicle interaction menu (Z by default).' },
+      { key: 'VehicleDuck', label: 'Duck in Vehicle (Abaixar no Carro)', pad: 'Native', description: 'Dedicated native duck-in-vehicle action separated from Headlights (X by default).' },
+      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
       { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
       { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
       { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
@@ -363,6 +411,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
   },
   {
     title: 'Movement & Sprint',
+    context: 'movement',
     actions: [
       { key: 'MoveUp', label: 'Move Forward / Accelerate', pad: 'LS Up', description: 'Walk, run, or accelerate vehicles forward.' },
       { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: 'Walk backward or brake/reverse vehicles.' },
@@ -373,6 +422,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
   },
   {
     title: 'Combat & Actions',
+    context: 'combat',
     actions: [
       { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Primary trigger (shoot on foot, fire in vehicles).' },
       { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Left trigger (aim on foot, cinematic speed down).' },
@@ -388,6 +438,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
   },
   {
     title: 'Menus & D-Pad',
+    context: 'ui',
     actions: [
       { key: 'Menu', label: 'Pause Menu', pad: 'Menu', description: 'Opens the game pause menu and map.' },
       { key: 'View', label: 'Change Camera', pad: 'View', description: 'Cycles camera distance and first-person view.' },
@@ -398,14 +449,14 @@ export const keybindGroups: KeybindGroupMeta[] = [
     ],
   },
   {
-    title: 'Minigame Right-Stick Controls',
-    collapsible: true,
+    title: 'Analógico Direito / Minigames (I / J / K / L)',
+    context: 'movement',
     actions: [
-      { key: 'RightStickMouse', label: 'Hold for Mouse Right-Stick', pad: '360° RS', description: 'Hold Alt to steer the 360° Right Stick with mouse during hotwiring, lockpicking, or fishing (auto-activates in detected minigames).' },
-      { key: 'LookUp', label: 'Right Stick Up', pad: 'RS Up', description: 'Keyboard Right Stick up fallback (I by default).' },
-      { key: 'LookDown', label: 'Right Stick Down', pad: 'RS Down', description: 'Keyboard Right Stick down fallback (K by default).' },
-      { key: 'LookLeft', label: 'Right Stick Left', pad: 'RS Left', description: 'Keyboard Right Stick left fallback (J by default).' },
-      { key: 'LookRight', label: 'Right Stick Right', pad: 'RS Right', description: 'Keyboard Right Stick right fallback (L by default).' },
+      { key: 'RightStickMouse', label: 'Segurar Mouse -> Analógico Direito (360°)', pad: '360° RS', description: 'Segure Alt para mover o analógico direito 360° com o mouse ao destravar carros, abrir fechaduras ou pescar (ativa automático em minigames).' },
+      { key: 'LookUp', label: 'Analógico Direito Cima (I)', pad: 'RS Up', description: 'Direção cima do analógico direito no teclado — personalizável com tecla Primária + Alternativa (padrão I).' },
+      { key: 'LookDown', label: 'Analógico Direito Baixo (K)', pad: 'RS Down', description: 'Direção baixo do analógico direito no teclado — personalizável com tecla Primária + Alternativa (padrão K).' },
+      { key: 'LookLeft', label: 'Analógico Direito Esquerda (J)', pad: 'RS Left', description: 'Direção esquerda do analógico direito no teclado (destravar veículos/minigames) — personalizável com Primária + Alternativa (padrão J).' },
+      { key: 'LookRight', label: 'Analógico Direito Direita (L)', pad: 'RS Right', description: 'Direção direita do analógico direito no teclado (destravar veículos/minigames) — personalizável com Primária + Alternativa (padrão L).' },
     ],
   },
 ]
@@ -456,6 +507,7 @@ export const upscalingTabFields: string[] = [
   'useMfgUnlocker',
   'reflex',
   'anti_lag',
+  'frame_pacing',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
@@ -496,6 +548,7 @@ export const friendlyDescriptions: Record<string, string> = {
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   anti_lag: 'AMD Anti-Lag 2: reduces input latency on Radeon cards (Adrenalin 24.x or newer). On by default.',
+  frame_pacing: 'Smooth adaptive frame pacing: eliminates abrupt frametime jumps in dense city areas without lowering the peak FPS cap. On by default.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
   depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
@@ -567,6 +620,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'boost', label: 'Boost' },
   ],
   anti_lag: [
+    { value: 'default', label: 'Auto' },
+    { value: 'off', label: 'Off' },
+    { value: 'on', label: 'On' },
+  ],
+  frame_pacing: [
     { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
     { value: 'on', label: 'On' },

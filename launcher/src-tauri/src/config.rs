@@ -70,6 +70,8 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    pub auto_optimize_on_play: bool,
+    pub close_on_play: Vec<String>,
 }
 
 impl Default for LaunchOptions {
@@ -105,6 +107,8 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
+            auto_optimize_on_play: true,
+            close_on_play: Vec::new(),
         }
     }
 }

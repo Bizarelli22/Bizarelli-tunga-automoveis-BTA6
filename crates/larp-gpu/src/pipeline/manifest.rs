@@ -4,7 +4,7 @@
 //! (`super::make`, `Pending::make`) without translating its shaders or
 //! describing its host pipeline (`HostPipeline::new`) to learn that name.
 //!
-//! Ported from LarpCity (`gamingwithhomie69/larpcity` `pipeline/manifest.rs`,
+//! Ported from upstream (`gamingwithhomie69/upstream` `pipeline/manifest.rs`,
 //! GPL-3.0-or-later) and adapted to VODKA's shader-cache identity and runtime
 //! switches.
 //!

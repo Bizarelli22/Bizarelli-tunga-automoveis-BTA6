@@ -121,7 +121,7 @@ pub(crate) struct Figures {
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
-    /// (LarpCity PR #5691.)
+    /// (Upstream PR #5691.)
     pub(crate) fn target(&self) -> u64 {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
@@ -139,7 +139,7 @@ impl Figures {
 /// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
 /// 5226 MB that never moved, with streamed textures thinned for want of
 /// room.)
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
@@ -180,7 +180,10 @@ fn auto_card_headroom_enabled() -> bool {
 
 /// Computes a safe effective budget from the OS-reported DXGI budget `system`
 /// when no explicit `--card-budget` was provided (DXVK-inspired safety reserve):
-/// - <= 8.5 GiB (6–8 GB cards): reserve `max(15%, 768 MiB)` (clamped >= 4 GiB if system >= 4 GiB)
+/// - <= 8.5 GiB (6–8 GB cards, where DXGI already reserves ~1–1.5 GiB for WDDM):
+///   reserve `max(10%, 640 MiB)` (clamped >= 4 GiB if system >= 4 GiB) so the card
+///   retains full texture sharpness instead of staying locked in streaming pressure
+///   level 2 while still protected by WDDM drain recovery.
 /// - 8.5..=13 GiB (10–12 GB cards): reserve `512 MiB`
 /// - > 13 GiB (16–24+ GB cards): reserve `256 MiB`
 fn auto_effective_budget(system: u64) -> u64 {
@@ -190,8 +193,8 @@ fn auto_effective_budget(system: u64) -> u64 {
         return system;
     }
     if system <= (85 * GIB) / 10 {
-        let by_pct = (system / 100) * 85;
-        let by_fixed = system.saturating_sub(768 * MIB);
+        let by_pct = (system / 100) * 90;
+        let by_fixed = system.saturating_sub(640 * MIB);
         let floor = system.min(4096 * MIB);
         by_pct.min(by_fixed).max(floor)
     } else if system <= 13 * GIB {
@@ -330,7 +333,7 @@ pub fn texture_drop() -> u32 {
 /// ([`Pressure`]). Called at every band the title chooses; the pressure is
 /// stepped by the frame ([`pressure_tick`]), not here: the title chooses
 /// bands only when it looks at a texture again, which may be seldom.
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
     BAND_CALLS.fetch_add(1, Relaxed);
     texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
@@ -350,7 +353,7 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// | 2     | 1               | 1      | 0             |
 /// | 3     | 2               | 1      | 1             |
 /// | 4     | 2               | 2      | 2             |
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     let far = band <= 1;
     match level {
@@ -381,7 +384,7 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// asked for doubling each time a lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
@@ -395,7 +398,7 @@ pub(crate) struct Pressure {
 }
 
 /// One frame's figures for [`Pressure::step`].
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Sample {
     /// Hand-outs refused at the pool's budget or for room since the last step.
@@ -411,9 +414,9 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
-const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 300;
-const MOST_BOUNCES: u32 = 3;
+const LOWER_FRAMES: u32 = 150;
+const BOUNCE_FRAMES: u32 = 180;
+const MOST_BOUNCES: u32 = 1;
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -477,7 +480,7 @@ static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
-/// (LarpCity PR #5691: compaction cadence hook.)
+/// (Upstream PR #5691: compaction cadence hook.)
 pub(crate) fn pressure_tick(frame: u64) {
     let last = PRESSURE_FRAME.load(Relaxed);
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
@@ -524,7 +527,7 @@ pub(crate) fn pressure_tick(frame: u64) {
 /// Free space in the texture heaps the pool's next textures are placed in,
 /// less one heap (the allocator keeps one empty): room under the card's
 /// target for the elastic budget (`crate::pager`).
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 fn texture_heap_room() -> u64 {
     crate::texheap::bytes().map_or(0, |[heaps, taken]| {
         heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
@@ -538,7 +541,7 @@ const SUMMARY_FRAMES: u64 = 900;
 /// budget and target, the streamed textures' heaps and what they hold, the
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
 /// figures a run on a small card is judged by.
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else { return };
@@ -584,7 +587,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
-/// (LarpCity PR #5691.)
+/// (Upstream PR #5691.)
 pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
 }
@@ -861,12 +864,12 @@ mod tests {
 
     #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
-        // (LarpCity PR #5691: the margin is a thirty-second now.)
+        // (Upstream PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
     }
 
-    // LarpCity PR #5691: the streaming pressure.
+    // Upstream PR #5691: the streaming pressure.
     const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
     const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
 
@@ -962,11 +965,12 @@ mod tests {
     #[test]
     fn auto_effective_budget_scales_safely_from_8gb_to_24gb_cards() {
         const MIB: u64 = 1 << 20;
-        // 8 GB card (DXGI reports ~6.5–7.1 GiB): lands safely around 5.4–6.0 GiB without manual flags.
+        // 8 GB card (DXGI reports ~6.5–7.1 GiB): reserves ~10% (~640–710 MiB) for WDDM
+        // headroom while avoiding permanent streaming pressure level 2 lock.
         let b8_low = auto_effective_budget(6500 * MIB);
-        assert!(b8_low >= 5400 * MIB && b8_low <= 5600 * MIB, "6500 MB -> {} MB", b8_low >> 20);
+        assert!(b8_low >= 5800 * MIB && b8_low <= 5900 * MIB, "6500 MB -> {} MB", b8_low >> 20);
         let b8_hi = auto_effective_budget(7100 * MIB);
-        assert!(b8_hi >= 5900 * MIB && b8_hi <= 6100 * MIB, "7100 MB -> {} MB", b8_hi >> 20);
+        assert!(b8_hi >= 6350 * MIB && b8_hi <= 6450 * MIB, "7100 MB -> {} MB", b8_hi >> 20);
         // 12 GB card (DXGI ~11 GiB): keeps 10.5 GiB (-512 MiB WDDM headroom).
         assert_eq!(auto_effective_budget(11 * GIB), 11 * GIB - 512 * MIB);
         // 16 GB & 24 GB enthusiast cards: keeps almost full budget (-256 MiB).

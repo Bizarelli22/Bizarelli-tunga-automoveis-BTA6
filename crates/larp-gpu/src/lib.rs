@@ -218,6 +218,7 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     #[cfg(not(feature = "diagnostics"))]
     let _ = (origin, map, pages);
 }
+pub use host::boost_process_scheduling;
 pub use watch::{
     ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
     title_memory_remapping,

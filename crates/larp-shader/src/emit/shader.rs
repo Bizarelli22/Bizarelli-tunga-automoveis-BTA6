@@ -282,7 +282,7 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of root constants at a row the code names, in pixel
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
-/// same rows read at an unknown row are always right. Ported from LarpCity #2811.
+/// same rows read at an unknown row are always right. Ported from upstream #2811.
 pub const USER_ZERO: u32 = 0x10a;
 /// `RootType::Other` code of a packed 32-bit user-data dword holding 2-bit
 /// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16

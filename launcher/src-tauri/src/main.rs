@@ -4,6 +4,7 @@ mod bindings;
 mod config;
 mod hardware;
 mod mods;
+mod optimizer;
 mod pcsetup;
 mod process;
 mod report;
@@ -46,6 +47,7 @@ struct Bootstrap {
     config_path: PathBuf,
     default_launch: LaunchOptions,
     definitions: Vec<settings::Definition>,
+    presets: Vec<settings::PresetInfo>,
     notice: Option<String>,
 }
 
@@ -62,6 +64,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
+        presets: settings::presets(),
         notice,
     }
 }
@@ -101,6 +104,19 @@ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values>
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+}
+
+#[tauri::command]
+fn apply_quality_preset(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    preset: String,
+) -> Reply<Values> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| {
+        let changes = settings::preset_changes(&preset)?;
+        settings::save(&dir, &changes)
+    }))
 }
 
 #[tauri::command]
@@ -346,6 +362,22 @@ fn toggle_mod(state: State<'_, Launcher>, config: Config, id: String) -> Reply<b
 }
 
 #[tauri::command]
+fn load_qol_config(state: State<'_, Launcher>, config: Config) -> mods::QolConfig {
+    let root = runtime_root(&state, &config);
+    mods::load_qol_config(&root)
+}
+
+#[tauri::command]
+fn save_qol_config(
+    state: State<'_, Launcher>,
+    config: Config,
+    qol: mods::QolConfig,
+) -> Reply<mods::QolConfig> {
+    let root = runtime_root(&state, &config);
+    reply(mods::save_qol_config(&root, qol))
+}
+
+#[tauri::command]
 fn open_mods_dir(state: State<'_, Launcher>, config: Config) -> Reply<String> {
     let root = runtime_root(&state, &config);
     reply(mods::ensure_mods_dir(&root).and_then(|dir| {
@@ -369,6 +401,45 @@ async fn zip_logs(state: State<'_, Launcher>, config: Config) -> Reply<String> {
         .await
         .map_err(|error| error.to_string())?;
     reply(result.map(|path| path.display().to_string()))
+}
+
+#[tauri::command]
+async fn scan_pc_optimizer() -> Reply<optimizer::OptimizePlan> {
+    async_runtime::spawn_blocking(optimizer::scan)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn apply_pc_optimizer(actions: Vec<optimizer::OptimizeAction>) -> Reply<optimizer::OptimizeOutcome> {
+    async_runtime::spawn_blocking(move || optimizer::apply(&actions))
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(reply)
+}
+
+#[tauri::command]
+fn restore_pc_optimizer() -> usize {
+    optimizer::restore_all()
+}
+
+#[tauri::command]
+async fn auto_optimize_for_play(close_images: Vec<String>) -> Reply<optimizer::OptimizeOutcome> {
+    async_runtime::spawn_blocking(move || optimizer::auto_optimize_for_play(&close_images))
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(reply)
+}
+
+#[tauri::command]
+async fn warm_cache_prefetch(state: State<'_, Launcher>, config: Config) -> Reply<optimizer::PrefetchReport> {
+    let root = runtime_root(&state, &config);
+    let exe = config.paths.larp_exe.clone();
+    let cache = config.paths.cache_dir.clone();
+    let sr = pcsetup::resolve_shader_replace_dir(&config, &root);
+    async_runtime::spawn_blocking(move || optimizer::warm_cache_prefetch(&exe, &cache, sr.as_deref()))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// The build's identity (`build.rs`), kept in the executable as
@@ -409,6 +480,7 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
+                let _ = optimizer::restore_all();
                 let _ = window.state::<Launcher>().runner.stop();
             }
         })
@@ -419,6 +491,7 @@ fn main() {
             save_config,
             load_settings,
             save_settings,
+            apply_quality_preset,
             load_bindings,
             save_bindings,
             reset_bindings,
@@ -431,6 +504,11 @@ fn main() {
             install_update,
             open_logs,
             zip_logs,
+            scan_pc_optimizer,
+            apply_pc_optimizer,
+            restore_pc_optimizer,
+            auto_optimize_for_play,
+            warm_cache_prefetch,
             open_link,
             pc_checks,
             pc_fix,
@@ -438,6 +516,8 @@ fn main() {
             import_saves,
             list_mods,
             toggle_mod,
+            load_qol_config,
+            save_qol_config,
             open_mods_dir,
         ])
         .run(tauri::generate_context!())

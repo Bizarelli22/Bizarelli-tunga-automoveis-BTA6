@@ -97,7 +97,7 @@ pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
 }
 
 /// Warns in the launcher console before Play / Prepare Shaders when foreign
-/// files (such as Victory/ReVictory or LarpCity shader packs) are mixed into
+/// files (such as Victory/ReVictory or upstream shader packs) are mixed into
 /// VODKA's `shader-replace/` folder.
 fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
@@ -617,7 +617,21 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping bta6.exe")?;
+                // Request a graceful WM_CLOSE first so bta6.exe flushes its
+                // shader manifest, logs, and DXGI swapchain cleanly before
+                // falling back to TerminateProcess after 3 seconds.
+                if crate::optimizer::graceful_close_pids(&[child.id()]) > 0 {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    while std::time::Instant::now() < deadline {
+                        if child.try_wait()?.is_some() {
+                            return Ok(());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+                if child.try_wait()?.is_none() {
+                    child.kill().context("Stopping bta6.exe")?;
+                }
             }
         }
         Ok(())
@@ -680,22 +694,26 @@ impl Runner {
             if safe_start {
                 output.note("Safe start: the last Play ended with a GPU device reset, so this start runs once with frame generation and Anti-Lag off. Your settings are unchanged: the next start after a clean exit uses them again.");
             }
+            let started_at = Instant::now();
             let result = runner.run(first, &config, &root, &recompile_marker, &mut output);
+            let elapsed = started_at.elapsed();
+            let cancelled = runner.active.lock().unwrap().cancelled;
             let mut safe_next = false;
-            if !runner.active.lock().unwrap().cancelled {
+            if kind == Kind::Play {
+                let (exit_ok, exit_code, had_panic) = match &result {
+                    Ok(report) => (report.exit.success(), report.exit.code(), report.panic.is_some()),
+                    Err(_) => (false, None, true),
+                };
+                if !cancelled && !had_panic && device_lost(exit_code) {
+                    safe_next = fs::write(&safe_marker, b"gpu device reset\n").is_ok();
+                } else if safe_start && should_clear_safe_start(exit_ok, exit_code, had_panic, cancelled, elapsed) {
+                    let _ = fs::remove_file(&safe_marker);
+                    output.note("Safe start: stable session finished without GPU reset; the next start uses your settings again");
+                }
+            } else if !cancelled {
                 if let Ok(report) = &result {
                     if kind == Kind::Shaders && report.exit.success() && recompile_marker.is_file() {
                         let _ = fs::remove_file(&recompile_marker);
-                    }
-                    if kind == Kind::Play {
-                        if report.exit.success() {
-                            if safe_start {
-                                let _ = fs::remove_file(&safe_marker);
-                                output.note("Safe start: clean exit; the next start uses your settings again");
-                            }
-                        } else if report.panic.is_none() && device_lost(report.exit.code()) {
-                            safe_next = fs::write(&safe_marker, b"gpu device reset\n").is_ok();
-                        }
                     }
                 }
             }
@@ -1071,6 +1089,32 @@ pub fn check_version_change(base: &Path, cache_dir: &Path, current_version: &str
             }
         }
     }
+}
+
+/// Minimum Play duration without a GPU device reset after which a user-stopped
+/// or window-closed session clears `safe-next-start` so the player is not stuck
+/// in safe start indefinitely (Wave 9A).
+const SAFE_START_STABLE_SECS: u64 = 60;
+
+/// Decides whether an active `safe-next-start` marker should be cleared after a
+/// Play session ends. Always keeps the marker on a new GPU device reset, clears
+/// immediately on exit code 0, and also clears when a session ran stably for at
+/// least `SAFE_START_STABLE_SECS` without a panic or device reset (e.g. closed
+/// via Stop button or window close).
+fn should_clear_safe_start(
+    exit_success: bool,
+    exit_code: Option<i32>,
+    had_panic: bool,
+    cancelled: bool,
+    elapsed: Duration,
+) -> bool {
+    if !cancelled && device_lost(exit_code) {
+        return false;
+    }
+    if exit_success {
+        return true;
+    }
+    !had_panic && elapsed >= Duration::from_secs(SAFE_START_STABLE_SECS)
 }
 
 /// DXGI_ERROR_DEVICE_REMOVED (0x887A0005), DEVICE_HUNG (0x887A0006) and
@@ -1572,5 +1616,15 @@ mod tests {
         assert!(check_version_change(&base, &cache, "1.3.5"));
         assert!(!cache.join("shaders").exists());
         assert!(base.join(UPDATE_RECOMPILE_MARKER).is_file());
+    }
+
+    #[test]
+    fn safe_start_clears_after_clean_or_stable_user_stop_but_not_on_tdr() {
+        assert!(should_clear_safe_start(true, Some(0), false, false, Duration::from_secs(5)));
+        assert!(should_clear_safe_start(false, Some(1), false, true, Duration::from_secs(90)));
+        assert!(should_clear_safe_start(false, Some(-1073741510), false, false, Duration::from_secs(300)));
+        assert!(!should_clear_safe_start(false, Some(1), false, false, Duration::from_secs(12)));
+        assert!(!should_clear_safe_start(false, Some(1), true, false, Duration::from_secs(300)));
+        assert!(!should_clear_safe_start(false, Some(0x887A_0006_u32 as i32), false, false, Duration::from_secs(7200)));
     }
 }

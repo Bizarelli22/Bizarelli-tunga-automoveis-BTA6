@@ -271,6 +271,17 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
+/// Whether AMD's FidelityFX frame-interpolation swapchain proxy is actually
+/// needed at swapchain creation time: only when Frame Generation is enabled
+/// (`ASKED > 0`) and the generator is Auto (`0`) or FSR (`2`). When FG is off
+/// (`0`), wrapping the DXGI swapchain in AMD's 3.1.7 proxy costs 1% low FPS,
+/// adds ~195 ms p99 display latency, and uses extra RAM/VRAM for no benefit
+/// (Wave 9C); if FG is later toggled live via F10, the manual FSR FG path
+/// (`NO_SWAPCHAIN_CONTEXT_NOTIFY`) drives it without requiring the proxy.
+pub(crate) fn amd_proxy_wanted_at_boot() -> bool {
+    ASKED.load(Relaxed) > 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 2)
+}
+
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
 /// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
@@ -2652,10 +2663,120 @@ mod pace_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
     }
 }
+/// High-resolution waitable timer for sub-millisecond frame generation pacing
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Win10 1803+ / Win11), paired with a
+/// bounded micro-spin tail (`<= 300 us`) so generated frames hit their target
+/// interval within ~50 us instead of Windows' 1-15 ms `Condvar::wait_timeout`
+/// tick jitter. Atomic opt-out: `LARP_FG_HIGHRES_PACER=0`.
+struct HighResPacerTimer {
+    handle: isize,
+}
+
+impl HighResPacerTimer {
+    fn new() -> Self {
+        if std::env::var("LARP_FG_HIGHRES_PACER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+        {
+            return Self { handle: 0 };
+        }
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateWaitableTimerExW(
+                lp_timer_attributes: *const std::ffi::c_void,
+                lp_timer_name: *const u16,
+                dw_flags: u32,
+                dw_desired_access: u32,
+            ) -> isize;
+        }
+        // SAFETY: plain Win32 timer creation with null security/name.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self { handle }
+    }
+
+    fn wait_until(&self, deadline: Instant) {
+        const SPIN_TAIL: Duration = Duration::from_micros(100);
+        if self.handle != 0 {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetWaitableTimerEx(
+                    h_timer: isize,
+                    lp_due_time: *const i64,
+                    l_period: i32,
+                    pfn_completion_routine: *const std::ffi::c_void,
+                    lp_arg_to_completion_routine: *const std::ffi::c_void,
+                    wake_context: *const std::ffi::c_void,
+                    tolerable_delay: u32,
+                ) -> i32;
+                fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+            }
+            let now = Instant::now();
+            if let Some(rem) = deadline.checked_duration_since(now)
+                && rem > SPIN_TAIL
+            {
+                let sleep_dur = rem - SPIN_TAIL;
+                // Negative relative due time in 100-nanosecond intervals.
+                let due_100ns = -((sleep_dur.as_nanos() / 100).max(1) as i64);
+                // SAFETY: `self.handle` is a valid waitable timer handle owned by this thread.
+                unsafe {
+                    if SetWaitableTimerEx(
+                        self.handle,
+                        &due_100ns,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    ) != 0
+                    {
+                        let _ = WaitForSingleObject(self.handle, 25);
+                    }
+                }
+            }
+        }
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for HighResPacerTimer {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CloseHandle(h_object: isize) -> i32;
+            }
+            // SAFETY: closing our owned timer handle once.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Computes the coarse `Condvar` wait before handing off to the high-resolution
+/// timer + spin tail (keeping wake-ups instant if a new title frame arrives early).
+#[inline]
+fn coarse_pacer_wait(remaining: Duration) -> Option<Duration> {
+    const FINE_WINDOW: Duration = Duration::from_millis(2);
+    remaining.checked_sub(FINE_WINDOW)
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    let timer = HighResPacerTimer::new();
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut()
@@ -2685,7 +2806,14 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let remaining = at - now;
+                    if let Some(coarse) = coarse_pacer_wait(remaining) {
+                        WAITING.wait_timeout(presenting, coarse).unwrap_or_else(|e| e.into_inner()).0
+                    } else {
+                        drop(presenting);
+                        timer.wait_until(at);
+                        held(&PRESENTING)
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -2753,6 +2881,16 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, COPY_SLOTS, CopySlot, camera_cut, copy_slot};
+
+    #[test]
+    fn highres_pacer_splits_coarse_and_fine_windows() {
+        assert_eq!(
+            super::coarse_pacer_wait(std::time::Duration::from_millis(16)),
+            Some(std::time::Duration::from_millis(14))
+        );
+        assert_eq!(super::coarse_pacer_wait(std::time::Duration::from_millis(2)), Some(std::time::Duration::ZERO));
+        assert_eq!(super::coarse_pacer_wait(std::time::Duration::from_micros(1900)), None);
+    }
 
     #[test]
     fn a_camera_jump_is_a_cut_and_a_step_is_not() {

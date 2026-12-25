@@ -332,7 +332,7 @@ fn mark_waiting(this: This) {
 }
 
 /// `LARP_SUBMIT_AHEAD` (`crate::submitahead`): detached title submission sent on the layer thread.
-/// Ported from LarpCity PR #5706 (GPL-3.0-or-later), adapted to VODKA's
+/// Ported from Upstream PR #5706 (GPL-3.0-or-later), adapted to VODKA's
 /// queue (`VecDeque<Held>` with the `WAITING_LEN` mirror).
 pub(crate) struct Ahead {
     queue: usize,

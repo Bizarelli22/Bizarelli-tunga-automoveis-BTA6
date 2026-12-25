@@ -194,7 +194,7 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-// Port of LarpCity d61fde2856d0 / Zelbrad VIda-LARP 6426a77.
+// Port of upstream d61fde2856d0 / Zelbrad VIda-LARP 6426a77.
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub(crate) fn even_pacing() -> bool {

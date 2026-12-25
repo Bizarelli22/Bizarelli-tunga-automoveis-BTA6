@@ -1540,28 +1540,38 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         && unsafe { list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
     if on_compute {
-        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
-        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-        let mut count = 0;
-        if !g.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: g.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
-            };
-            count += 1;
+        thread_local! {
+            static COMPUTE_SCRATCH: std::cell::RefCell<(Vec<Global>, Vec<Texture>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
-        if !t.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: t.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        // SAFETY: an open compute list; `g` and `t` outlive the call.
-        unsafe { list7.Barrier(&groups[..count]) };
+        COMPUTE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (ref mut g, ref mut t) = *scratch;
+            g.clear();
+            g.extend(globals.iter().map(sanitize_compute_global));
+            t.clear();
+            t.extend(textures.iter().map(sanitize_compute_texture));
+            let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+            let mut count = 0;
+            if !g.is_empty() {
+                groups[count] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: g.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
+                };
+                count += 1;
+            }
+            if !t.is_empty() {
+                groups[count] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: t.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
+                };
+                count += 1;
+            }
+            // SAFETY: an open compute list; `g` and `t` outlive the call.
+            unsafe { list7.Barrier(&groups[..count]) };
+        });
         return;
     }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];

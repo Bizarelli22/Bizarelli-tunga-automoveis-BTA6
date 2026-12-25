@@ -20,7 +20,7 @@ use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-use super::menumouse::UiMode;
+use super::menumouse::{MenuSideButtons, UiMode};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
     VIEW, X, Y,
@@ -38,8 +38,25 @@ static USER_UNLOCKED: AtomicBool = AtomicBool::new(false);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 /// Captures a Mouse1..Mouse5 click (VK 1, 2, 4, 5, 6) during `REBIND_CAPTURING`.
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
+/// Pending scroll notches and Mouse4/5 presses for navigating the F10 panel.
+static MENU_WHEEL_STEPS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MENU_MOUSE_ACTIONS: AtomicU32 = AtomicU32::new(0);
 /// Monotonic revision incremented on every live edit to `bindings.ini`.
 static CONFIG_REV: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn take_menu_wheel_step() -> i32 {
+    let cur = MENU_WHEEL_STEPS.load(Relaxed);
+    if cur == 0 {
+        return 0;
+    }
+    let step = cur.signum();
+    MENU_WHEEL_STEPS.fetch_sub(step, Relaxed);
+    step
+}
+
+pub(crate) fn take_menu_mouse_actions() -> u32 {
+    MENU_MOUSE_ACTIONS.swap(0, Acquire)
+}
 
 pub(crate) fn set_capturing_rebind(on: bool) {
     REBIND_CAPTURING.store(on, Release);
@@ -225,13 +242,49 @@ pub(crate) fn menu_open() -> bool {
 pub(crate) struct AimSettings {
     pub native: bool,
     pub sensitivity: Option<f32>,
+    pub ads_scale: f32,
+    pub vehicle_scale: f32,
+    pub first_person_scale: f32,
     pub invert_y: bool,
     pub menus: bool,
 }
 
 impl Default for AimSettings {
     fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true }
+        Self {
+            native: true,
+            sensitivity: None,
+            ads_scale: 1.0,
+            vehicle_scale: 1.0,
+            first_person_scale: 1.0,
+            invert_y: false,
+            menus: true,
+        }
+    }
+}
+
+/// Trigger behavior for PC aim / crouch controls (`AimMode` / `CrouchMode` in `bindings.ini`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HoldToggleMode {
+    #[default]
+    Hold,
+    Toggle,
+}
+
+impl HoldToggleMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Toggle => "toggle",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hold" | "0" | "off" => Some(Self::Hold),
+            "toggle" | "1" | "on" => Some(Self::Toggle),
+            _ => None,
+        }
     }
 }
 
@@ -286,16 +339,56 @@ impl Default for VehicleSettings {
     }
 }
 
+/// How `Shift` behaves inside land/water vehicles (`VehicleShiftConfirm` in `bindings.ini`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum VehicleShiftConfirm {
+    /// Release Shift -> A (Confirm) when cellphone/panel is open OR when not holding gas/brake.
+    #[default]
+    Auto,
+    /// Always allow Shift -> A (Confirm) inside vehicles (disables Shift lean).
+    On,
+    /// Legacy behavior: Shift only leans inside vehicles (must press Enter to confirm).
+    Off,
+}
+
+impl VehicleShiftConfirm {
+    pub(crate) const ALL: [Self; 3] = [Self::Auto, Self::On, Self::Off];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "smart" => Some(Self::Auto),
+            "1" | "on" | "true" | "yes" | "always" => Some(Self::On),
+            "0" | "off" | "false" | "no" | "never" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// Surgical native RAGE action bridge settings (`crate::native_actions`), from `bindings.ini`.
+/// Each key slot holds `[primary, alternate]` (`0` = unbound).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NativeActionSettings {
     pub enabled: bool,
     pub wheel_weapon_switch: bool,
-    pub headlights: u8,
-    pub quick_throw: u8,
-    pub switch_shoulder: u8,
-    pub dive: u8,
-    pub vehicle_aim: u8,
+    pub headlights: [u8; 2],
+    pub quick_throw: [u8; 2],
+    pub switch_shoulder: [u8; 2],
+    pub dive: [u8; 2],
+    pub vehicle_aim: [u8; 2],
+    pub reload: [u8; 2],
+    pub melee_attack: [u8; 2],
+    pub vehicle_duck: [u8; 2],
+    pub vehicle_horn: [u8; 2],
+    pub convertible_roof: [u8; 2],
+    pub vehicle_menu: [u8; 2],
 }
 
 impl Default for NativeActionSettings {
@@ -303,13 +396,49 @@ impl Default for NativeActionSettings {
         Self {
             enabled: true,
             wheel_weapon_switch: true,
-            headlights: b'H',
-            quick_throw: b'G',
-            switch_shoulder: b'X',
-            dive: 0x11, // Ctrl
-            vehicle_aim: 2, // Mouse2
+            headlights: [b'H', 0],
+            quick_throw: [b'G', 0],
+            switch_shoulder: [b'X', 0],
+            dive: [0x11, 0], // Ctrl
+            vehicle_aim: [2, 0], // Mouse2
+            reload: [b'R', 0],
+            melee_attack: [0, 0],
+            vehicle_duck: [b'X', 0],
+            vehicle_horn: [b'E', 0],
+            convertible_roof: [b'T', 0],
+            vehicle_menu: [b'Z', 0],
         }
     }
+}
+
+/// Curated 1-click PC control presets (Dota 2 / Steam Input style).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ControlPreset {
+    Bta6Pc,
+    GtaVPc,
+    FpsTactical,
+}
+
+impl ControlPreset {
+    pub(crate) const ALL: [Self; 3] = [Self::Bta6Pc, Self::GtaVPc, Self::FpsTactical];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Bta6Pc => "BTA6 PC Padrao",
+            Self::GtaVPc => "GTA V PC Classico",
+            Self::FpsTactical => "FPS Tatico",
+        }
+    }
+}
+
+/// Category used to filter controls cleanly in `F10 -> Controls` (Dota 2 style).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ControlCategory {
+    Combat,
+    Vehicles,
+    Movement,
+    Menus,
+    Minigames,
 }
 
 /// Metadata for each live-rebindable control shown in `F10 -> Controls`.
@@ -317,47 +446,54 @@ impl Default for NativeActionSettings {
 pub(crate) struct ControlMeta {
     pub key: &'static str,
     pub aliases: &'static [&'static str],
+    pub category: ControlCategory,
     pub label: &'static str,
     pub about: &'static str,
     pub default_text: &'static str,
 }
 
 pub(crate) const CONTROLS: &[ControlMeta] = &[
-    ControlMeta { key: "MoveUp", aliases: &[], label: "Move / Gas (LS Up)", about: "Move forward on foot, accelerate in vehicles when KeyboardDriving=1.", default_text: "W" },
-    ControlMeta { key: "MoveDown", aliases: &[], label: "Back / Brake (LS Down)", about: "Move backward on foot, brake/reverse in vehicles when KeyboardDriving=1.", default_text: "S" },
-    ControlMeta { key: "MoveLeft", aliases: &[], label: "Strafe / Steer Left", about: "Left stick left.", default_text: "A" },
-    ControlMeta { key: "MoveRight", aliases: &[], label: "Strafe / Steer Right", about: "Left stick right.", default_text: "D" },
-    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift, Enter.", default_text: "none" },
-    ControlMeta { key: "RT", aliases: &[], label: "Shoot / Right Trigger", about: "Right trigger (shoot on foot, throttle up in aircraft).", default_text: "Mouse1" },
-    ControlMeta { key: "LT", aliases: &[], label: "Aim / Left Trigger", about: "Left trigger (aim on foot, throttle down in aircraft).", default_text: "Mouse2" },
-    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run, swim faster, confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
-    ControlMeta { key: "B", aliases: &[], label: "Reload / Cancel (B)", about: "Xbox B button (reload, cancel/back).", default_text: "R, Backspace" },
-    ControlMeta { key: "X", aliases: &[], label: "Jump / Melee (X)", about: "Xbox X button (jump, climb, boat jump, Auto Drive, Camera 1/2/3 on Hold Down, drive-by weapon switch).", default_text: "Space, X" },
-    ControlMeta { key: "Y", aliases: &[], label: "Enter / Exit Vehicle (Y)", about: "Xbox Y button.", default_text: "F" },
-    ControlMeta { key: "LB", aliases: &[], label: "Weapon Wheel / Loadout (LB)", about: "Xbox Left Bumper.", default_text: "Tab" },
-    ControlMeta { key: "RB", aliases: &[], label: "Cover / Car Fire (RB)", about: "Xbox Right Bumper.", default_text: "Q, Mouse5" },
-    ControlMeta { key: "LS", aliases: &[], label: "Crouch / Horn (LS)", about: "Xbox Left Stick click (crouch on foot, horn in vehicles, gear in aircraft).", default_text: "Ctrl" },
-    ControlMeta { key: "RS", aliases: &[], label: "Look Behind (RS)", about: "Xbox Right Stick click.", default_text: "C, Mouse3" },
-    ControlMeta { key: "Focus", aliases: &[], label: "Focus / Special (LS+RS)", about: "1-button LS + RS press simultaneously.", default_text: "CapsLock, Mouse4" },
-    ControlMeta { key: "Menu", aliases: &[], label: "Pause / Menu (Start)", about: "Open pause menu.", default_text: "Esc" },
-    ControlMeta { key: "View", aliases: &[], label: "Camera / Map (View)", about: "Cycle camera distance or open map in aircraft.", default_text: "V" },
-    ControlMeta { key: "DpadUp", aliases: &[], label: "D-Pad Up (Phone)", about: "D-Pad Up / Cellphone.", default_text: "Up" },
-    ControlMeta { key: "DpadDown", aliases: &[], label: "D-Pad Down", about: "D-Pad Down / Quick Navigation.", default_text: "Down" },
-    ControlMeta { key: "DpadLeft", aliases: &[], label: "D-Pad Left", about: "D-Pad Left / Vehicle Menu.", default_text: "Left" },
-    ControlMeta { key: "DpadRight", aliases: &[], label: "D-Pad Right / Interact", about: "D-Pad Right / Context Interact / Partner Menu.", default_text: "E, Right" },
-    ControlMeta { key: "Handbrake", aliases: &[], label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).", default_text: "Space" },
-    ControlMeta { key: "AircraftYawLeft", aliases: &["aircraft_yaw_left", "YawLeft"], label: "Aircraft Yaw Left (X)", about: "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).", default_text: "Q" },
-    ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
-    ControlMeta { key: "Headlights", aliases: &["headlights"], label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
-    ControlMeta { key: "QuickThrow", aliases: &["quick_throw"], label: "Quick Throw / Detonate", about: "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).", default_text: "G" },
-    ControlMeta { key: "SwitchShoulder", aliases: &["switch_shoulder"], label: "Switch Shoulder (Aiming)", about: "Native PC camera shoulder swap while aiming on foot without jumping (requires NativeActions=1).", default_text: "X" },
-    ControlMeta { key: "Dive", aliases: &["dive"], label: "Swim Dive (Native)", about: "Native PC underwater dive key while swimming (requires NativeActions=1).", default_text: "Ctrl" },
-    ControlMeta { key: "VehicleAim", aliases: &["vehicle_aim"], label: "Vehicle Drive-By Aim", about: "Native PC car/boat drive-by aim without braking or opening Weapon Wheel (requires NativeActions=1).", default_text: "Mouse2" },
-    ControlMeta { key: "RightStickMouse", aliases: &["right_stick_mouse"], label: "Mouse -> Right Stick", about: "Hold under NativeAim=1 for a steady 360-degree Right Stick with mouse (hotwiring/lockpicking/fishing).", default_text: "Alt" },
-    ControlMeta { key: "LookUp", aliases: &[], label: "Right Stick Up (Minigame)", about: "Keyboard Right Stick up fallback (hotwiring/lockpicking; yields W/S back to Left Stick in vehicles).", default_text: "I" },
-    ControlMeta { key: "LookDown", aliases: &[], label: "Right Stick Down (Minigame)", about: "Keyboard Right Stick down fallback (hotwiring/lockpicking).", default_text: "K" },
-    ControlMeta { key: "LookLeft", aliases: &[], label: "Right Stick Left (Minigame)", about: "Keyboard Right Stick left fallback (hotwiring/lockpicking).", default_text: "J" },
-    ControlMeta { key: "LookRight", aliases: &[], label: "Right Stick Right (Minigame)", about: "Keyboard Right Stick right fallback (hotwiring/lockpicking).", default_text: "L" },
+    ControlMeta { key: "MoveUp", aliases: &[], category: ControlCategory::Movement, label: "Move / Gas (LS Up)", about: "Move forward on foot, accelerate in vehicles, or navigate up in menus/phone when WASD nav is on.", default_text: "W" },
+    ControlMeta { key: "MoveDown", aliases: &[], category: ControlCategory::Movement, label: "Back / Brake (LS Down)", about: "Move backward on foot, brake/reverse in vehicles, or navigate down in menus/phone.", default_text: "S" },
+    ControlMeta { key: "MoveLeft", aliases: &[], category: ControlCategory::Movement, label: "Strafe / Steer Left", about: "Left stick left, or navigate left in menus/phone.", default_text: "A" },
+    ControlMeta { key: "MoveRight", aliases: &[], category: ControlCategory::Movement, label: "Strafe / Steer Right", about: "Left stick right, or navigate right in menus/phone.", default_text: "D" },
+    ControlMeta { key: "Sprint", aliases: &[], category: ControlCategory::Movement, label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift, Enter.", default_text: "none" },
+    ControlMeta { key: "RT", aliases: &[], category: ControlCategory::Combat, label: "Shoot / Right Trigger", about: "Right trigger (shoot on foot, throttle up in aircraft).", default_text: "Mouse1" },
+    ControlMeta { key: "LT", aliases: &[], category: ControlCategory::Combat, label: "Aim / Left Trigger", about: "Left trigger (aim on foot, throttle down in aircraft).", default_text: "Mouse2" },
+    ControlMeta { key: "A", aliases: &[], category: ControlCategory::Combat, label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run, swim faster, confirm in menus/phone/cars (Shift + Enter by default).", default_text: "Shift, Enter" },
+    ControlMeta { key: "B", aliases: &[], category: ControlCategory::Combat, label: "Reload / Cancel (B)", about: "Xbox B button (reload, cancel/back).", default_text: "R, Backspace" },
+    ControlMeta { key: "X", aliases: &[], category: ControlCategory::Combat, label: "Jump / Melee (X)", about: "Xbox X button (jump, climb, boat jump, Auto Drive, Camera 1/2/3 on Hold Down, drive-by weapon switch).", default_text: "Space, X" },
+    ControlMeta { key: "Y", aliases: &[], category: ControlCategory::Vehicles, label: "Enter / Exit Vehicle (Y)", about: "Xbox Y button.", default_text: "F" },
+    ControlMeta { key: "LB", aliases: &[], category: ControlCategory::Combat, label: "Weapon Wheel / Loadout (LB)", about: "Xbox Left Bumper.", default_text: "Tab" },
+    ControlMeta { key: "RB", aliases: &[], category: ControlCategory::Combat, label: "Cover / Car Fire (RB)", about: "Xbox Right Bumper.", default_text: "Q, Mouse5" },
+    ControlMeta { key: "LS", aliases: &[], category: ControlCategory::Movement, label: "Crouch / Horn (LS)", about: "Xbox Left Stick click (crouch on foot, horn in vehicles, gear in aircraft).", default_text: "Ctrl" },
+    ControlMeta { key: "RS", aliases: &[], category: ControlCategory::Combat, label: "Look Behind (RS)", about: "Xbox Right Stick click.", default_text: "C, Mouse3" },
+    ControlMeta { key: "Focus", aliases: &[], category: ControlCategory::Combat, label: "Focus / Special (LS+RS)", about: "1-button LS + RS press simultaneously.", default_text: "CapsLock, Mouse4" },
+    ControlMeta { key: "Menu", aliases: &[], category: ControlCategory::Menus, label: "Pause / Menu (Start)", about: "Open pause menu.", default_text: "Esc" },
+    ControlMeta { key: "View", aliases: &[], category: ControlCategory::Menus, label: "Camera / Map (View)", about: "Cycle camera distance or open map in aircraft.", default_text: "V" },
+    ControlMeta { key: "DpadUp", aliases: &[], category: ControlCategory::Menus, label: "D-Pad Up (Phone)", about: "D-Pad Up / Cellphone.", default_text: "Up" },
+    ControlMeta { key: "DpadDown", aliases: &[], category: ControlCategory::Menus, label: "D-Pad Down", about: "D-Pad Down / Quick Navigation.", default_text: "Down" },
+    ControlMeta { key: "DpadLeft", aliases: &[], category: ControlCategory::Menus, label: "D-Pad Left", about: "D-Pad Left / Vehicle Menu.", default_text: "Left" },
+    ControlMeta { key: "DpadRight", aliases: &[], category: ControlCategory::Menus, label: "D-Pad Right / Interact", about: "D-Pad Right / Context Interact / Partner Menu.", default_text: "E, Right" },
+    ControlMeta { key: "Handbrake", aliases: &[], category: ControlCategory::Vehicles, label: "Driving Handbrake (A)", about: "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).", default_text: "Space" },
+    ControlMeta { key: "AircraftYawLeft", aliases: &["aircraft_yaw_left", "YawLeft"], category: ControlCategory::Vehicles, label: "Aircraft Yaw Left (X)", about: "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).", default_text: "Q" },
+    ControlMeta { key: "AircraftYawRight", aliases: &["aircraft_yaw_right", "YawRight"], category: ControlCategory::Vehicles, label: "Aircraft Yaw Right (B)", about: "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).", default_text: "E" },
+    ControlMeta { key: "Headlights", aliases: &["headlights"], category: ControlCategory::Vehicles, label: "Vehicle Headlights (Native)", about: "Native PC headlights toggle in cars without ducking (requires NativeActions=1).", default_text: "H" },
+    ControlMeta { key: "QuickThrow", aliases: &["quick_throw"], category: ControlCategory::Combat, label: "Quick Throw / Detonate", about: "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).", default_text: "G" },
+    ControlMeta { key: "SwitchShoulder", aliases: &["switch_shoulder"], category: ControlCategory::Combat, label: "Switch Shoulder (Aiming)", about: "Native PC camera shoulder swap while aiming on foot without jumping (requires NativeActions=1).", default_text: "X" },
+    ControlMeta { key: "Dive", aliases: &["dive"], category: ControlCategory::Movement, label: "Swim Dive (Native)", about: "Native PC underwater dive key while swimming (requires NativeActions=1).", default_text: "Ctrl" },
+    ControlMeta { key: "VehicleAim", aliases: &["vehicle_aim"], category: ControlCategory::Vehicles, label: "Vehicle Drive-By Aim", about: "Native PC car/boat drive-by aim without braking or opening Weapon Wheel (requires NativeActions=1).", default_text: "Mouse2" },
+    ControlMeta { key: "Reload", aliases: &["reload"], category: ControlCategory::Combat, label: "Reload Weapon (Native)", about: "Dedicated native INPUT_RELOAD key (decoupled from melee when MeleeAttack is bound).", default_text: "R" },
+    ControlMeta { key: "MeleeAttack", aliases: &["melee_attack"], category: ControlCategory::Combat, label: "Melee Attack (Native)", about: "Dedicated native melee attack key (decouples combat from Reload when bound; default none).", default_text: "none" },
+    ControlMeta { key: "VehicleDuck", aliases: &["vehicle_duck"], category: ControlCategory::Vehicles, label: "Abaixar no Carro (Native)", about: "Abaixa no banco do carro sem mexer nos farois ou buzina (padrao X).", default_text: "X" },
+    ControlMeta { key: "VehicleHorn", aliases: &["vehicle_horn", "Horn"], category: ControlCategory::Vehicles, label: "Buzina (Native)", about: "Buzina dedicada em carros, motos e barcos (padrao E, estilo GTA V PC; Ctrl tambem funciona em carros).", default_text: "E" },
+    ControlMeta { key: "ConvertibleRoof", aliases: &["convertible_roof", "Roof"], category: ControlCategory::Vehicles, label: "Teto Solar / Conversivel", about: "Sobe ou desce o teto conversivel / teto solar sem conflitar com farois (padrao T).", default_text: "T" },
+    ControlMeta { key: "VehicleMenu", aliases: &["vehicle_menu"], category: ControlCategory::Vehicles, label: "Menu do Veiculo (Portas/Radio)", about: "Abre o menu nativo do carro (portas, porta-malas, vidros, teto e radio) ao lado do WASD (padrao Z).", default_text: "Z" },
+    ControlMeta { key: "RightStickMouse", aliases: &["right_stick_mouse"], category: ControlCategory::Minigames, label: "Mouse -> Right Stick", about: "Hold under NativeAim=1 for a steady 360-degree Right Stick with mouse (hotwiring/lockpicking/fishing).", default_text: "Alt" },
+    ControlMeta { key: "LookUp", aliases: &[], category: ControlCategory::Minigames, label: "Right Stick Up (Minigame)", about: "Keyboard Right Stick up fallback (hotwiring/lockpicking; yields W/S back to Left Stick in vehicles).", default_text: "I" },
+    ControlMeta { key: "LookDown", aliases: &[], category: ControlCategory::Minigames, label: "Right Stick Down (Minigame)", about: "Keyboard Right Stick down fallback (hotwiring/lockpicking).", default_text: "K" },
+    ControlMeta { key: "LookLeft", aliases: &[], category: ControlCategory::Minigames, label: "Right Stick Left (Minigame)", about: "Keyboard Right Stick left fallback (hotwiring/lockpicking).", default_text: "J" },
+    ControlMeta { key: "LookRight", aliases: &[], category: ControlCategory::Minigames, label: "Right Stick Right (Minigame)", about: "Keyboard Right Stick right fallback (hotwiring/lockpicking).", default_text: "L" },
 ];
 
 const DEFAULT_BINDINGS_INI: &str = "\
@@ -366,8 +502,18 @@ const DEFAULT_BINDINGS_INI: &str = "\
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
+AimAdsScale = 1.0
+VehicleSensScale = 1.0
+FirstPersonSensScale = 1.0
+AimMode = hold
+CrouchMode = hold
 InvertY = 0
 MenuMouse = 1
+WasdMenuNav = 1
+VehicleShiftConfirm = auto
+MenuSideButtons = confirm
+ShowAltPrompt = 1
+HoldThresholdMs = 280
 Prompts = auto
 KeyboardDriving = 1
 VehicleAutoCenter = auto
@@ -378,6 +524,12 @@ QuickThrow = G
 SwitchShoulder = X
 Dive = Ctrl
 VehicleAim = Mouse2
+Reload = R
+MeleeAttack = none
+VehicleDuck = X
+VehicleHorn = E
+ConvertibleRoof = T
+VehicleMenu = Z
 Handbrake = Space
 AircraftYawLeft = Q
 AircraftYawRight = E
@@ -446,21 +598,65 @@ struct Bindings {
     /// Keys that sprint: the left stick clicked as the player starts moving with one held.
     sprint: Vec<u8>,
     sprint_mode: SprintMode,
+    aim_mode: HoldToggleMode,
+    crouch_mode: HoldToggleMode,
     aim: AimSettings,
     vehicle: VehicleSettings,
     native_actions: NativeActionSettings,
     prompts: PromptMode,
-    /// 1-button Focus / Special (`LS + RS` simultaneously; default CapsLock).
+    /// When true, W/A/S/D act as D-Pad arrows in menus, cellphone, panels, and F10.
+    wasd_menu_nav: bool,
+    /// How Shift behaves inside vehicles (`auto` / `on` / `off`).
+    vehicle_shift_confirm: VehicleShiftConfirm,
+    /// How Mouse4/Mouse5 behave in menus, map, and cellphone (`confirm` / `tabs` / `bindings`).
+    menu_side_buttons: MenuSideButtons,
+    /// When true, single-button on-screen key caps show Primary + Alternate stacked.
+    show_alt_prompt: bool,
+    /// Tap vs Hold threshold in milliseconds (`180..=500`, default `280`).
+    hold_threshold_ms: u32,
+    /// 1-button Focus / Special (`LS + RS` simultaneously; default CapsLock, Mouse4).
     focus: Vec<u8>,
-    /// Land-vehicle handbrake key (`Seat::Driver` -> `A`; default Space; yields to `X`
-    /// on boats for boat-to-boat jump and in Cinematic Camera for Auto Drive).
-    handbrake: u8,
+    /// Land-vehicle handbrake keys (`Seat::Driver` -> `A`; default Space).
+    handbrake: [u8; 2],
     /// Aircraft yaw left / right keys (`Seat::AircraftPilot` -> `X` / `B`; default Q / E).
-    aircraft_yaw_left: u8,
-    aircraft_yaw_right: u8,
-    /// Modifier held under `NativeAim = 1` to steer the analog Right Stick with the mouse
-    /// (carjacking / lockpicking / fishing; default Alt).
-    right_stick_mouse: u8,
+    aircraft_yaw_left: [u8; 2],
+    aircraft_yaw_right: [u8; 2],
+    /// Modifier held under `NativeAim = 1` to steer the analog Right Stick with the mouse.
+    right_stick_mouse: [u8; 2],
+}
+
+fn parse_key_pair(input: &str, err: impl Fn() -> String) -> Result<[u8; 2], String> {
+    if is_unbound(input) {
+        return Ok([0, 0]);
+    }
+    let mut out = [0u8; 2];
+    let mut n = 0usize;
+    for part in input.split(',') {
+        if is_unbound(part) {
+            continue;
+        }
+        let vk = key(part).ok_or_else(&err)?;
+        if !out[..n].contains(&vk) && n < 2 {
+            out[n] = vk;
+            n += 1;
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn pair_has(pair: [u8; 2], vk: u8) -> bool {
+    vk != 0 && (pair[0] == vk || pair[1] == vk)
+}
+
+#[inline]
+fn pair_any(pair: [u8; 2], held: &impl Fn(u8) -> bool) -> bool {
+    (pair[0] != 0 && held(pair[0])) || (pair[1] != 0 && held(pair[1]))
+}
+
+#[inline]
+fn pair_active(pair: [u8; 2]) -> bool {
+    pair[0] != 0 || pair[1] != 0
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -643,15 +839,22 @@ fn parse(file: &str) -> Result<Bindings, String> {
         sensitivity: 0.045,
         sprint: Vec::new(),
         sprint_mode: SprintMode::default(),
+        aim_mode: HoldToggleMode::default(),
+        crouch_mode: HoldToggleMode::default(),
         aim: AimSettings::default(),
         vehicle: VehicleSettings::default(),
         native_actions: NativeActionSettings::default(),
         prompts: PromptMode::default(),
+        wasd_menu_nav: true,
+        vehicle_shift_confirm: VehicleShiftConfirm::default(),
+        menu_side_buttons: MenuSideButtons::default(),
+        show_alt_prompt: true,
+        hold_threshold_ms: 280,
         focus: vec![0x14],
-        handbrake: 0x20,
-        aircraft_yaw_left: b'Q',
-        aircraft_yaw_right: b'E',
-        right_stick_mouse: 0x12,
+        handbrake: [0x20, 0],
+        aircraft_yaw_left: [b'Q', 0],
+        aircraft_yaw_right: [b'E', 0],
+        right_stick_mouse: [0x12, 0],
     };
     let mut focus_explicit = false;
     for (i, line) in file.trim_start_matches('\u{FEFF}').lines().enumerate() {
@@ -677,12 +880,76 @@ fn parse(file: &str) -> Result<Bindings, String> {
             );
             continue;
         }
+        if out.eq_ignore_ascii_case("AimAdsScale") || out.eq_ignore_ascii_case("aim_ads_scale") {
+            b.aim.ads_scale = input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|s| s.is_finite() && (0.2..=3.0).contains(s))
+                .ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("VehicleSensScale") || out.eq_ignore_ascii_case("vehicle_sens_scale") {
+            b.aim.vehicle_scale = input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|s| s.is_finite() && (0.2..=3.0).contains(s))
+                .ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("FirstPersonSensScale") || out.eq_ignore_ascii_case("first_person_sens_scale") {
+            b.aim.first_person_scale = input
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|s| s.is_finite() && (0.2..=3.0).contains(s))
+                .ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("AimMode") || out.eq_ignore_ascii_case("aim_mode") {
+            b.aim_mode = HoldToggleMode::parse(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("CrouchMode") || out.eq_ignore_ascii_case("crouch_mode") {
+            b.crouch_mode = HoldToggleMode::parse(input).ok_or_else(err)?;
+            continue;
+        }
         if out.eq_ignore_ascii_case("NativeAim") {
             b.aim.native = flag(input).ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("MenuMouse") {
             b.aim.menus = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("WasdMenuNav") || out.eq_ignore_ascii_case("wasd_menu_nav") {
+            b.wasd_menu_nav = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("VehicleShiftConfirm")
+            || out.eq_ignore_ascii_case("vehicle_shift_confirm")
+        {
+            b.vehicle_shift_confirm = VehicleShiftConfirm::parse(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("MenuSideButtons")
+            || out.eq_ignore_ascii_case("menu_side_buttons")
+        {
+            b.menu_side_buttons = MenuSideButtons::parse(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("ShowAltPrompt") || out.eq_ignore_ascii_case("show_alt_prompt") {
+            b.show_alt_prompt = flag(input).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("HoldThresholdMs") || out.eq_ignore_ascii_case("hold_threshold_ms") {
+            b.hold_threshold_ms = input
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|ms| (150..=700).contains(ms))
+                .ok_or_else(err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("SprintMode") {
@@ -714,23 +981,53 @@ fn parse(file: &str) -> Result<Bindings, String> {
             continue;
         }
         if out.eq_ignore_ascii_case("Headlights") || out.eq_ignore_ascii_case("headlights") {
-            b.native_actions.headlights = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.headlights = parse_key_pair(input, err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("QuickThrow") || out.eq_ignore_ascii_case("quick_throw") {
-            b.native_actions.quick_throw = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.quick_throw = parse_key_pair(input, err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("SwitchShoulder") || out.eq_ignore_ascii_case("switch_shoulder") {
-            b.native_actions.switch_shoulder = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.switch_shoulder = parse_key_pair(input, err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("Dive") || out.eq_ignore_ascii_case("dive") {
-            b.native_actions.dive = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.dive = parse_key_pair(input, err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("VehicleAim") || out.eq_ignore_ascii_case("vehicle_aim") {
-            b.native_actions.vehicle_aim = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.native_actions.vehicle_aim = parse_key_pair(input, err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("Reload") || out.eq_ignore_ascii_case("reload") {
+            b.native_actions.reload = parse_key_pair(input, err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("MeleeAttack") || out.eq_ignore_ascii_case("melee_attack") {
+            b.native_actions.melee_attack = parse_key_pair(input, err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("VehicleDuck") || out.eq_ignore_ascii_case("vehicle_duck") {
+            b.native_actions.vehicle_duck = parse_key_pair(input, err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("VehicleHorn")
+            || out.eq_ignore_ascii_case("vehicle_horn")
+            || out.eq_ignore_ascii_case("Horn")
+        {
+            b.native_actions.vehicle_horn = parse_key_pair(input, err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("ConvertibleRoof")
+            || out.eq_ignore_ascii_case("convertible_roof")
+            || out.eq_ignore_ascii_case("Roof")
+        {
+            b.native_actions.convertible_roof = parse_key_pair(input, err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("VehicleMenu") || out.eq_ignore_ascii_case("vehicle_menu") {
+            b.native_actions.vehicle_menu = parse_key_pair(input, err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("Focus") {
@@ -745,25 +1042,25 @@ fn parse(file: &str) -> Result<Bindings, String> {
             continue;
         }
         if out.eq_ignore_ascii_case("Handbrake") {
-            b.handbrake = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.handbrake = parse_key_pair(input, err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("AircraftYawLeft")
             || out.eq_ignore_ascii_case("aircraft_yaw_left")
             || out.eq_ignore_ascii_case("YawLeft")
         {
-            b.aircraft_yaw_left = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.aircraft_yaw_left = parse_key_pair(input, err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("AircraftYawRight")
             || out.eq_ignore_ascii_case("aircraft_yaw_right")
             || out.eq_ignore_ascii_case("YawRight")
         {
-            b.aircraft_yaw_right = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.aircraft_yaw_right = parse_key_pair(input, err)?;
             continue;
         }
         if out.eq_ignore_ascii_case("RightStickMouse") || out.eq_ignore_ascii_case("right_stick_mouse") {
-            b.right_stick_mouse = if is_unbound(input) { 0 } else { key(input).ok_or_else(err)? };
+            b.right_stick_mouse = parse_key_pair(input, err)?;
             continue;
         }
         let target_is_sprint = out.eq_ignore_ascii_case("Sprint");
@@ -899,6 +1196,7 @@ fn store() -> Option<&'static Mutex<LiveStore>> {
                     None
                 }
                 Ok(b) => {
+                    super::menumouse::set_side_buttons_mode(b.menu_side_buttons);
                     tracing::info!(
                         file = %path.display(),
                         buttons = b.buttons.len(),
@@ -948,9 +1246,12 @@ fn sync_live(b: &Bindings) {
     if let Some(s) = b.aim.sensitivity {
         let _ = crate::mouselook::set_sensitivity(s);
     }
+    crate::mouselook::set_mode_scales(b.aim.ads_scale, b.aim.vehicle_scale, b.aim.first_person_scale);
     crate::mouselook::set_invert_y(b.aim.invert_y);
     crate::vehicle::set_keyboard_driving(b.vehicle.keyboard_driving);
     crate::vehicle::set_auto_center_mode(b.vehicle.auto_center);
+    super::menumouse::set_side_buttons_mode(b.menu_side_buttons);
+    larp_game::prompts::update_bound_keys(bound_keys_of(b), b.show_alt_prompt);
     CONFIG_REV.fetch_add(1, Release);
 }
 
@@ -982,8 +1283,179 @@ pub(crate) fn set_prompt_mode(mode: PromptMode) -> Result<PathBuf, String> {
     mutate_key("Prompts", &[], mode.as_str())
 }
 
+pub fn show_alt_prompt() -> bool {
+    load_bindings().map_or(true, |b| b.show_alt_prompt)
+}
+
+pub(crate) fn set_show_alt_prompt(on: bool) -> Result<PathBuf, String> {
+    mutate_key("ShowAltPrompt", &["show_alt_prompt"], if on { "1" } else { "0" })
+}
+
+pub(crate) fn wasd_menu_nav() -> bool {
+    load_bindings().map_or(true, |b| b.wasd_menu_nav)
+}
+
+pub(crate) fn set_wasd_menu_nav(on: bool) -> Result<PathBuf, String> {
+    mutate_key("WasdMenuNav", &["wasd_menu_nav"], if on { "1" } else { "0" })
+}
+
+pub(crate) fn vehicle_shift_confirm() -> VehicleShiftConfirm {
+    load_bindings().map_or_else(VehicleShiftConfirm::default, |b| b.vehicle_shift_confirm)
+}
+
+pub(crate) fn set_vehicle_shift_confirm(mode: VehicleShiftConfirm) -> Result<PathBuf, String> {
+    mutate_key("VehicleShiftConfirm", &["vehicle_shift_confirm"], mode.as_str())
+}
+
+pub(crate) fn menu_side_buttons() -> MenuSideButtons {
+    load_bindings().map_or_else(MenuSideButtons::default, |b| b.menu_side_buttons)
+}
+
+pub(crate) fn set_menu_side_buttons(mode: MenuSideButtons) -> Result<PathBuf, String> {
+    mutate_key("MenuSideButtons", &["menu_side_buttons"], mode.as_str())
+}
+
+pub(crate) fn hold_threshold_ms() -> u32 {
+    load_bindings().map_or(280, |b| b.hold_threshold_ms)
+}
+
+pub(crate) fn set_hold_threshold_ms(ms: u32) -> Result<PathBuf, String> {
+    let clamped = ms.clamp(180, 500);
+    mutate_key("HoldThresholdMs", &["hold_threshold_ms"], &clamped.to_string())
+}
+
+/// Checks if another control in the same `ControlCategory` already uses `vk`.
+pub(crate) fn find_same_category_conflict(control_key: &str, vk: u8) -> Option<&'static ControlMeta> {
+    if vk == 0 {
+        return None;
+    }
+    let cur_meta = CONTROLS.iter().find(|m| m.key.eq_ignore_ascii_case(control_key))?;
+    let b = load_bindings()?;
+    for other in CONTROLS {
+        if other.key.eq_ignore_ascii_case(control_key) || other.category != cur_meta.category {
+            continue;
+        }
+        if control_vks(&b, other.key).contains(&vk) {
+            return Some(other);
+        }
+    }
+    None
+}
+
+/// Returns how a control's on-screen prompt badge looks (e.g. `[Shift / Enter]` or `[E]`).
+pub(crate) fn format_prompt_preview(control_key: &str) -> String {
+    let [p, a] = binding_slots(control_key);
+    let show_alt = show_alt_prompt();
+    match (p, a) {
+        (Some(pk), Some(ak)) if show_alt => format!("[{} / {}]", vk_name(pk), vk_name(ak)),
+        (Some(pk), _) => format!("[{}]", vk_name(pk)),
+        (None, Some(ak)) => format!("[{}]", vk_name(ak)),
+        (None, None) => "[pad]".to_owned(),
+    }
+}
+
+/// Applies a curated 1-click PC control preset live and refreshes prompts.
+pub(crate) fn apply_control_preset(preset: ControlPreset) -> Result<PathBuf, String> {
+    let Some(lock) = store() else {
+        return Err("bindings.ini not active".to_owned());
+    };
+    let updates: &[(&str, &str)] = match preset {
+        ControlPreset::Bta6Pc => &[
+            ("AimMode", "hold"),
+            ("CrouchMode", "hold"),
+            ("WasdMenuNav", "1"),
+            ("VehicleShiftConfirm", "auto"),
+            ("MenuSideButtons", "confirm"),
+            ("ShowAltPrompt", "1"),
+            ("A", "Shift, Enter"),
+            ("B", "R, Backspace"),
+            ("X", "Space, X"),
+            ("Y", "F"),
+            ("LB", "Tab"),
+            ("RB", "Q, Mouse5"),
+            ("LS", "Ctrl"),
+            ("RS", "C, Mouse3"),
+            ("Focus", "CapsLock, Mouse4"),
+            ("Reload", "R"),
+            ("MeleeAttack", "none"),
+            ("QuickThrow", "G"),
+            ("Headlights", "H"),
+            ("VehicleHorn", "E"),
+            ("ConvertibleRoof", "T"),
+            ("VehicleMenu", "Z"),
+            ("VehicleDuck", "X"),
+        ],
+        ControlPreset::GtaVPc => &[
+            ("AimMode", "hold"),
+            ("CrouchMode", "toggle"),
+            ("WasdMenuNav", "1"),
+            ("VehicleShiftConfirm", "auto"),
+            ("MenuSideButtons", "confirm"),
+            ("A", "Shift, Enter"),
+            ("B", "R, Backspace"),
+            ("X", "Space"),
+            ("Y", "F"),
+            ("LB", "Tab"),
+            ("RB", "Q"),
+            ("LS", "Ctrl"),
+            ("RS", "C, Mouse3"),
+            ("Focus", "CapsLock"),
+            ("Reload", "R"),
+            ("MeleeAttack", "none"),
+            ("QuickThrow", "G"),
+            ("Headlights", "H"),
+            ("VehicleHorn", "E"),
+            ("ConvertibleRoof", "H"),
+            ("VehicleMenu", "M"),
+            ("VehicleDuck", "X"),
+        ],
+        ControlPreset::FpsTactical => &[
+            ("AimMode", "toggle"),
+            ("CrouchMode", "toggle"),
+            ("WasdMenuNav", "1"),
+            ("VehicleShiftConfirm", "auto"),
+            ("MenuSideButtons", "confirm"),
+            ("A", "Shift, Enter"),
+            ("B", "Backspace"),
+            ("X", "Space"),
+            ("Y", "F"),
+            ("LB", "Tab"),
+            ("RB", "Q"),
+            ("LS", "C, Ctrl"),
+            ("RS", "Mouse3"),
+            ("Focus", "CapsLock"),
+            ("Reload", "R"),
+            ("MeleeAttack", "Mouse4"),
+            ("QuickThrow", "Mouse5, G"),
+            ("Headlights", "H"),
+            ("VehicleHorn", "E"),
+            ("ConvertibleRoof", "T"),
+            ("VehicleMenu", "Z"),
+            ("VehicleDuck", "X"),
+        ],
+    };
+    let (path, text) = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_text = guard.raw_text.clone();
+        for &(k, v) in updates {
+            let aliases = CONTROLS
+                .iter()
+                .find(|m| m.key.eq_ignore_ascii_case(k))
+                .map_or(&[][..], |m| m.aliases);
+            next_text = upsert_ini_key(&next_text, k, aliases, v);
+        }
+        let next_bindings = parse(&next_text)?;
+        sync_live(&next_bindings);
+        guard.raw_text = next_text.clone();
+        guard.bindings = Arc::new(next_bindings);
+        (guard.path.clone(), next_text)
+    };
+    larp_gpu::overlay::toast("CONTROLES", preset.label(), 1800);
+    save_atomic(&path, &text).map(|()| path).map_err(|e| e.to_string())
+}
+
 /// Maps `bindings.ini` bindings to `PadControl` (first choice first) for
-/// `larp_game::prompts::use_bound_keys`. Right-stick directions are omitted
+/// `larp_game::prompts::update_bound_keys`. Right-stick directions are omitted
 /// so camera-look prompts keep the stick/mouse picture.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let Some(b) = load_bindings() else {
@@ -997,7 +1469,7 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let dedup = |iter: Vec<u8>| -> Vec<u8> {
         let mut out = Vec::new();
         for vk in iter {
-            if vk != 0 && vk != WHEEL_UP && vk != WHEEL_DOWN && !out.contains(&vk) {
+            if vk != 0 && !out.contains(&vk) {
                 out.push(vk);
             }
         }
@@ -1041,6 +1513,10 @@ fn bound_keys_of(b: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickRight, axis(3)),
         (C::LeftStickDown, axis(4)),
         (C::LeftStickUp, axis(5)),
+        (C::RightStickLeft, axis(6)),
+        (C::RightStickRight, axis(7)),
+        (C::RightStickDown, axis(8)),
+        (C::RightStickUp, axis(9)),
     ]
 }
 
@@ -1057,6 +1533,49 @@ pub(crate) fn aim_sensitivity() -> f32 {
 pub(crate) fn set_aim_sensitivity(rad: f32) -> Result<PathBuf, String> {
     let clamped = crate::mouselook::set_sensitivity(rad);
     mutate_key("AimSensitivity", &["MouseSensitivity"], &format!("{clamped:.4}"))
+}
+
+pub(crate) fn aim_ads_scale() -> f32 {
+    load_bindings().map_or(1.0, |b| b.aim.ads_scale)
+}
+
+pub(crate) fn set_aim_ads_scale(scale: f32) -> Result<PathBuf, String> {
+    let clamped = if scale.is_finite() { scale } else { 1.0 }.clamp(0.2, 3.0);
+    mutate_key("AimAdsScale", &["aim_ads_scale"], &format!("{clamped:.2}"))
+}
+
+pub(crate) fn vehicle_sens_scale() -> f32 {
+    load_bindings().map_or(1.0, |b| b.aim.vehicle_scale)
+}
+
+pub(crate) fn set_vehicle_sens_scale(scale: f32) -> Result<PathBuf, String> {
+    let clamped = if scale.is_finite() { scale } else { 1.0 }.clamp(0.2, 3.0);
+    mutate_key("VehicleSensScale", &["vehicle_sens_scale"], &format!("{clamped:.2}"))
+}
+
+pub(crate) fn first_person_sens_scale() -> f32 {
+    load_bindings().map_or(1.0, |b| b.aim.first_person_scale)
+}
+
+pub(crate) fn set_first_person_sens_scale(scale: f32) -> Result<PathBuf, String> {
+    let clamped = if scale.is_finite() { scale } else { 1.0 }.clamp(0.2, 3.0);
+    mutate_key("FirstPersonSensScale", &["first_person_sens_scale"], &format!("{clamped:.2}"))
+}
+
+pub(crate) fn aim_mode() -> HoldToggleMode {
+    load_bindings().map_or_else(HoldToggleMode::default, |b| b.aim_mode)
+}
+
+pub(crate) fn set_aim_mode(mode: HoldToggleMode) -> Result<PathBuf, String> {
+    mutate_key("AimMode", &["aim_mode"], mode.as_str())
+}
+
+pub(crate) fn crouch_mode() -> HoldToggleMode {
+    load_bindings().map_or_else(HoldToggleMode::default, |b| b.crouch_mode)
+}
+
+pub(crate) fn set_crouch_mode(mode: HoldToggleMode) -> Result<PathBuf, String> {
+    mutate_key("CrouchMode", &["crouch_mode"], mode.as_str())
 }
 
 pub(crate) fn stick_sensitivity() -> f32 {
@@ -1116,70 +1635,168 @@ pub(crate) fn set_wheel_weapon_switch_enabled(on: bool) -> Result<PathBuf, Strin
     mutate_key("WheelWeaponSwitch", &["wheel_weapon_switch"], if on { "1" } else { "0" })
 }
 
+fn control_vks(b: &Bindings, control_key: &str) -> Vec<u8> {
+    let from_pair = |pair: [u8; 2]| -> Vec<u8> {
+        pair.into_iter().filter(|&vk| vk != 0).collect()
+    };
+    if control_key.eq_ignore_ascii_case("Sprint") {
+        return b.sprint.clone();
+    }
+    if control_key.eq_ignore_ascii_case("Focus") {
+        return b.focus.clone();
+    }
+    if control_key.eq_ignore_ascii_case("Handbrake") {
+        return from_pair(b.handbrake);
+    }
+    if control_key.eq_ignore_ascii_case("AircraftYawLeft") {
+        return from_pair(b.aircraft_yaw_left);
+    }
+    if control_key.eq_ignore_ascii_case("AircraftYawRight") {
+        return from_pair(b.aircraft_yaw_right);
+    }
+    if control_key.eq_ignore_ascii_case("Headlights") {
+        return from_pair(b.native_actions.headlights);
+    }
+    if control_key.eq_ignore_ascii_case("QuickThrow") {
+        return from_pair(b.native_actions.quick_throw);
+    }
+    if control_key.eq_ignore_ascii_case("SwitchShoulder") {
+        return from_pair(b.native_actions.switch_shoulder);
+    }
+    if control_key.eq_ignore_ascii_case("Dive") {
+        return from_pair(b.native_actions.dive);
+    }
+    if control_key.eq_ignore_ascii_case("VehicleAim") {
+        return from_pair(b.native_actions.vehicle_aim);
+    }
+    if control_key.eq_ignore_ascii_case("Reload") {
+        return from_pair(b.native_actions.reload);
+    }
+    if control_key.eq_ignore_ascii_case("MeleeAttack") {
+        return from_pair(b.native_actions.melee_attack);
+    }
+    if control_key.eq_ignore_ascii_case("VehicleDuck") {
+        return from_pair(b.native_actions.vehicle_duck);
+    }
+    if control_key.eq_ignore_ascii_case("VehicleHorn") {
+        return from_pair(b.native_actions.vehicle_horn);
+    }
+    if control_key.eq_ignore_ascii_case("ConvertibleRoof") {
+        return from_pair(b.native_actions.convertible_roof);
+    }
+    if control_key.eq_ignore_ascii_case("VehicleMenu") {
+        return from_pair(b.native_actions.vehicle_menu);
+    }
+    if control_key.eq_ignore_ascii_case("RightStickMouse") {
+        return from_pair(b.right_stick_mouse);
+    }
+    if let Some((_, bit)) = BUTTONS.iter().find(|(n, _)| n.eq_ignore_ascii_case(control_key)) {
+        return b.buttons.iter().filter(|&&(_, bt)| bt == *bit).map(|&(vk, _)| vk).collect();
+    }
+    if let Some(idx) = AXES.iter().position(|n| n.eq_ignore_ascii_case(control_key)) {
+        return b.axes[idx].clone();
+    }
+    Vec::new()
+}
+
+/// Returns `[primary, alternate]` virtual keys currently bound to `control_key`.
+pub(crate) fn binding_slots(control_key: &str) -> [Option<u8>; 2] {
+    let Some(b) = load_bindings() else {
+        return [None, None];
+    };
+    let vks = control_vks(&b, control_key);
+    [vks.first().copied(), vks.get(1).copied()]
+}
+
+pub(crate) fn format_slot(vk: Option<u8>) -> String {
+    vk.map_or_else(|| "—".to_owned(), vk_name)
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let Some(b) = load_bindings() else {
         return "(off)".to_owned();
     };
-    let fmt_list = |vks: &[u8]| -> String {
-        if vks.is_empty() {
-            "(unbound)".to_owned()
-        } else {
-            vks.iter().copied().map(vk_name).collect::<Vec<_>>().join(", ")
-        }
-    };
-    let fmt_one = |vk: u8| -> String {
-        if vk == 0 { "(unbound)".to_owned() } else { vk_name(vk) }
-    };
-    if control_key.eq_ignore_ascii_case("Sprint") {
-        return fmt_list(&b.sprint);
+    let vks = control_vks(&b, control_key);
+    if vks.is_empty() {
+        "(unbound)".to_owned()
+    } else {
+        vks.into_iter().map(vk_name).collect::<Vec<_>>().join(", ")
     }
-    if control_key.eq_ignore_ascii_case("Focus") {
-        return fmt_list(&b.focus);
-    }
-    if control_key.eq_ignore_ascii_case("Handbrake") {
-        return fmt_one(b.handbrake);
-    }
-    if control_key.eq_ignore_ascii_case("AircraftYawLeft") {
-        return fmt_one(b.aircraft_yaw_left);
-    }
-    if control_key.eq_ignore_ascii_case("AircraftYawRight") {
-        return fmt_one(b.aircraft_yaw_right);
-    }
-    if control_key.eq_ignore_ascii_case("Headlights") {
-        return fmt_one(b.native_actions.headlights);
-    }
-    if control_key.eq_ignore_ascii_case("QuickThrow") {
-        return fmt_one(b.native_actions.quick_throw);
-    }
-    if control_key.eq_ignore_ascii_case("SwitchShoulder") {
-        return fmt_one(b.native_actions.switch_shoulder);
-    }
-    if control_key.eq_ignore_ascii_case("Dive") {
-        return fmt_one(b.native_actions.dive);
-    }
-    if control_key.eq_ignore_ascii_case("VehicleAim") {
-        return fmt_one(b.native_actions.vehicle_aim);
-    }
-    if control_key.eq_ignore_ascii_case("RightStickMouse") {
-        return fmt_one(b.right_stick_mouse);
-    }
-    if let Some((_, bit)) = BUTTONS.iter().find(|(n, _)| n.eq_ignore_ascii_case(control_key)) {
-        let vks: Vec<u8> = b.buttons.iter().filter(|&&(_, bt)| bt == *bit).map(|&(vk, _)| vk).collect();
-        return fmt_list(&vks);
-    }
-    if let Some(idx) = AXES.iter().position(|n| n.eq_ignore_ascii_case(control_key)) {
-        return fmt_list(&b.axes[idx]);
-    }
-    "(unknown)".to_owned()
 }
 
-pub(crate) fn set_binding(control_key: &str, vk: Option<u8>) -> Result<PathBuf, String> {
+/// Pure helper that updates slot `0` (Primary) or slot `1` (Alternate) in a
+/// binding list without clobbering the other slot, deduplicating cleanly.
+fn apply_slot_edit(existing: &[u8], slot: usize, vk: Option<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = existing.iter().copied().filter(|&k| k != 0).collect();
+    match (slot, vk) {
+        (0, Some(new_vk)) => {
+            if out.is_empty() {
+                out.push(new_vk);
+            } else {
+                out[0] = new_vk;
+            }
+        }
+        (0, None) => {
+            if !out.is_empty() {
+                out.remove(0);
+            }
+        }
+        (_, Some(new_vk)) => {
+            if out.is_empty() {
+                out.push(new_vk);
+            } else if out.len() == 1 {
+                if out[0] != new_vk {
+                    out.push(new_vk);
+                }
+            } else {
+                out[1] = new_vk;
+            }
+        }
+        (_, None) => {
+            if out.len() >= 2 {
+                out.remove(1);
+            }
+        }
+    }
+    let mut deduped = Vec::with_capacity(out.len());
+    for k in out {
+        if k != 0 && !deduped.contains(&k) {
+            deduped.push(k);
+        }
+    }
+    deduped
+}
+
+/// Updates only `slot` (`0` = Primary, `1` = Alternate) of `control_key` and
+/// saves live to `bindings.ini` (triggering immediate on-screen prompt refresh).
+pub(crate) fn set_binding_slot(control_key: &str, slot: usize, vk: Option<u8>) -> Result<PathBuf, String> {
     let aliases = CONTROLS
         .iter()
         .find(|m| m.key.eq_ignore_ascii_case(control_key))
         .map_or(&[][..], |m| m.aliases);
-    let val = vk.map_or_else(|| "none".to_owned(), vk_name);
+    let existing = load_bindings()
+        .map(|b| control_vks(&b, control_key))
+        .unwrap_or_default();
+    let updated = apply_slot_edit(&existing, slot, vk);
+    let val = if updated.is_empty() {
+        "none".to_owned()
+    } else {
+        updated.into_iter().map(vk_name).collect::<Vec<_>>().join(", ")
+    };
     mutate_key(control_key, aliases, &val)
+}
+
+/// Resets a single control back to its built-in default text.
+pub(crate) fn reset_binding(control_key: &str) -> Result<PathBuf, String> {
+    let Some(meta) = CONTROLS.iter().find(|m| m.key.eq_ignore_ascii_case(control_key)) else {
+        return Err(format!("unknown control '{control_key}'"));
+    };
+    mutate_key(meta.key, meta.aliases, meta.default_text)
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_binding(control_key: &str, vk: Option<u8>) -> Result<PathBuf, String> {
+    set_binding_slot(control_key, 0, vk)
 }
 
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
@@ -1320,6 +1937,7 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
 }
 
 /// Evaluates the virtual gamepad state for the current seat, UI mode, and held keys.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn eval_pad(
     b: &Bindings,
@@ -1333,8 +1951,39 @@ fn eval_pad(
     sprint_buttons: u32,
     mouse_stick: [f32; 2],
 ) -> PadState {
+    eval_pad_with_context(
+        b,
+        held,
+        keys,
+        seat,
+        cinematic,
+        radial_wheel,
+        ui,
+        ui_pad,
+        sprint_buttons,
+        mouse_stick,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_pad_with_context(
+    b: &Bindings,
+    held: impl Fn(u8) -> bool,
+    keys: &[KeyState],
+    seat: Seat,
+    cinematic: bool,
+    radial_wheel: bool,
+    ui: UiMode,
+    ui_pad: PadState,
+    sprint_buttons: u32,
+    mouse_stick: [f32; 2],
+    phone_or_panel: bool,
+    two_wheeler: bool,
+) -> PadState {
     let in_world = ui == UiMode::None;
-    // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
+    // Holding D-Pad Down opens the title's Quick Navigation / Camera overlay
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
     // natively in cars and aircraft while keeping W/S/A/D driving intact.
@@ -1344,23 +1993,48 @@ fn eval_pad(
             .any(|&(vk, bit)| bit == DOWN && vk != 0 && held(vk));
     let driving = in_world && matches!(seat, Seat::Driver | Seat::BoatDriver);
     let handbrake_active =
-        in_world && seat == Seat::Driver && !cinematic && !quick_nav_held && b.handbrake != 0;
+        in_world && seat == Seat::Driver && !cinematic && !quick_nav_held && pair_active(b.handbrake);
     let piloting = in_world && seat == Seat::AircraftPilot && !quick_nav_held;
-    let yaw_left_vk = if piloting { b.aircraft_yaw_left } else { 0 };
-    let yaw_right_vk = if piloting { b.aircraft_yaw_right } else { 0 };
+    let yaw_left_pair = if piloting { b.aircraft_yaw_left } else { [0, 0] };
+    let yaw_right_pair = if piloting { b.aircraft_yaw_right } else { [0, 0] };
     let yaw_stole_rb = piloting
         && b.buttons.iter().any(|&(vk, bit)| {
-            bit == RIGHT_SHOULDER && vk != 0 && (vk == yaw_left_vk || vk == yaw_right_vk)
+            bit == RIGHT_SHOULDER && vk != 0 && (pair_has(yaw_left_pair, vk) || pair_has(yaw_right_pair, vk))
         });
     let space_is_only_x = b.buttons.iter().any(|&(vk, bit)| vk == 0x20 && bit == X)
         && !b.buttons.iter().any(|&(vk, bit)| vk == 0x20 && bit != X);
     let shoot_fallback_vk =
-        if yaw_stole_rb && space_is_only_x && yaw_left_vk != 0x20 && yaw_right_vk != 0x20 {
+        if yaw_stole_rb && space_is_only_x && !pair_has(yaw_left_pair, 0x20) && !pair_has(yaw_right_pair, 0x20) {
             0x20
         } else {
             0
         };
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let shift_key = |vk: u8| matches!(vk, 0x10 | 0xA0 | 0xA1);
+    let ctrl_key = |vk: u8| matches!(vk, 0x11 | 0xA2 | 0xA3);
+
+    let axis_any = |vks: &[u8], skip_vk: &[u8]| -> f32 {
+        u8::from(vks.iter().copied().any(|vk| !skip_vk.contains(&vk) && held(vk))) as f32
+    };
+    let move_left = axis_any(&b.axes[2], &[]);
+    let move_right = axis_any(&b.axes[3], &[]);
+    let move_down = axis_any(&b.axes[4], &[]);
+    let move_up = axis_any(&b.axes[5], &[]);
+
+    // Inside vehicles, allow Shift -> A (Confirm) when cellphone/panel is open,
+    // when VehicleShiftConfirm = on, or (Auto) when not actively holding gas/brake.
+    let shift_confirm_in_car = driving
+        && match b.vehicle_shift_confirm {
+            VehicleShiftConfirm::Off => false,
+            VehicleShiftConfirm::On => true,
+            VehicleShiftConfirm::Auto => phone_or_panel || (move_up == 0.0 && move_down == 0.0),
+        };
+    // Only block Ctrl for motorcycle/quad/bicycle lean; in 4-wheel cars, Ctrl (LS = Horn)
+    // stays free so honking works cleanly alongside dedicated `VehicleHorn` (E).
+    let block_lean_key = |vk: u8| {
+        driving
+            && ((two_wheeler && ctrl_key(vk)) || (shift_key(vk) && !shift_confirm_in_car))
+    };
+
     // While aiming on foot with `NativeActions = 1`, suppress the `SwitchShoulder` key
     // (default `X`) from pressing Xbox pad buttons (e.g. `X = Space, X`) so it only fires
     // native `INPUT_SWITCH_SHOULDER` without jumping/rolling/reloading.
@@ -1368,56 +2042,99 @@ fn eval_pad(
         && seat == Seat::None
         && !radial_wheel
         && b.axes[0].iter().copied().any(&held);
-    let suppress_shoulder_vk = if aiming_on_foot
-        && b.native_actions.enabled
-        && b.native_actions.switch_shoulder != 0
-    {
+    let suppress_shoulder_pair = if aiming_on_foot && b.native_actions.enabled {
         b.native_actions.switch_shoulder
     } else {
-        0
+        [0, 0]
     };
+
+    // When both dedicated native Reload and MeleeAttack are bound on foot,
+    // suppress Reload's key from also firing Xbox `B` so pressing R reloads
+    // cleanly via `INPUT_RELOAD` without triggering an accidental melee strike.
+    let decouple_reload_pair = if in_world
+        && seat == Seat::None
+        && !radial_wheel
+        && b.native_actions.enabled
+        && pair_active(b.native_actions.reload)
+        && pair_active(b.native_actions.melee_attack)
+    {
+        b.native_actions.reload
+    } else {
+        [0, 0]
+    };
+
+    // On in-world cellphone or panel with `MenuSideButtons = confirm`, Mouse4 = A (Confirm)
+    // and Mouse5 = B (Back/Cancel), suppressing their normal gameplay bindings while active.
+    let side_confirm_phone = in_world
+        && phone_or_panel
+        && !radial_wheel
+        && b.menu_side_buttons == MenuSideButtons::ConfirmBack;
 
     let mut buttons = b
         .buttons
         .iter()
-        .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
-                && !(handbrake_active && vk == b.handbrake)
-                && !(yaw_left_vk != 0 && vk == yaw_left_vk)
-                && !(yaw_right_vk != 0 && vk == yaw_right_vk)
+        .filter(|&&(vk, bit)| {
+            !block_lean_key(vk)
+                && !(handbrake_active && pair_has(b.handbrake, vk))
+                && !pair_has(yaw_left_pair, vk)
+                && !pair_has(yaw_right_pair, vk)
                 && !(shoot_fallback_vk != 0 && vk == shoot_fallback_vk)
-                && !(suppress_shoulder_vk != 0 && vk == suppress_shoulder_vk)
+                && !pair_has(suppress_shoulder_pair, vk)
+                && !(bit == B && pair_has(decouple_reload_pair, vk))
+                && !(side_confirm_phone && (vk == 5 || vk == 6))
                 && held(vk)
         })
         .fold(ui_pad.buttons, |v, &(_, bit)| v | bit)
         | sprint_buttons;
 
-    if handbrake_active && held(b.handbrake) {
+    if handbrake_active && pair_any(b.handbrake, &held) {
         buttons |= A;
     }
-    if yaw_left_vk != 0 && held(yaw_left_vk) {
+    if pair_any(yaw_left_pair, &held) {
         buttons |= X;
     }
-    if yaw_right_vk != 0 && held(yaw_right_vk) {
+    if pair_any(yaw_right_pair, &held) {
         buttons |= B;
     }
     if shoot_fallback_vk != 0 && held(shoot_fallback_vk) {
         buttons |= RIGHT_SHOULDER;
     }
-    if in_world && b.focus.iter().copied().any(&held) {
+    if in_world
+        && b.focus
+            .iter()
+            .copied()
+            .any(|vk| !(side_confirm_phone && (vk == 5 || vk == 6)) && held(vk))
+    {
         buttons |= LEFT_STICK | RIGHT_STICK;
     }
+    if side_confirm_phone {
+        if held(5) {
+            buttons |= A;
+        }
+        if held(6) {
+            buttons |= B;
+        }
+    }
 
-    let axis_any = |vks: &[u8], skip_vk: &[u8]| -> f32 {
-        u8::from(vks.iter().copied().any(|vk| !skip_vk.contains(&vk) && held(vk))) as f32
-    };
-    let yaw_skip = [yaw_left_vk, yaw_right_vk];
+    // QoL: W/A/S/D navigate D-Pad arrows on game menus, cellphone, and in-world panels.
+    if b.wasd_menu_nav && (ui == UiMode::Menu || (in_world && phone_or_panel && !radial_wheel)) {
+        if move_up > 0.0 {
+            buttons |= UP;
+        }
+        if move_down > 0.0 {
+            buttons |= DOWN;
+        }
+        if move_left > 0.0 {
+            buttons |= LEFT;
+        }
+        if move_right > 0.0 {
+            buttons |= RIGHT;
+        }
+    }
+
+    let yaw_skip = [yaw_left_pair[0], yaw_left_pair[1], yaw_right_pair[0], yaw_right_pair[1]];
     let lt_base = axis_any(&b.axes[0], if piloting { &yaw_skip } else { &[] });
     let rt_base = axis_any(&b.axes[1], if piloting { &yaw_skip } else { &[] });
-    let move_left = axis_any(&b.axes[2], &[]);
-    let move_right = axis_any(&b.axes[3], &[]);
-    let move_down = axis_any(&b.axes[4], &[]);
-    let move_up = axis_any(&b.axes[5], &[]);
     let look_left = axis_any(&b.axes[6], &[]);
     let look_right = axis_any(&b.axes[7], &[]);
     let look_down = axis_any(&b.axes[8], &[]);
@@ -1444,8 +2161,8 @@ fn eval_pad(
                 buttons |= RIGHT_SHOULDER;
             }
         }
-        let lean_fwd = u8::from(key_held(keys, 0x10)) as f32;
-        let lean_back = u8::from(key_held(keys, 0x11)) as f32;
+        let lean_fwd = if shift_confirm_in_car { 0.0 } else { u8::from(key_held(keys, 0x10)) as f32 };
+        let lean_back = if two_wheeler { u8::from(key_held(keys, 0x11)) as f32 } else { 0.0 };
         let lean = lean_fwd - lean_back;
         // In Cinematic / scripted vehicle cameras, let W/S also drive left_y when
         // Shift/Ctrl are not held so scripted vehicle minigames keep W/S on Left Stick.
@@ -1517,8 +2234,16 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
     let wheel_key = wheel().poll(ms);
+    let allow_ui_side_binds =
+        ui != UiMode::None && b.menu_side_buttons == MenuSideButtons::Bindings;
     let held = |vk: u8| match vk {
-        _ if ui != UiMode::None && (is_mouse_button(vk) || vk == WHEEL_UP || vk == WHEEL_DOWN) => false,
+        _ if ui != UiMode::None
+            && ((is_mouse_button(vk) && !(allow_ui_side_binds && (vk == 5 || vk == 6)))
+                || vk == WHEEL_UP
+                || vk == WHEEL_DOWN) =>
+        {
+            false
+        }
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
         _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && (latched(vk) || physical & (1 << vk) != 0),
         _ => key_held(keys, vk),
@@ -1530,8 +2255,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let unlocked = USER_UNLOCKED.load(Relaxed);
     let rs_mouse_held = ui == UiMode::None
         && !unlocked
-        && b.right_stick_mouse != 0
-        && held(b.right_stick_mouse)
+        && pair_any(b.right_stick_mouse, &held)
         && !key_held(keys, 0x0D)
         && !key_held(keys, 0x09);
 
@@ -1640,9 +2364,13 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let sprint_wanted = ui == UiMode::None && !driving && moving && b.sprint.iter().copied().any(&held);
     let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
 
-    Some(eval_pad(
+    // Strictly cellphone-in-hand (never global INPUT_FRONTEND_* which stays active during free-roam).
+    // Pause / settings / modal menus are already gated cleanly via `ui == UiMode::Menu`.
+    let phone_or_panel = crate::native_actions::phone_active();
+    let two_wheeler = crate::vehicle::is_two_wheeler();
+    let mut pad = eval_pad_with_context(
         b,
-        held,
+        &held,
         keys,
         seat,
         cinematic,
@@ -1651,7 +2379,58 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         ui_pad,
         sprint_buttons,
         m.stick,
-    ))
+        phone_or_panel,
+        two_wheeler,
+    );
+    apply_toggle_modes(b, ui == UiMode::None && !radial_wheel && seat == Seat::None, &mut pad);
+    Some(pad)
+}
+
+#[derive(Default)]
+struct ToggleLatch {
+    aim_latched: bool,
+    aim_prev: bool,
+    crouch_latched: bool,
+    crouch_prev: bool,
+}
+
+fn lock_toggle_latch() -> MutexGuard<'static, ToggleLatch> {
+    static LATCH: OnceLock<Mutex<ToggleLatch>> = OnceLock::new();
+    LATCH.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn apply_toggle_modes(b: &Bindings, on_foot_world: bool, pad: &mut PadState) {
+    if b.aim_mode == HoldToggleMode::Hold && b.crouch_mode == HoldToggleMode::Hold {
+        return;
+    }
+    let mut l = lock_toggle_latch();
+    if !on_foot_world {
+        l.aim_latched = false;
+        l.aim_prev = false;
+        l.crouch_latched = false;
+        l.crouch_prev = false;
+        return;
+    }
+    if b.aim_mode == HoldToggleMode::Toggle {
+        let down = pad.left_trigger > 0.5;
+        if down && !l.aim_prev {
+            l.aim_latched = !l.aim_latched;
+        }
+        l.aim_prev = down;
+        pad.left_trigger = if l.aim_latched { 1.0 } else { 0.0 };
+    }
+    if b.crouch_mode == HoldToggleMode::Toggle {
+        let down = (pad.buttons & LEFT_STICK) != 0;
+        if down && !l.crouch_prev {
+            l.crouch_latched = !l.crouch_latched;
+        }
+        l.crouch_prev = down;
+        if l.crouch_latched {
+            pad.buttons |= LEFT_STICK;
+        } else {
+            pad.buttons &= !LEFT_STICK;
+        }
+    }
 }
 
 
@@ -1766,18 +2545,53 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     if !enabled() {
         return None;
     }
-    // Capture Mouse1..Mouse5 clicks while `F10 -> Controls` is listening for a rebind.
+    // Capture Mouse1..Mouse5 clicks and scroll wheel while `F10 -> Controls` is listening for a rebind.
     if REBIND_CAPTURING.load(Acquire) {
         let mvk = match message {
             wm::WM_LBUTTONDOWN => Some(1u8),
             wm::WM_RBUTTONDOWN => Some(2u8),
             wm::WM_MBUTTONDOWN => Some(4u8),
             wm::WM_XBUTTONDOWN => Some(if ((wparam >> 16) & 0xffff) == 2 { 6u8 } else { 5u8 }),
+            wm::WM_MOUSEWHEEL => {
+                let delta = i32::from((wparam >> 16) as u16 as i16);
+                if delta > 0 {
+                    Some(WHEEL_UP)
+                } else if delta < 0 {
+                    Some(WHEEL_DOWN)
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         if let Some(vk) = mvk {
             REBIND_MOUSE_VK.store(vk, Release);
             return Some(0);
+        }
+    }
+    // When F10 is open (and not capturing a rebind), route Scroll Wheel and Mouse4/5 into F10 nav.
+    if MENU_OPEN.load(Relaxed) {
+        match message {
+            wm::WM_MOUSEWHEEL => {
+                let delta = i32::from((wparam >> 16) as u16 as i16);
+                if delta > 0 {
+                    MENU_WHEEL_STEPS.fetch_add(1, Relaxed);
+                } else if delta < 0 {
+                    MENU_WHEEL_STEPS.fetch_sub(1, Relaxed);
+                }
+                return Some(0);
+            }
+            wm::WM_XBUTTONDOWN => {
+                let which = ((wparam >> 16) & 0xffff) as u16;
+                let bit = if which == 2 {
+                    crate::settings::BACK
+                } else {
+                    crate::settings::CONFIRM
+                };
+                MENU_MOUSE_ACTIONS.fetch_or(bit, Release);
+                return Some(0);
+            }
+            _ => {}
         }
     }
     crate::mouselook::window_message(hwnd, message, lparam);
@@ -1804,7 +2618,9 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
             }
             wm::WM_KILLFOCUS => forget_buttons(),
             _ => {
-                super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
+                if !super::menumouse::window_message(ui, hwnd, message, wparam, lparam) {
+                    note_button(message, wparam);
+                }
             }
         }
         return None;
@@ -1816,6 +2632,11 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                 match wparam {
                     0x74 /* VK_F5 */ => {
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+                        larp_gpu::overlay::toast(
+                            "F5",
+                            if next { "Modo A Pe forcado: ON" } else { "Modo Veiculo normal: ON" },
+                            1600,
+                        );
                         tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
                     }
                     0x75 /* VK_F6 */ => {
@@ -1826,20 +2647,28 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                             // SAFETY: plain Win32 call on the window's thread; a system cursor.
                             unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
                         }
+                        larp_gpu::overlay::toast(
+                            "F6",
+                            if unlocked { "Cursor livre (destravado)" } else { "Cursor travado na mira" },
+                            1600,
+                        );
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                     }
                     0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
+                        larp_gpu::overlay::toast("F8", &format!("Auto-Center camera: {}", next.as_str()), 1600);
                     }
                     0xDB /* '[' */ if crate::mouselook::captured() => {
                         let sens = crate::mouselook::adjust_sensitivity(1.0 / 1.15);
                         let _ = set_aim_sensitivity(sens);
+                        larp_gpu::overlay::toast("MIRA", &format!("Sensibilidade: {sens:.4}"), 1400);
                         tracing::info!(aim_sensitivity = sens, "mouse and keyboard: AimSensitivity decreased ([)");
                     }
                     0xDD /* ']' */ if crate::mouselook::captured() => {
                         let sens = crate::mouselook::adjust_sensitivity(1.15);
                         let _ = set_aim_sensitivity(sens);
+                        larp_gpu::overlay::toast("MIRA", &format!("Sensibilidade: {sens:.4}"), 1400);
                         tracing::info!(aim_sensitivity = sens, "mouse and keyboard: AimSensitivity increased (])");
                     }
                     _ => {}
@@ -1888,6 +2717,22 @@ mod tests {
 
     #[test]
     fn parse_supports_extended_keys_and_vehicle_options() {
+        assert_eq!(HoldToggleMode::Hold.as_str(), "hold");
+        assert_eq!(HoldToggleMode::Toggle.as_str(), "toggle");
+        assert_eq!(HoldToggleMode::parse("toggle"), Some(HoldToggleMode::Toggle));
+        let v2 = parse(
+            "AimSensitivity = 0.002\nAimAdsScale = 0.65\nVehicleSensScale = 1.25\nFirstPersonSensScale = 0.9\n\
+             AimMode = toggle\nCrouchMode = toggle\nReload = R\nMeleeAttack = Z\nVehicleDuck = X\n",
+        )
+        .expect("v2 bindings should parse");
+        assert!((v2.aim.ads_scale - 0.65).abs() < 1e-5);
+        assert!((v2.aim.vehicle_scale - 1.25).abs() < 1e-5);
+        assert!((v2.aim.first_person_scale - 0.9).abs() < 1e-5);
+        assert_eq!(v2.aim_mode, HoldToggleMode::Toggle);
+        assert_eq!(v2.crouch_mode, HoldToggleMode::Toggle);
+        assert_eq!(v2.native_actions.reload, [b'R', 0]);
+        assert_eq!(v2.native_actions.melee_attack, [b'Z', 0]);
+        assert_eq!(v2.native_actions.vehicle_duck, [b'X', 0]);
         let b = parse(
             "KeyboardDriving = 0\n\
              VehicleAutoCenter = off\n\
@@ -1901,10 +2746,10 @@ mod tests {
         assert!(!b.vehicle.keyboard_driving);
         assert_eq!(b.vehicle.auto_center, AutoCenterMode::Off);
         assert_eq!(b.focus, vec![0x14, 5]);
-        assert_eq!(b.handbrake, 0);
-        assert_eq!(b.aircraft_yaw_left, 5);
-        assert_eq!(b.aircraft_yaw_right, 6);
-        assert_eq!(b.right_stick_mouse, 0xA4);
+        assert_eq!(b.handbrake, [0, 0]);
+        assert_eq!(b.aircraft_yaw_left, [5, 0]);
+        assert_eq!(b.aircraft_yaw_right, [6, 0]);
+        assert_eq!(b.right_stick_mouse, [0xA4, 0]);
     }
 
     #[test]
@@ -1918,8 +2763,25 @@ mod tests {
         assert_eq!(pad.left_y, 1.0);
         assert_eq!(pad.buttons, A, "Space sends A handbrake and suppresses X");
 
-        // Driving with Shift alone (A = Shift, Enter) leans forward without pressing A handbrake.
-        let lean_only = eval_pad(
+        // Driving while accelerating + Shift leans forward without pressing A handbrake.
+        let lean_moving = eval_pad(
+            &b,
+            |vk| key_held(&[ks(b'W'), ks(0xA0)], vk),
+            &[ks(b'W'), ks(0xA0)],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+        );
+        assert_eq!(lean_moving.right_trigger, 1.0);
+        assert_eq!(lean_moving.left_y, 1.0);
+        assert_eq!(lean_moving.buttons, 0, "Shift leans while accelerating without triggering A handbrake");
+
+        // Stationary in car (no W/S): Shift confirms prompts (A) cleanly under Auto mode.
+        let stationary_confirm = eval_pad(
             &b,
             |vk| key_held(&[ks(0xA0)], vk),
             &[ks(0xA0)],
@@ -1931,8 +2793,8 @@ mod tests {
             0,
             [0.0; 2],
         );
-        assert_eq!(lean_only.left_y, 1.0);
-        assert_eq!(lean_only.buttons, 0, "Shift leans while driving without triggering A handbrake");
+        assert_eq!(stationary_confirm.left_y, 0.0);
+        assert_eq!(stationary_confirm.buttons, A, "Stationary Shift confirms equipment/prompts in car");
 
         // Normal driving: LMB fires RB, RMB does not brake or press LB.
         let lmb = eval_pad(&b, |vk| vk == 1, &[], Seat::Driver, false, false, UiMode::None, PadState::default(), 0, [0.0; 2]);
@@ -2048,8 +2910,8 @@ mod tests {
         assert_eq!(parsed.sprint_mode, SprintMode::TapA);
         assert!(parsed.sprint.is_empty());
         assert_eq!(parsed.focus, vec![0x14, 5]);
-        assert_eq!(parsed.aircraft_yaw_left, b'Q');
-        assert_eq!(parsed.aircraft_yaw_right, b'E');
+        assert_eq!(parsed.aircraft_yaw_left, [b'Q', 0]);
+        assert_eq!(parsed.aircraft_yaw_right, [b'E', 0]);
 
         let updated = upsert_ini_key("# keep comment\nYawLeft = Q\nInvertY = 0\n", "AircraftYawLeft", &["YawLeft"], "Z");
         assert!(updated.contains("# keep comment"));
@@ -2069,7 +2931,20 @@ mod tests {
         assert_eq!(keys_of(C::LeftTrigger), vec![2]);
         assert_eq!(keys_of(C::LeftStickUp), vec![b'W']);
         assert_eq!(keys_of(C::Right), vec![b'E', 39]);
-        assert!(keys_of(C::RightStickUp).is_empty());
+        assert_eq!(keys_of(C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(C::RightStickRight), vec![b'L']);
+
+        // Custom primary + alternate keys for Right Stick (I/J/K/L) surface directly in on-screen prompts.
+        let custom_rs = parse("LookUp = I, Up\nLookDown = K, Down\nLookLeft = J, Q\nLookRight = L, E\n")
+            .expect("custom right-stick primary+alt parses");
+        let rs_bound = bound_keys_of(&custom_rs);
+        let rs_of = |c: C| rs_bound.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
+        assert_eq!(rs_of(C::RightStickUp), vec![b'I', 38]);
+        assert_eq!(rs_of(C::RightStickDown), vec![b'K', 40]);
+        assert_eq!(rs_of(C::RightStickLeft), vec![b'J', b'Q']);
+        assert_eq!(rs_of(C::RightStickRight), vec![b'L', b'E']);
 
         // Dedicated Sprint key in tap/holda mode also surfaces Shift on A prompts; click/hold (LS) does not.
         let tap_sprint = parse("Sprint = Shift\nSprintMode = tap\nA = Enter\n").expect("tap sprint parses");
@@ -2188,11 +3063,11 @@ mod tests {
         let b = parse(DEFAULT_BINDINGS_INI).expect("default bindings parse");
         assert!(b.native_actions.enabled);
         assert!(b.native_actions.wheel_weapon_switch);
-        assert_eq!(b.native_actions.headlights, b'H');
-        assert_eq!(b.native_actions.quick_throw, b'G');
-        assert_eq!(b.native_actions.switch_shoulder, b'X');
-        assert_eq!(b.native_actions.dive, 0x11);
-        assert_eq!(b.native_actions.vehicle_aim, 2);
+        assert_eq!(b.native_actions.headlights, [b'H', 0]);
+        assert_eq!(b.native_actions.quick_throw, [b'G', 0]);
+        assert_eq!(b.native_actions.switch_shoulder, [b'X', 0]);
+        assert_eq!(b.native_actions.dive, [0x11, 0]);
+        assert_eq!(b.native_actions.vehicle_aim, [2, 0]);
 
         // Aiming on foot (Mouse2 + X): X is suppressed from Xbox X so only native shoulder swap fires.
         let aim_x = eval_pad(
@@ -2258,6 +3133,148 @@ mod tests {
             [0.0; 2],
         );
         assert_eq!(off_aim_x.buttons & X, X);
+    }
+
+    #[test]
+    fn wave13_wasd_menu_phone_shift_car_mouse_side_and_alt_slots() {
+        let b = parse(DEFAULT_BINDINGS_INI).expect("default bindings parse");
+        assert!(b.wasd_menu_nav);
+        assert_eq!(b.vehicle_shift_confirm, VehicleShiftConfirm::Auto);
+        assert_eq!(b.menu_side_buttons, MenuSideButtons::ConfirmBack);
+        assert!(b.show_alt_prompt);
+
+        // 1. WASD acts as D-Pad on game menus (UiMode::Menu) and on cellphone in hand.
+        let menu_w = eval_pad_with_context(
+            &b,
+            |vk| vk == b'W',
+            &[ks(b'W')],
+            Seat::None,
+            false,
+            false,
+            UiMode::Menu,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            false,
+            false,
+        );
+        assert_eq!(menu_w.buttons & UP, UP);
+
+        let phone_d = eval_pad_with_context(
+            &b,
+            |vk| vk == b'D',
+            &[ks(b'D')],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            true,
+            false,
+        );
+        assert_eq!(phone_d.buttons & RIGHT, RIGHT);
+
+        // 2. Inside a moving car with cellphone open, Shift confirms (A) and Mouse4/Mouse5 confirm/cancel.
+        let car_phone_shift = eval_pad_with_context(
+            &b,
+            |vk| vk == b'W' || vk == 0x10 || vk == 0xA0,
+            &[ks(b'W'), ks(0xA0)],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            true,
+            false,
+        );
+        assert_eq!(car_phone_shift.buttons & A, A, "Shift confirms cellphone actions inside car");
+
+        let phone_m4 = eval_pad_with_context(
+            &b,
+            |vk| vk == 5,
+            &[],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            true,
+            false,
+        );
+        assert_eq!(phone_m4.buttons & A, A, "Mouse4 confirms on cellphone");
+        assert_eq!(phone_m4.buttons & (LEFT_STICK | RIGHT_STICK), 0, "Mouse4 does not trigger Focus while on phone");
+
+        let phone_m5 = eval_pad_with_context(
+            &b,
+            |vk| vk == 6,
+            &[],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            true,
+            false,
+        );
+        assert_eq!(phone_m5.buttons & B, B, "Mouse5 cancels on cellphone");
+        assert_eq!(phone_m5.buttons & RIGHT_SHOULDER, 0, "Mouse5 does not fire RB while on phone");
+
+        // 3. Car vs bike Ctrl horn fix: 4-wheel car keeps Ctrl -> LS (Horn); bike uses Ctrl for lean back.
+        let car_ctrl = eval_pad_with_context(
+            &b,
+            |vk| key_held(&[ks(0xA2)], vk),
+            &[ks(0xA2)],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            false,
+            false,
+        );
+        assert_eq!(car_ctrl.buttons & LEFT_STICK, LEFT_STICK, "4-wheel car Ctrl must honk (LS)");
+        assert_eq!(car_ctrl.left_y, 0.0);
+
+        let bike_ctrl = eval_pad_with_context(
+            &b,
+            |vk| key_held(&[ks(0xA2)], vk),
+            &[ks(0xA2)],
+            Seat::Driver,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            false,
+            true,
+        );
+        assert_eq!(bike_ctrl.buttons & LEFT_STICK, 0, "Bike Ctrl leans back without honking LS");
+        assert_eq!(bike_ctrl.left_y, -1.0);
+
+        // 4. Native vehicle defaults (Horn=E, Roof=T, Menu=Z, Duck=X, HoldThresholdMs=280).
+        assert_eq!(b.native_actions.vehicle_horn, [b'E', 0]);
+        assert_eq!(b.native_actions.convertible_roof, [b'T', 0]);
+        assert_eq!(b.native_actions.vehicle_menu, [b'Z', 0]);
+        assert_eq!(b.native_actions.vehicle_duck, [b'X', 0]);
+        assert_eq!(b.hold_threshold_ms, 280);
+
+        // 5. Two-slot editing preserves the untouched slot cleanly.
+        assert_eq!(apply_slot_edit(&[16, 13], 1, Some(5)), vec![16, 5]);
+        assert_eq!(apply_slot_edit(&[16, 13], 0, Some(b'E')), vec![b'E', 13]);
+        assert_eq!(apply_slot_edit(&[16, 13], 1, None), vec![16]);
+        assert_eq!(apply_slot_edit(&[16], 1, Some(5)), vec![16, 5]);
+        assert_eq!(apply_slot_edit(&[16], 1, Some(16)), vec![16]);
     }
 
     fn click_sprint_keys(b: &Bindings) -> Vec<u8> {

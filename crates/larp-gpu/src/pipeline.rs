@@ -1243,6 +1243,12 @@ pub(crate) fn save_lists_soon() {
     blobs::save_soon();
 }
 
+/// Wakes sleeping pipeline workers when entering a save-loading screen so
+/// `loading_worker_cap()` can drain queued PSOs immediately.
+pub(crate) fn wake_workers() {
+    make::wake_workers();
+}
+
 /// The pipelines' part of the report when the host device is removed
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {

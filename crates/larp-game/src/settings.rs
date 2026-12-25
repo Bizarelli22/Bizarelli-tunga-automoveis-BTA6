@@ -78,6 +78,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// Live adaptive blocking-flip frame pacer (`larp_gpu::frame::set_frame_pacing`).
+    FramePacing,
 }
 
 impl Target {
@@ -94,6 +96,7 @@ impl Target {
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::AntiLag => Some("on"),
+            Target::FramePacing => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -114,6 +117,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag
+            | Target::FramePacing
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
@@ -274,12 +278,467 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
-impl Setting {
-    /// Parsed and preserved in settings.ini, never listed by either settings UI.
-    pub const fn ini_only(&self) -> bool {
-        matches!(self.target, Target::FrameWarp)
+/// Qualitative resource cost tier for a graphics setting, shared as a
+/// compile-time single source of truth between the runtime F10 menu and
+/// Biza's Launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImpactLevel {
+    None,
+    Low,
+    Medium,
+    High,
+    VeryHigh,
+}
+
+impl ImpactLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::VeryHigh => "very_high",
+        }
     }
 
+    /// Compact ASCII tag for the fixed-width F10 overlay.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::None => "-",
+            Self::Low => "L",
+            Self::Medium => "M",
+            Self::High => "H",
+            Self::VeryHigh => "VH",
+        }
+    }
+}
+
+/// Validated per-subsystem cost estimate (`CPU`, `GPU`, `VRAM`, `RAM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Impact {
+    pub cpu: ImpactLevel,
+    pub gpu: ImpactLevel,
+    pub vram: ImpactLevel,
+    pub ram: ImpactLevel,
+}
+
+impl Impact {
+    pub const fn new(
+        cpu: ImpactLevel,
+        gpu: ImpactLevel,
+        vram: ImpactLevel,
+        ram: ImpactLevel,
+    ) -> Self {
+        Self { cpu, gpu, vram, ram }
+    }
+}
+
+/// Canonical graphics quality preset tiers. None of these presets touch
+/// output resolution, upscaler mode, frame generation, or frame-rate cap so
+/// visual/FPS scaling stays honest and strictly monotonic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetId {
+    Low,
+    Medium,
+    High,
+    Ultra,
+}
+
+impl PresetId {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Low => "Maximum native FPS: trims CPU draw distance/crowds/BVH and GPU shadows, GI, reflections, water and volumetrics.",
+            Self::Medium => "Balanced 8 GB VRAM sweet-spot: crisp lighting, shadows and water with smooth 6-core and RDNA2/RTX pacing.",
+            Self::High => "High PC fidelity: high shadows, GI, reflections, water, RT and 100% draw distance and population.",
+            Self::Ultra => "Maximum safe fidelity (12+ GB VRAM recommended; GI capped at high to prevent Series S blue light-bleed).",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "low" | "baixo" => Some(Self::Low),
+            "medium" | "med" | "medio" | "médio" => Some(Self::Medium),
+            "high" | "alto" => Some(Self::High),
+            "ultra" | "max" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    pub const fn entries(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Low => PRESET_LOW,
+            Self::Medium => PRESET_MEDIUM,
+            Self::High => PRESET_HIGH,
+            Self::Ultra => PRESET_ULTRA,
+        }
+    }
+}
+
+/// Keys managed by every canonical quality preset (`Low`/`Medium`/`High`/`Ultra`).
+/// Resetting a preset to `default` restores all of these keys to `default`
+/// without altering resolution, upscaler, frame generation, or controls.
+pub const PRESET_LOW: &[(&str, &str)] = &[
+    // CPU + Draw / Population levers
+    ("draw_scale", "60%"),
+    ("crowd_density", "40%"),
+    ("traffic_density", "50%"),
+    ("bvh_quality", "low"),
+    ("tree_quality", "low"),
+    ("tree_tessellation_enabled", "off"),
+    ("imposter_quality", "low"),
+    ("vehicle_hd_count", "1"),
+    ("vehicle_lod_bias", "-0.5"),
+    ("hair_simulation_quality", "low"),
+    ("hair_gpu_memory_budget", "low"),
+    ("max_tex_upgrades_per_frame", "5"),
+    // Shadows & Ray Tracing
+    ("directional_shadow_quality", "low"),
+    ("local_shadow_quality", "low"),
+    ("shadow_soft_shadows", "low"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_alpha_shadow_quality", "low"),
+    ("shadow_long_shadows", "off"),
+    ("shadow_particle_shadows", "off"),
+    ("directional_screen_space_shadow_quality", "0"),
+    ("world_height_shadow_quality", "0"),
+    ("rt_directional_shadows", "low"),
+    ("rt_local_shadows", "low"),
+    ("rt_lod_light_shadows", "off"),
+    ("rt_dynamic_shadows", "off"),
+    // Lighting, GI & Reflections
+    ("global_illumination_quality", "low"),
+    ("lighting_quality", "low"),
+    ("reflection_quality", "low"),
+    ("mirror_quality", "low"),
+    ("ssro_sample_count", "1"),
+    ("subsurface_scatter_quality", "low"),
+    ("alpha_transmission", "low"),
+    // Volumetrics & Water
+    ("volumetrics_quality", "low"),
+    ("volumetrics_lighting_quality", "low"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("water_quality", "low"),
+    ("water_lighting_quality", "low"),
+    ("water_reflection_res_x", "256"),
+    ("water_reflection_res_y", "128"),
+    ("water_reflection_ssr", "off"),
+    ("water_simulation_quality", "low"),
+    ("water_surface_wave_sim_quality", "low"),
+    ("water_tessellation_quality", "low"),
+    // Geometry, Materials & Effects
+    ("particle_quality", "low"),
+    ("decal_quality", "low"),
+    ("pom_quality", "low"),
+    ("tessellation", "low"),
+    ("deepsurface_quality", "low"),
+    ("fur_display_quality", "low"),
+    ("timecycle_quality", "low"),
+    ("lens_flares_screen_res_div_exponent", "3"),
+];
+
+pub const PRESET_MEDIUM: &[(&str, &str)] = &[
+    ("draw_scale", "80%"),
+    ("crowd_density", "75%"),
+    ("traffic_density", "85%"),
+    ("bvh_quality", "medium"),
+    ("tree_quality", "medium"),
+    ("tree_tessellation_enabled", "off"),
+    ("imposter_quality", "high"),
+    ("vehicle_hd_count", "3"),
+    ("vehicle_lod_bias", "0"),
+    ("hair_simulation_quality", "medium"),
+    ("hair_gpu_memory_budget", "medium"),
+    ("max_tex_upgrades_per_frame", "10"),
+    ("directional_shadow_quality", "medium"),
+    ("local_shadow_quality", "low"),
+    ("shadow_soft_shadows", "medium"),
+    ("shadow_grass_shadows", "medium"),
+    ("shadow_alpha_shadow_quality", "medium"),
+    ("shadow_long_shadows", "off"),
+    ("shadow_particle_shadows", "off"),
+    ("directional_screen_space_shadow_quality", "1"),
+    ("world_height_shadow_quality", "1"),
+    ("rt_directional_shadows", "medium"),
+    ("rt_local_shadows", "low"),
+    ("rt_lod_light_shadows", "off"),
+    ("rt_dynamic_shadows", "on"),
+    ("global_illumination_quality", "medium"),
+    ("lighting_quality", "medium"),
+    ("reflection_quality", "medium"),
+    ("mirror_quality", "medium"),
+    ("ssro_sample_count", "2"),
+    ("subsurface_scatter_quality", "high"),
+    ("alpha_transmission", "high"),
+    ("volumetrics_quality", "medium"),
+    ("volumetrics_lighting_quality", "medium"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("water_quality", "medium"),
+    ("water_lighting_quality", "medium"),
+    ("water_reflection_res_x", "512"),
+    ("water_reflection_res_y", "256"),
+    ("water_reflection_ssr", "on"),
+    ("water_simulation_quality", "medium"),
+    ("water_surface_wave_sim_quality", "medium"),
+    ("water_tessellation_quality", "medium"),
+    ("particle_quality", "high"),
+    ("decal_quality", "medium"),
+    ("pom_quality", "medium"),
+    ("tessellation", "medium"),
+    ("deepsurface_quality", "medium"),
+    ("fur_display_quality", "medium"),
+    ("timecycle_quality", "medium"),
+    ("lens_flares_screen_res_div_exponent", "2"),
+];
+
+pub const PRESET_HIGH: &[(&str, &str)] = &[
+    ("draw_scale", "100%"),
+    ("crowd_density", "100%"),
+    ("traffic_density", "100%"),
+    ("bvh_quality", "high"),
+    ("tree_quality", "high"),
+    ("tree_tessellation_enabled", "on"),
+    ("imposter_quality", "high"),
+    ("vehicle_hd_count", "4"),
+    ("vehicle_lod_bias", "0"),
+    ("hair_simulation_quality", "high"),
+    ("hair_gpu_memory_budget", "high"),
+    ("max_tex_upgrades_per_frame", "20"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "high"),
+    ("shadow_soft_shadows", "high"),
+    ("shadow_grass_shadows", "high"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("directional_screen_space_shadow_quality", "2"),
+    ("world_height_shadow_quality", "2"),
+    ("rt_directional_shadows", "high"),
+    ("rt_local_shadows", "high"),
+    ("rt_lod_light_shadows", "on"),
+    ("rt_dynamic_shadows", "on"),
+    ("global_illumination_quality", "high"),
+    ("lighting_quality", "high"),
+    ("reflection_quality", "high"),
+    ("mirror_quality", "high"),
+    ("ssro_sample_count", "4"),
+    ("subsurface_scatter_quality", "high"),
+    ("alpha_transmission", "high"),
+    ("volumetrics_quality", "high"),
+    ("volumetrics_lighting_quality", "high"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("water_quality", "high"),
+    ("water_lighting_quality", "high"),
+    ("water_reflection_res_x", "1024"),
+    ("water_reflection_res_y", "512"),
+    ("water_reflection_ssr", "on"),
+    ("water_simulation_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+    ("water_tessellation_quality", "high"),
+    ("particle_quality", "high"),
+    ("decal_quality", "high"),
+    ("pom_quality", "high"),
+    ("tessellation", "high"),
+    ("deepsurface_quality", "high"),
+    ("fur_display_quality", "high"),
+    ("timecycle_quality", "high"),
+    ("lens_flares_screen_res_div_exponent", "1"),
+];
+
+pub const PRESET_ULTRA: &[(&str, &str)] = &[
+    ("draw_scale", "125%"),
+    ("crowd_density", "125%"),
+    ("traffic_density", "125%"),
+    ("bvh_quality", "ultra"),
+    ("tree_quality", "ultra"),
+    ("tree_tessellation_enabled", "on"),
+    ("imposter_quality", "ultra"),
+    ("vehicle_hd_count", "6"),
+    ("vehicle_lod_bias", "0.5"),
+    ("hair_simulation_quality", "ultra"),
+    ("hair_gpu_memory_budget", "ultra"),
+    ("max_tex_upgrades_per_frame", "40"),
+    ("directional_shadow_quality", "ultra"),
+    ("local_shadow_quality", "ultra"),
+    ("shadow_soft_shadows", "ultra"),
+    ("shadow_grass_shadows", "ultra"),
+    ("shadow_alpha_shadow_quality", "ultra"),
+    ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("directional_screen_space_shadow_quality", "3"),
+    ("world_height_shadow_quality", "3"),
+    ("rt_directional_shadows", "ultra"),
+    ("rt_local_shadows", "ultra"),
+    ("rt_lod_light_shadows", "on"),
+    ("rt_dynamic_shadows", "on"),
+    // Kept at `high` even in Ultra to prevent the known Series S blue light-bleed artifact;
+    // users on Series X / 16+ GB can still override `global_illumination_quality = ultra` manually.
+    ("global_illumination_quality", "high"),
+    ("lighting_quality", "ultra"),
+    ("reflection_quality", "ultra"),
+    ("mirror_quality", "ultra"),
+    ("ssro_sample_count", "8"),
+    ("subsurface_scatter_quality", "ultra"),
+    ("alpha_transmission", "ultra"),
+    ("volumetrics_quality", "ultra"),
+    ("volumetrics_lighting_quality", "ultra"),
+    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    ("water_quality", "ultra"),
+    ("water_lighting_quality", "ultra"),
+    ("water_reflection_res_x", "2048"),
+    ("water_reflection_res_y", "1024"),
+    ("water_reflection_ssr", "on"),
+    ("water_simulation_quality", "ultra"),
+    ("water_surface_wave_sim_quality", "ultra"),
+    ("water_tessellation_quality", "ultra"),
+    ("particle_quality", "ultra"),
+    ("decal_quality", "ultra"),
+    ("pom_quality", "ultra"),
+    ("tessellation", "ultra"),
+    ("deepsurface_quality", "ultra"),
+    ("fur_display_quality", "ultra"),
+    ("timecycle_quality", "ultra"),
+    ("lens_flares_screen_res_div_exponent", "0"),
+];
+
+impl Setting {
+    /// Verified title settings block fields with no reader in retail 1.0.2.1.
+    /// Hidden from all UI menus and never written into the live block, while
+    /// legacy `settings.ini` entries remain tolerated without errors.
+    pub const fn is_noop(&self) -> bool {
+        matches!(
+            self.key.as_bytes(),
+            b"desired_fps"
+                | b"graphics_quality_preset"
+                | b"texture_quality"
+                | b"sharpen_intensity"
+        )
+    }
+
+    /// Parsed and preserved in settings.ini, never listed by either settings UI.
+    pub const fn ini_only(&self) -> bool {
+        matches!(self.target, Target::FrameWarp) || self.is_noop()
+    }
+
+    /// Validated per-subsystem cost estimate (`CPU`, `GPU`, `VRAM`, `RAM`).
+    pub const fn impact(&self) -> Impact {
+        use ImpactLevel::*;
+        match self.key.as_bytes() {
+            // Output / Upscaling / Presentation
+            b"resolution" => Impact::new(Low, VeryHigh, VeryHigh, Low),
+            b"upscaler" => Impact::new(Low, VeryHigh, Medium, Low),
+            b"upscaler_mode" | b"scaling_mode" => Impact::new(Low, VeryHigh, High, Low),
+            b"frame_generation" => Impact::new(Medium, Medium, High, Low),
+            b"frame_generator" => Impact::new(Low, Low, Medium, Low),
+            b"ray_reconstruction" => Impact::new(Low, High, High, Low),
+            b"hdr" => Impact::new(None, Low, Low, None),
+            b"display_mode" | b"frame_rate" | b"sync_interval" => Impact::new(Low, None, None, None),
+            b"upscaler_sharpening" | b"upscaler_sharpener" | b"gamma" => Impact::new(None, Low, None, None),
+            b"reflex" | b"anti_lag" | b"frame_pacing" | b"frame_warp" => Impact::new(Low, None, None, None),
+            b"taa" | b"vrs_enabled" => Impact::new(None, Medium, Low, None),
+            // Textures & Streaming (VRAM / RAM heavy)
+            b"texture_detail" => Impact::new(Low, Low, VeryHigh, Medium),
+            b"ped_max_texture_quality"
+            | b"ped_prop_max_texture_quality"
+            | b"vehicle_max_texture_quality"
+            | b"weapon_max_texture_quality"
+            | b"decoration_resolution_shift" => Impact::new(Low, Low, High, Medium),
+            b"texture_streaming_quality" | b"max_tex_upgrades_per_frame" => Impact::new(Medium, Low, High, High),
+            b"manual_mip_bias" => Impact::new(None, Low, Medium, None),
+            b"tex_lod_scale_global"
+            | b"tex_lod_scale_mat_high"
+            | b"tex_lod_scale_mat_med"
+            | b"tex_lod_scale_mat_low"
+            | b"tex_lod_scale_buildings"
+            | b"tex_lod_scale_objects"
+            | b"tex_lod_scale_hd"
+            | b"tex_lod_scale_orphan_hd"
+            | b"tex_lod_scale_lod"
+            | b"tex_lod_scale_slod1"
+            | b"tex_lod_scale_slod2"
+            | b"tex_lod_scale_slod3"
+            | b"tex_lod_scale_slod4" => Impact::new(Low, Low, Medium, Medium),
+            // CPU-heavy world, geometry & population levers
+            b"draw_scale" | b"lod_scale" => Impact::new(VeryHigh, High, Medium, Medium),
+            b"crowd_density" | b"traffic_density" => Impact::new(VeryHigh, Medium, Medium, High),
+            b"grass_lod" | b"small_cull_threshold" => Impact::new(High, High, Low, Low),
+            b"bvh_quality" => Impact::new(High, VeryHigh, High, Medium),
+            b"tree_quality" | b"imposter_quality" => Impact::new(High, High, Medium, Low),
+            b"tree_tessellation_enabled" | b"tessellation" => Impact::new(Low, High, Low, None),
+            b"vehicle_hd_count" | b"vehicle_lod_bias" => Impact::new(High, Medium, High, Medium),
+            b"hair_simulation_quality" => Impact::new(Medium, High, Low, Low),
+            b"hair_quality" => Impact::new(Low, Medium, Low, None),
+            b"hair_gpu_memory_budget" => Impact::new(Low, Medium, High, Low),
+            // Ray Tracing, GI, Shadows & Reflections (GPU + VRAM heavy)
+            b"global_illumination_quality" => Impact::new(Low, VeryHigh, High, Low),
+            b"reflection_quality" | b"ssro_sample_count" => Impact::new(Low, VeryHigh, High, Low),
+            b"mirror_quality" => Impact::new(Medium, High, Medium, Low),
+            b"directional_shadow_quality" | b"local_shadow_quality" => Impact::new(Medium, VeryHigh, High, Low),
+            b"rt_directional_shadows" | b"rt_local_shadows" => Impact::new(Medium, VeryHigh, Medium, Low),
+            b"rt_lod_light_shadows" | b"rt_dynamic_shadows" => Impact::new(Medium, High, Low, Low),
+            b"shadow_soft_shadows"
+            | b"shadow_grass_shadows"
+            | b"shadow_alpha_shadow_quality"
+            | b"shadow_long_shadows"
+            | b"directional_screen_space_shadow_quality"
+            | b"world_height_shadow_quality" => Impact::new(Low, High, Medium, None),
+            b"shadow_alpha_tinted_shadows" | b"shadow_particle_shadows" => Impact::new(Low, Medium, Low, None),
+            // Volumetrics & Water
+            b"volumetrics_quality"
+            | b"volumetrics_lighting_quality"
+            | b"volumetrics_raymarch_resolution_unclamped" => Impact::new(Low, VeryHigh, Medium, None),
+            b"water_quality"
+            | b"water_lighting_quality"
+            | b"water_reflection_ssr"
+            | b"water_tessellation_quality" => Impact::new(Low, High, Medium, None),
+            b"water_reflection_res_x" | b"water_reflection_res_y" => Impact::new(Low, High, High, None),
+            b"water_simulation_quality" | b"water_surface_wave_sim_quality" => Impact::new(Medium, Medium, Low, Low),
+            // Lighting, Shaders, Particles & PostFX
+            b"lighting_quality" | b"subsurface_scatter_quality" | b"pom_quality" => {
+                Impact::new(Low, High, Low, None)
+            }
+            b"alpha_transmission"
+            | b"deepsurface_quality"
+            | b"fur_display_quality"
+            | b"particle_quality"
+            | b"particle_lighting_quality"
+            | b"decal_quality"
+            | b"timecycle_quality" => Impact::new(Low, Medium, Low, Low),
+            b"motion_blur"
+            | b"motion_blur_limit"
+            | b"motion_blur_scale"
+            | b"depth_of_field"
+            | b"vignette"
+            | b"aim_vignette"
+            | b"dark_edges"
+            | b"heat_haze"
+            | b"lens_flares_screen_res_div_exponent"
+            | b"map_msaa" => Impact::new(None, Low, Low, None),
+            b"damage_models_enabled" => Impact::new(Low, Low, Low, Low),
+            b"async_compute_enabled" | b"transfer_queues_enabled" => Impact::new(Low, Medium, None, None),
+            b"first_person" => Impact::new(None, None, None, None),
+            _ => Impact::new(None, None, None, None),
+        }
+    }
 
     /// Whether the option is given at the launch alone, by its environment
     /// variable: the output size, which the launcher passes through
@@ -535,6 +994,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_ANTI_LAG"),
     },
     Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Smooth frame pacing",
+        about: "Adaptive blocking-flip controller that smooths frametime transitions and prevents abrupt drops without lowering the peak FPS cap.",
+        target: Target::FramePacing,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_PACING"),
+    },
+    Setting {
         key: "frame_warp",
         page: Page::Untested,
         label: "Reflex 2 Frame Warp (Experimental)",
@@ -745,6 +1214,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination (high recommended on Series S; ultra can cause blue light-bleed).", 0x4a8, Kind::I32, QUALITY, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
+    untested("hair_quality", "Hair quality", "Quality of character hair rendering.", 0x4b0, Kind::I32, QUALITY, When::Reset),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
@@ -785,6 +1255,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
+    untested("particle_lighting_quality", "Particle lighting quality", "Quality of dynamic lighting on rain, smoke, spray and sparks.", 0x578, Kind::I32, QUALITY, When::Now),
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
@@ -882,6 +1353,115 @@ mod tests {
             assert!(SETTINGS[n + 1..].iter().all(|o| o.key != s.key), "{}", s.key);
             if let Some(env) = s.env {
                 assert!(SETTINGS[n + 1..].iter().all(|o| o.env != Some(env)), "{env}");
+            }
+        }
+    }
+
+    #[test]
+    fn noops_are_hidden_from_ui_and_never_in_presets() {
+        let noops = [
+            "desired_fps",
+            "graphics_quality_preset",
+            "texture_quality",
+            "sharpen_intensity",
+        ];
+        for key in noops {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(s.is_noop(), "{key} must be marked noop");
+            assert!(s.ini_only(), "{key} must be ini_only");
+        }
+        let non_noop_count = SETTINGS.iter().filter(|s| !s.is_noop()).count();
+        assert_eq!(non_noop_count + noops.len(), SETTINGS.len());
+    }
+
+    #[test]
+    fn canonical_presets_are_valid_consistent_and_monotonic() {
+        let forbidden = [
+            "resolution",
+            "upscaler",
+            "upscaler_mode",
+            "frame_generation",
+            "frame_generator",
+            "frame_rate",
+            "display_mode",
+            "hdr",
+            "taa",
+            "texture_detail",
+        ];
+        let base_keys: Vec<&str> = PRESET_LOW.iter().map(|(k, _)| *k).collect();
+        assert!(base_keys.len() >= 40, "expected rich real preset levers");
+
+        for preset in PresetId::ALL {
+            let entries = preset.entries();
+            let keys: Vec<&str> = entries.iter().map(|(k, _)| *k).collect();
+            assert_eq!(
+                keys, base_keys,
+                "preset {:?} must cover identical key set so switching leaves zero stale overrides",
+                preset
+            );
+            for &(key, val) in entries {
+                assert!(
+                    !forbidden.contains(&key),
+                    "preset {:?} must not tamper with {key}",
+                    preset
+                );
+                let def = SETTINGS
+                    .iter()
+                    .find(|s| s.key == key)
+                    .unwrap_or_else(|| panic!("preset {:?} references unknown key {key}", preset));
+                assert!(!def.is_noop(), "preset {:?} references noop {key}", preset);
+                assert!(!def.ini_only(), "preset {:?} references ini_only {key}", preset);
+                assert!(!def.at_launch(), "preset {:?} references launch-only {key}", preset);
+                assert!(
+                    def.choices.iter().any(|c| c.text == val),
+                    "preset {:?} has invalid value `{val}` for {key}",
+                    preset
+                );
+            }
+        }
+
+        // Verify strict quality monotonicity across Low <= Medium <= High <= Ultra.
+        // (`lens_flares_screen_res_div_exponent` is an inverse divisor: lower value = higher res.)
+        for i in 0..base_keys.len() {
+            let key = base_keys[i];
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let vals: Vec<f64> = PresetId::ALL
+                .iter()
+                .map(|p| {
+                    let txt = p.entries()[i].1;
+                    def.choices.iter().find(|c| c.text == txt).unwrap().value
+                })
+                .collect();
+            if key == "lens_flares_screen_res_div_exponent" {
+                assert!(
+                    vals.windows(2).all(|w| w[0] >= w[1]),
+                    "{key} must decrease divisor from Low to Ultra: {vals:?}"
+                );
+            } else {
+                assert!(
+                    vals.windows(2).all(|w| w[0] <= w[1]),
+                    "{key} must be monotonically non-decreasing from Low to Ultra: {vals:?}"
+                );
+            }
+        }
+        assert_eq!(PresetId::parse("low"), Some(PresetId::Low));
+        assert_eq!(PresetId::parse("ULTRA"), Some(PresetId::Ultra));
+        assert_eq!(PresetId::parse("unknown"), None);
+    }
+
+    #[test]
+    fn every_ui_setting_has_defined_impact() {
+        for s in SETTINGS.iter().filter(|s| !s.ini_only()) {
+            let imp = s.impact();
+            if s.key != "first_person" {
+                assert!(
+                    imp.cpu != ImpactLevel::None
+                        || imp.gpu != ImpactLevel::None
+                        || imp.vram != ImpactLevel::None
+                        || imp.ram != ImpactLevel::None,
+                    "UI setting {} is missing Impact classification",
+                    s.key
+                );
             }
         }
     }

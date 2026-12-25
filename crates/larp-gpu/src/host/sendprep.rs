@@ -44,13 +44,17 @@ fn min_weight() -> u64 {
 const MAX_TRIES: usize = 4;
 
 /// The switch's value, read once.
+/// Defaults to `OFF` because splitting each frame into 16+ D3D12 submissions
+/// burns ~1.5-2.5 ms/frame CPU overhead on CPU-bound systems (`gpu_wait = 0.0 ms`);
+/// A/B Wave 10E measured +4.9% FPS, +19.4% 1% Low, +30.6% 0.1% Low with `OFF`.
+/// Set `LARP_SEND_AS_PREPARED=1` (or `on`) for GPU-bound 4K workloads.
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "0" | "off" => OFF,
+            "1" | "on" | "true" | "live" => LIVE,
             "report" => REPORT,
-            _ => LIVE,
+            _ => OFF,
         };
         if m != OFF {
             FIRST_FRAME.store(crate::frame::current(), Relaxed);

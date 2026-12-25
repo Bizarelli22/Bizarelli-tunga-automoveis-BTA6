@@ -253,7 +253,7 @@ fn windows_switch(name: &str) -> bool {
 /// Exact: no instruction moves. On by default on Windows, off under Wine (never measured
 /// under vkd3d-proton); `0` / `1` override. Part of the translation: the shader cache keys
 /// on it ([`crate::SWITCHES`], and its effective value on this host).
-/// Ported from upstream larpcity/larp ca64b8f7 (cool_fox 1e316adbe).
+/// Ported from upstream upstream/larp ca64b8f7 (cool_fox 1e316adbe).
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
@@ -1365,7 +1365,7 @@ fn one_console_wave(native: &NativeProgram) -> bool {
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
 }
 
-/// Adapted from LarpCity #6131 and #6509. Never use a known unsafe split form on a
+/// Adapted from upstream #6131 and #6509. Never use a known unsafe split form on a
 /// 32-lane host. Preserve the existing fallback on a 64-lane host trying its 32-lane retry.
 #[cfg(test)]
 fn paired_or_refused(

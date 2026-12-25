@@ -535,7 +535,8 @@ impl Recording {
             }
             self.waiters.fetch_add(1, AcqRel);
             // (Timed: a chunk handed after the check is told too, but a
-            // claim of ours races the thread that takes it.)
+            // claim of ours races the thread that takes it. 2 ms prevents
+            // spin-wake contention on 6-core CPUs.)
             let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(2));
             self.waiters.fetch_sub(1, Release);
             drop(res);
@@ -687,21 +688,37 @@ fn threads() -> usize {
     {
         return n.min(MOST_THREADS);
     }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    let cpus = larp_core::logical_cpus();
+    // Empirical sizing:
+    // - 6C/12T (12 logical): 6 translators beat 10 (+5.4% city FPS) by avoiding
+    //   core oversubscription.
+    // - 6C/6T & 4C/8T (5..=8 logical): 4 translators avoids `thin_wait_ms`
+    //   starvation behind 5 subrender workers (Wave 9B: 3 translators caused
+    //   34 `thin_wait_ms` hitches when subrender ran faster).
+    // - <=4 logical: 2 translators; >=13 logical (8C/16T+): 8 translators.
+    if cpus <= 4 {
+        2
+    } else if cpus <= 8 {
+        4
+    } else if cpus <= 12 {
+        6
+    } else {
+        8
+    }
 }
 
 fn start() {
+    let cpus = larp_core::logical_cpus();
     let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let boost_prio = match std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim) {
+        Some("0" | "normal" | "off" | "NORMAL" | "OFF") => false,
+        Some("1" | "above_normal" | "high" | "on" | "ABOVE_NORMAL" | "HIGH" | "ON") => true,
+        // On <=8 logical CPUs (e.g. 6C/6T, 4C/8T), boosting translator threads
+        // above NORMAL starves RAGE's 5 subrender threads under zero-wait
+        // Hardware Independent Flip (Wave 9C A/B: +26.5% FPS and -81% game
+        // hitches at NORMAL priority). Keep ABOVE_NORMAL on >=9 logical CPUs.
+        _ => cpus >= 9,
+    };
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")

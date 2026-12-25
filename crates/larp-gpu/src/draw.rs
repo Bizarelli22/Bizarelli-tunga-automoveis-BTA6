@@ -601,7 +601,7 @@ pub(crate) struct State {
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
     fed_held: (u64, usize),
-    /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`larpcity/larp#4234`).
+    /// `HostList::id` for which `kept_ptrs`, `noted_pipelines`, and `kept_unk` apply (`upstream PR #4234`).
     kept_list: u64,
     /// Raw COM pointers already kept on `kept_list`.
     kept_ptrs: crate::host::FastSet<usize>,
@@ -5274,7 +5274,7 @@ impl State {
 
     /// Where `p` is the title's hair resolve, note the two hair colour LUTs
     /// it reads so `copy_texture_region` snapshots them at recording time
-    /// instead of submission (`#1881` / `larpcity/larp#3450`).
+    /// instead of submission (`#1881` / `upstream PR #3450`).
     fn note_hair_tables(&self, p: &HostPipeline) {
         if !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
             return;

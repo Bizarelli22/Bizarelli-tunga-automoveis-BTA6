@@ -585,7 +585,7 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     } else if parallelism >= 8 {
         (parallelism / 2).max(4)
     } else {
-        parallelism.max(1)
+        (parallelism / 2).max(1)
     };
     cpu_cap.min(memory_cap(ram_gib))
 }
@@ -618,7 +618,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let parallelism = larp_core::logical_cpus();
         let ecores = crate::modules::placement::background_ecores_count();
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
@@ -920,7 +920,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            // 4 priority classes: -1=Low(0), 0=Normal(1), 1=High(2), 2=Realtime(3) (larpcity #4014).
+            // 4 priority classes: -1=Low(0), 0=Normal(1), 1=High(2), 2=Realtime(3) (upstream #4014).
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
@@ -1787,7 +1787,8 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(128), 32), 8);
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 8), 4);
-        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
+        assert_eq!(dstorage_workers_for(Some(32), 6), 3);
+        assert_eq!(dstorage_workers_for(Some(32), 4), 2);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
 
         assert_eq!(staging_floor(Some(8)), 32 << 20);

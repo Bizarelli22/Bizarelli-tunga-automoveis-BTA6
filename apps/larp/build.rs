@@ -34,6 +34,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:bta6_set_phone_active");
         let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("bta6.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());

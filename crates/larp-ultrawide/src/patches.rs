@@ -1,4 +1,4 @@
-//! The GTA VI v1.0.2.1 patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
+//! The retail build 1.0.2.1 display/aspect patches. Each group is one function returning (rva, expected bytes, new bytes) edits;
 //! `patch_list` collects the groups the options ask for and checks every expected byte first (a different
 //! game build, or an exe that is already patched, changes nothing). To add a fix: write a group function,
 //! call it from `patch_list` under its option, add the key to options.rs.
@@ -1334,7 +1334,9 @@ mod output_tests {
     fn output_dump() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        let path = std::env::temp_dir().join("bta6_out_patch.bin");
+        std::fs::write(&path, &new).unwrap();
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

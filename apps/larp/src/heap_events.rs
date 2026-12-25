@@ -334,6 +334,7 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
     heapfeed::transient_pool((pool, pool + bytes));
     heapfeed::flipped();
+    larp_loader::spin_fixes::notify_frameheap_flip();
 }
 
 /// The line of what the detours saw ([`SEEN`]).

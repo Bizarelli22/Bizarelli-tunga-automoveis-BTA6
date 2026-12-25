@@ -2,7 +2,7 @@
 //!
 //! Keeps our proven pad-emulation layer (`gameinput::mnk`), 1:1 `look_pull` mouse
 //! aiming (`mouselook`), Darner map/menu mouse, `VehicleAutoCenter`, and full
-//! Xbox/PS5 controller coexistence completely intact, while hooking GTA VI's
+//! Xbox/PS5 controller coexistence completely intact, while hooking the title's
 //! per-frame input update (`0x142232ff0`) for two targeted purposes:
 //!
 //! 1. **Instant (0 ms) read-only active-context minigame detection:** inspects
@@ -129,6 +129,14 @@ const HASH_SWITCH_SHOULDER: u32 = 0x827e_9ee8;
 const HASH_DIVE: u32 = 0x0605_2d11;
 const HASH_VEH_CAR_AIM: u32 = 0x6777_b840;
 const HASH_VEH_BOAT_AIM: u32 = 0x92f5_f01e;
+const HASH_RELOAD: u32 = joaat("INPUT_RELOAD");
+const HASH_MELEE_ATTACK_LIGHT: u32 = joaat("INPUT_MELEE_ATTACK_LIGHT");
+const HASH_MELEE_ATTACK_HEAVY: u32 = joaat("INPUT_MELEE_ATTACK_HEAVY");
+const HASH_MELEE_ATTACK_ALTERNATE: u32 = joaat("INPUT_MELEE_ATTACK_ALTERNATE");
+const HASH_VEH_DUCK: u32 = joaat("INPUT_VEH_DUCK");
+const HASH_VEH_HORN: u32 = joaat("INPUT_VEH_HORN");
+const HASH_VEH_ROOF: u32 = joaat("INPUT_VEH_ROOF");
+const HASH_VEH_OPEN_MENU: u32 = joaat("INPUT_VEH_OPEN_VEHICLE_MENU");
 
 /// Minigame right-stick actions that require a steady positional 360-degree stick
 /// (dual-stick and single-stick lockpicking, car slimjim/hotwire, safe cracking,
@@ -217,6 +225,20 @@ const CAMERA_LOOK_RIGHT_STICK_HASHES: &[u32] = &[
     joaat("INPUT_AIM_LOOK_UD"),
 ];
 
+/// Cellphone navigation controls active only while the protagonist's phone is raised.
+const PHONE_NAV_HASHES: &[u32] = &[
+    joaat("INPUT_PHONE_UP"),
+    joaat("INPUT_PHONE_DOWN"),
+    joaat("INPUT_PHONE_LEFT"),
+    joaat("INPUT_PHONE_RIGHT"),
+    joaat("INPUT_PHONE_SELECT"),
+    joaat("INPUT_CELLPHONE_UP"),
+    joaat("INPUT_CELLPHONE_DOWN"),
+    joaat("INPUT_CELLPHONE_LEFT"),
+    joaat("INPUT_CELLPHONE_RIGHT"),
+    joaat("INPUT_CELLPHONE_SELECT"),
+];
+
 /// Logical action slots.
 const SLOT_WHEEL_NEXT_FOOT: usize = 0;
 const SLOT_WHEEL_PREV_FOOT: usize = 1;
@@ -227,10 +249,16 @@ const SLOT_QUICK_THROW: usize = 5;
 const SLOT_SWITCH_SHOULDER: usize = 6;
 const SLOT_DIVE: usize = 7;
 const SLOT_VEHICLE_AIM: usize = 8;
-const SLOT_COUNT: usize = 9;
+const SLOT_RELOAD: usize = 9;
+const SLOT_MELEE_ATTACK: usize = 10;
+const SLOT_VEHICLE_DUCK: usize = 11;
+const SLOT_VEHICLE_HORN: usize = 12;
+const SLOT_CONVERTIBLE_ROOF: usize = 13;
+const SLOT_VEHICLE_MENU: usize = 14;
+const SLOT_COUNT: usize = 15;
 
 /// Existing-mapping actions to patch: `(control_hash, slot, label)`.
-const PATCH_TARGETS: [(u32, usize, &str); 9] = [
+const PATCH_TARGETS: [(u32, usize, &str); 17] = [
     (HASH_HUD_QUICK_SELECT_NEXT_ITEM, SLOT_WHEEL_NEXT_HUD, "INPUT_HUD_QUICK_SELECT_NEXT_ITEM"),
     (HASH_HUD_QUICK_SELECT_PREV_ITEM, SLOT_WHEEL_PREV_HUD, "INPUT_HUD_QUICK_SELECT_PREV_ITEM"),
     (HASH_VEH_HEADLIGHT_NEXT, SLOT_HEADLIGHTS, "INPUT_VEH_HEADLIGHT_NEXT"),
@@ -240,6 +268,14 @@ const PATCH_TARGETS: [(u32, usize, &str); 9] = [
     (HASH_SWITCH_SHOULDER, SLOT_SWITCH_SHOULDER, "INPUT_SWITCH_SHOULDER"),
     (HASH_DIVE, SLOT_DIVE, "INPUT_DIVE"),
     (HASH_VEH_CAR_AIM, SLOT_VEHICLE_AIM, "INPUT_VEH_CAR_AIM"),
+    (HASH_RELOAD, SLOT_RELOAD, "INPUT_RELOAD"),
+    (HASH_MELEE_ATTACK_LIGHT, SLOT_MELEE_ATTACK, "INPUT_MELEE_ATTACK_LIGHT"),
+    (HASH_MELEE_ATTACK_HEAVY, SLOT_MELEE_ATTACK, "INPUT_MELEE_ATTACK_HEAVY"),
+    (HASH_MELEE_ATTACK_ALTERNATE, SLOT_MELEE_ATTACK, "INPUT_MELEE_ATTACK_ALTERNATE"),
+    (HASH_VEH_DUCK, SLOT_VEHICLE_DUCK, "INPUT_VEH_DUCK"),
+    (HASH_VEH_HORN, SLOT_VEHICLE_HORN, "INPUT_VEH_HORN"),
+    (HASH_VEH_ROOF, SLOT_CONVERTIBLE_ROOF, "INPUT_VEH_ROOF"),
+    (HASH_VEH_OPEN_MENU, SLOT_VEHICLE_MENU, "INPUT_VEH_OPEN_VEHICLE_MENU"),
 ];
 
 /// Boat aim shares `SLOT_VEHICLE_AIM` with car aim.
@@ -252,7 +288,7 @@ const CREATED_TARGETS: [(u32, usize, &str); 2] = [
     (HASH_PREV_WEAPON, SLOT_WHEEL_PREV_FOOT, "INPUT_PREV_WEAPON"),
 ];
 
-/// Rockstar Jenkins one-at-a-time hash (ASCII-lowercased).
+/// title Jenkins one-at-a-time hash (ASCII-lowercased).
 pub const fn joaat(name: &str) -> u32 {
     let bytes = name.as_bytes();
     let mut h: u32 = 0;
@@ -416,6 +452,9 @@ pub(crate) fn clear_wheel() {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 static MINIGAME_RIGHT_STICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PHONE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BRIDGE_PHONE_CONNECTED: AtomicBool = AtomicBool::new(false);
+static BRIDGE_PHONE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORCE_RESCAN: AtomicBool = AtomicBool::new(false);
 static SLOT_USES_BUTTON: [AtomicBool; SLOT_COUNT] = [const { AtomicBool::new(false) }; SLOT_COUNT];
@@ -439,6 +478,7 @@ struct EngineState {
     controls_len: usize,
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
+    phone_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
     /// Mapping address -> our patched `new_set` pointer, so each mapping is patched once
     /// and a recycled heap address with a fresh game set is safely detected and re-patched.
@@ -461,10 +501,31 @@ fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// True while GTA VI has any tracked lockpick / hotwire / fishing / rotate
+/// True while the title has any tracked lockpick / hotwire / fishing / rotate
 /// right-stick minigame mapping actively running (`+0x41 == 1`).
 pub(crate) fn minigame_right_stick_active() -> bool {
     MINIGAME_RIGHT_STICK_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Receives authoritative cellphone task state (`PED::IS_PED_RUNNING_MOBILE_PHONE_TASK`)
+/// from an in-process ViceHook plugin (`BTA6_QoL.asi`) via the host export
+/// `bta6_set_phone_active`. Once connected, this exact engine query takes precedence
+/// over control-table heuristics so normal free-roam movement never triggers D-Pad arrows.
+pub fn set_bridge_phone_active(active: bool) {
+    let first = !BRIDGE_PHONE_CONNECTED.swap(true, Ordering::AcqRel);
+    let prev = BRIDGE_PHONE_ACTIVE.swap(active, Ordering::AcqRel);
+    if first || prev != active {
+        tracing::info!(active, first, "native actions: phone bridge state");
+    }
+}
+
+/// True ONLY while the protagonist physically has the cellphone active in hand.
+pub(crate) fn phone_active() -> bool {
+    if BRIDGE_PHONE_CONNECTED.load(Ordering::Acquire) {
+        BRIDGE_PHONE_ACTIVE.load(Ordering::Acquire)
+    } else {
+        PHONE_ACTIVE.load(Ordering::Acquire)
+    }
 }
 
 /// Installs the surgical native-action and active-context hook when `mnk` is active
@@ -549,6 +610,11 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             update_control_indices(base as u64, &mut st);
             let (mg, matched_ctl) =
                 scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
+            let phone = any_control_active(base as u64, &st.phone_ctls);
+            let was_phone = PHONE_ACTIVE.swap(phone, Ordering::Release);
+            if phone != was_phone {
+                tracing::info!(active = phone, "native actions: phone context switched");
+            }
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
             }
@@ -582,7 +648,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
     });
 }
 
-/// Subscribes GTA VI's control system to KBM device index `0` once a pad (`1..0x20`)
+/// Subscribes the title's control system to KBM device index `0` once a pad (`1..0x20`)
 /// is present in one of the 8 subscription slots.
 unsafe fn subscribe_keyboard(base: usize) {
     let slots: [u8; 8] = std::array::from_fn(|n| unsafe {
@@ -659,6 +725,7 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState) {
     st.controls_len = count;
     st.minigame_ctls.clear();
     st.camera_look_ctls.clear();
+    st.phone_ctls.clear();
     st.jump_ctl = None;
     for i in 0..count {
         let h = unsafe { control_hash(cptr, i) };
@@ -675,7 +742,42 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState) {
         {
             st.camera_look_ctls.push(idx);
         }
+        if PHONE_NAV_HASHES.contains(&h)
+            && let Ok(idx) = u16::try_from(i)
+        {
+            st.phone_ctls.push(idx);
+        }
     }
+}
+
+/// Fast read-only check (~100 ns): true if any control index in `ctls` is enabled
+/// (`[control + 0x158] & 2 != 0`) AND has at least one active mapping (`+0x41 == 1`).
+unsafe fn any_control_active(base: u64, ctls: &[u16]) -> bool {
+    if ctls.is_empty() {
+        return false;
+    }
+    let Some((count, cptr)) = (unsafe { controls_header(base) }) else {
+        return false;
+    };
+    for &ctl in ctls {
+        let idx = usize::from(ctl);
+        if idx >= count || !unsafe { control_enabled(cptr, count, ctl) } {
+            continue;
+        }
+        let obj = cptr + (idx * CONTROL_SIZE) as u64;
+        let n = unsafe { ((obj + 4) as *const u32).read_unaligned() } as usize;
+        let mptr = unsafe { ((obj + 8) as *const u64).read_unaligned() };
+        if n == 0 || n > 16 || !ptr_ok(mptr) {
+            continue;
+        }
+        for k in 0..n {
+            let m = unsafe { ((mptr + (k * 8) as u64) as *const u64).read_unaligned() };
+            if ptr_ok(m) && unsafe { ((m + 0x41) as *const u8).read() } == 1 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Read-only check: returns `(true, Some(ctl))` when either:
@@ -1376,6 +1478,10 @@ fn vk_down(vk: u8) -> bool {
     }
 }
 
+fn vks_down(vks: &[u8]) -> bool {
+    vks.iter().copied().any(vk_down)
+}
+
 unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings) {
     let in_world = cfg.enabled
         && our_window_in_front()
@@ -1400,15 +1506,21 @@ unsafe fn feed_slots(base: usize, cfg: mnk::NativeActionSettings) {
         && crate::vehicle::keyboard_driving();
 
     let desired: [bool; SLOT_COUNT] = [
-        wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
-        wheel_dir == Some(WheelDir::Up) && !radial,   // SLOT_WHEEL_PREV_FOOT
-        wheel_dir == Some(WheelDir::Down) && radial,  // SLOT_WHEEL_NEXT_HUD
-        wheel_dir == Some(WheelDir::Up) && radial,    // SLOT_WHEEL_PREV_HUD
-        in_world && vk_down(cfg.headlights),          // SLOT_HEADLIGHTS
-        in_world && vk_down(cfg.quick_throw),         // SLOT_QUICK_THROW
-        in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
-        in_world && vk_down(cfg.dive),                // SLOT_DIVE
-        vehicle_aim_allowed && vk_down(cfg.vehicle_aim), // SLOT_VEHICLE_AIM
+        wheel_dir == Some(WheelDir::Down) && !radial,          // SLOT_WHEEL_NEXT_FOOT
+        wheel_dir == Some(WheelDir::Up) && !radial,            // SLOT_WHEEL_PREV_FOOT
+        wheel_dir == Some(WheelDir::Down) && radial,           // SLOT_WHEEL_NEXT_HUD
+        wheel_dir == Some(WheelDir::Up) && radial,             // SLOT_WHEEL_PREV_HUD
+        in_world && vks_down(&cfg.headlights),                 // SLOT_HEADLIGHTS
+        in_world && vks_down(&cfg.quick_throw),                // SLOT_QUICK_THROW
+        in_world && vks_down(&cfg.switch_shoulder),            // SLOT_SWITCH_SHOULDER
+        in_world && vks_down(&cfg.dive),                       // SLOT_DIVE
+        vehicle_aim_allowed && vks_down(&cfg.vehicle_aim),     // SLOT_VEHICLE_AIM
+        in_world && !radial && vks_down(&cfg.reload),          // SLOT_RELOAD
+        in_world && !radial && vks_down(&cfg.melee_attack),    // SLOT_MELEE_ATTACK
+        in_world && !unlocked && vks_down(&cfg.vehicle_duck),  // SLOT_VEHICLE_DUCK
+        in_world && !unlocked && !radial && vks_down(&cfg.vehicle_horn),     // SLOT_VEHICLE_HORN
+        in_world && !unlocked && !radial && vks_down(&cfg.convertible_roof), // SLOT_CONVERTIBLE_ROOF
+        in_world && !unlocked && !radial && vks_down(&cfg.vehicle_menu),     // SLOT_VEHICLE_MENU
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
@@ -1456,6 +1568,15 @@ mod tests {
         assert_eq!(joaat("INPUT_DIVE"), HASH_DIVE);
         assert_eq!(joaat("INPUT_VEH_CAR_AIM"), HASH_VEH_CAR_AIM);
         assert_eq!(joaat("INPUT_VEH_BOAT_AIM"), HASH_VEH_BOAT_AIM);
+        assert_eq!(slot_for_hash(HASH_RELOAD), Some(SLOT_RELOAD));
+        assert_eq!(slot_for_hash(HASH_MELEE_ATTACK_LIGHT), Some(SLOT_MELEE_ATTACK));
+        assert_eq!(slot_for_hash(HASH_MELEE_ATTACK_HEAVY), Some(SLOT_MELEE_ATTACK));
+        assert_eq!(slot_for_hash(HASH_VEH_DUCK), Some(SLOT_VEHICLE_DUCK));
+        assert_eq!(slot_for_hash(HASH_VEH_HORN), Some(SLOT_VEHICLE_HORN));
+        assert_eq!(slot_for_hash(HASH_VEH_ROOF), Some(SLOT_CONVERTIBLE_ROOF));
+        assert_eq!(slot_for_hash(HASH_VEH_OPEN_MENU), Some(SLOT_VEHICLE_MENU));
+        // Ensure KBM button sources never overlap cursor sources (0x1040/0x1041).
+        assert!(button_src(SLOT_COUNT - 1) < 0x1040);
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0xbd20_44f6)); // INPUT_LOCKPICK_RIGHT_LR
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x1aaa_e62a)); // INPUT_LOCKPICK_RIGHT_UD
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x4fd4_e558)); // INPUT_MINIGAME_FISHING_RIGHT_AXIS_X

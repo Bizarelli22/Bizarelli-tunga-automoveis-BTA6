@@ -292,8 +292,14 @@ struct WaitForPresents {
 /// `FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION` (4.0.0).
 const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 
-/// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY`: `1`/`on` on, `0`/`off` off;
-/// unset: on for AMD hosts so FSR FG presents and paces through AMD's native proxy).
+fn resolve_proxy_asked(env_override: Option<bool>, host_is_amd: bool, fg_asked: bool) -> bool {
+    env_override.unwrap_or(host_is_amd && fg_asked)
+}
+
+/// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY`: `1`/`on` forces on,
+/// `0`/`off` forces off; unset: enabled on AMD hosts only when FSR Frame
+/// Generation is enabled at boot so native DXGI presents stay zero-overhead
+/// when Frame Generation is off).
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_FSR_FG_PROXY").ok().as_deref().map(str::trim) {
@@ -301,7 +307,7 @@ pub(crate) fn proxy_asked() -> bool {
         Some("0" | "off" | "false") => Some(false),
         _ => None,
     });
-    asked.unwrap_or_else(larp_shader::emit::host_is_amd)
+    resolve_proxy_asked(asked, larp_shader::emit::host_is_amd(), crate::dlssfg::amd_proxy_wanted_at_boot())
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept
@@ -327,6 +333,11 @@ pub(crate) fn wrap(
 ) -> Result<windows::Win32::Graphics::Dxgi::IDXGISwapChain3, Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3>> {
     use windows::Win32::Graphics::Dxgi::{IDXGISwapChain3, IDXGISwapChain4};
     if !proxy_asked() || proxy() {
+        if !proxy() && larp_shader::emit::host_is_amd() && !crate::dlssfg::amd_proxy_wanted_at_boot() {
+            tracing::info!(
+                "FSR frame generation: skipping AMD swapchain proxy while Frame Generation is off (native DXGI flip path; set LARP_FSR_FG_PROXY=1 to force)"
+            );
+        }
         return Err(Some(swap_chain));
     }
     let Some(api) = ffx::api() else {
@@ -819,5 +830,19 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::resolve_proxy_asked;
+
+    #[test]
+    fn proxy_only_defaults_on_for_amd_when_fg_is_enabled() {
+        assert!(!resolve_proxy_asked(None, true, false), "AMD with FG off uses native DXGI swapchain");
+        assert!(resolve_proxy_asked(None, true, true), "AMD with FG on uses AMD proxy");
+        assert!(!resolve_proxy_asked(None, false, true), "non-AMD does not default to AMD proxy");
+        assert!(resolve_proxy_asked(Some(true), false, false), "LARP_FSR_FG_PROXY=1 forces proxy");
+        assert!(!resolve_proxy_asked(Some(false), true, true), "LARP_FSR_FG_PROXY=0 disables proxy");
     }
 }

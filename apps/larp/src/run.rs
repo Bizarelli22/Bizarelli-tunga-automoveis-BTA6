@@ -20,6 +20,7 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    larp_gpu::boost_process_scheduling();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
@@ -152,88 +153,67 @@ pub fn run(
     };
     // On-screen button prompts (PC keyboard key caps, PlayStation, or stock Xbox):
     //   LARP_PROMPTS env var overrides; otherwise `Prompts` in `bindings.ini`
-    //   (`auto` selects PC keyboard key caps whenever `bindings.ini` is active).
+    //   switches LIVE between Auto / PC KeyCaps / PlayStation / Xbox without restart.
     {
         use larp_game::prompts::Style;
         use larp_hle::modules::gameinput::mnk::{self, PromptMode};
         let env_style = std::env::var("LARP_PROMPTS")
             .ok()
             .map(|s| s.trim().to_ascii_lowercase());
-        enum SelectedPrompts {
-            Auto,
-            Fixed(Style),
-            Off,
-        }
-        let selected = match env_style.as_deref() {
-            Some("0" | "off" | "xbox" | "none") => SelectedPrompts::Off,
-            Some("playstation" | "ps" | "dualsense") => SelectedPrompts::Fixed(Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => SelectedPrompts::Fixed(Style::KeyCaps),
-            Some("auto") => SelectedPrompts::Auto,
-            _ => match (mnk::enabled(), mnk::prompt_mode()) {
-                (true, PromptMode::Auto) => SelectedPrompts::Auto,
-                (true, PromptMode::Keys) => SelectedPrompts::Fixed(Style::KeyCaps),
-                (true, PromptMode::PlayStation) => SelectedPrompts::Fixed(Style::PlayStation),
-                (true, PromptMode::Xbox) => SelectedPrompts::Off,
-                (false, _) => SelectedPrompts::Auto,
-            },
+        let env_disabled = matches!(env_style.as_deref(), Some("0" | "off" | "none"));
+        let env_override: Option<PromptMode> = match env_style.as_deref() {
+            Some("xbox") => Some(PromptMode::Xbox),
+            Some("playstation" | "ps" | "dualsense") => Some(PromptMode::PlayStation),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(PromptMode::Keys),
+            Some("auto") => Some(PromptMode::Auto),
+            _ => None,
         };
         if mnk::enabled() {
-            larp_game::prompts::use_bound_keys(mnk::bound_keys());
+            larp_game::prompts::update_bound_keys(mnk::bound_keys(), mnk::show_alt_prompt());
         }
-        if let Some(b) = larp_game::identify(&hash) {
-            match selected {
-                SelectedPrompts::Auto => {
-                    let at_start = if larp_hle::modules::gameinput::playstation::connected() {
-                        Some(Style::PlayStation)
-                    } else if larp_hle::modules::gameinput::xinput_connected() {
-                        None
-                    } else if mnk::enabled() {
-                        Some(Style::KeyCaps)
-                    } else {
-                        None
-                    };
-                    let pick: larp_game::prompts::hook::Pick = Box::new(move || {
-                        use larp_hle::modules::gameinput::LastInput;
-                        match larp_hle::modules::gameinput::last_input() {
-                            None => at_start,
-                            Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
-                            Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
-                            Some(LastInput::Pad) => None,
-                        }
-                    });
-                    // SAFETY: image is mapped and no title threads run yet.
-                    match unsafe {
-                        larp_game::prompts::hook::install(
-                            &image,
-                            b.key_prompts,
-                            vec![Style::KeyCaps, Style::PlayStation],
-                            pick,
-                        )
-                    } {
-                        Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
-                        Err(refused) => println!("prompts        live auto: {refused}"),
-                    }
+        if !env_disabled
+            && let Some(b) = larp_game::identify(&hash)
+        {
+            let at_start = if larp_hle::modules::gameinput::playstation::connected() {
+                Some(Style::PlayStation)
+            } else if larp_hle::modules::gameinput::xinput_connected() {
+                None
+            } else if mnk::enabled() {
+                Some(Style::KeyCaps)
+            } else {
+                None
+            };
+            let pick: larp_game::prompts::hook::Pick = Box::new(move || {
+                use larp_hle::modules::gameinput::LastInput;
+                let mode = env_override.unwrap_or_else(mnk::prompt_mode);
+                match mode {
+                    PromptMode::Keys => Some(Style::KeyCaps),
+                    PromptMode::PlayStation => Some(Style::PlayStation),
+                    PromptMode::Xbox => None,
+                    PromptMode::Auto => match larp_hle::modules::gameinput::last_input() {
+                        None => at_start,
+                        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+                        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+                        Some(LastInput::Pad) => None,
+                    },
                 }
-                SelectedPrompts::Fixed(style) => {
-                    let label = match style {
-                        Style::PlayStation => "PlayStation symbols",
-                        Style::KeyCaps => "Keyboard key caps",
-                    };
-                    let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
-                    // SAFETY: image is mapped and no title threads run yet.
-                    match unsafe {
-                        larp_game::prompts::hook::install(&image, b.key_prompts, vec![style], pick)
-                    } {
-                        Ok(()) => println!("prompts        {label}: hook placed"),
-                        Err(refused) => println!("prompts        {label}: {refused}"),
-                    }
-                }
-                SelectedPrompts::Off => {}
+            });
+            // SAFETY: image is mapped and no title threads run yet.
+            match unsafe {
+                larp_game::prompts::hook::install(
+                    &image,
+                    b.key_prompts,
+                    vec![Style::KeyCaps, Style::PlayStation],
+                    pick,
+                )
+            } {
+                Ok(()) => println!("prompts        live dynamic (KBM / PlayStation / Xbox + live rebind): hook placed"),
+                Err(refused) => println!("prompts        live dynamic: {refused}"),
             }
         }
     }
     // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
-    // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
+    // USB haptics (ported from upstream/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
     larp_hle::modules::gameinput::install_dualsense_triggers();
     struct PadReleaseGuard;
@@ -261,11 +241,16 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::glass_scene(&hash, image.base());
+    crate::hooks::fsr_native_masks(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     if larp_game::hooks::hooks(&hash).is_some() {
         // SAFETY: image is mapped for the verified retail build and no title threads run yet.
         unsafe { larp_loader::range_allocator::install(image.base()) };
+        // SAFETY: image is mapped for the verified retail build and no title threads run yet.
+        unsafe { larp_loader::ccd_pair_lookup::install(image.base(), image.info().size_of_image as usize) };
+        // SAFETY: image is mapped for the verified retail build and no title threads run yet.
+        unsafe { larp_loader::spin_fixes::install(image.base(), image.info().size_of_image as usize) };
     }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;

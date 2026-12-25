@@ -21,6 +21,70 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 
+/// What Mouse4 / Mouse5 (side buttons) do on game menus, map, and cellphone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuSideButtons {
+    /// Mouse4 = Confirm (A), Mouse5 = Back / Cancel (B).
+    #[default]
+    ConfirmBack,
+    /// Mouse4 = Previous Tab (LB), Mouse5 = Next Tab (RB).
+    Tabs,
+    /// Follow whatever Mouse4 / Mouse5 are bound to in `bindings.ini`.
+    Bindings,
+}
+
+impl MenuSideButtons {
+    pub const ALL: [Self; 3] = [Self::ConfirmBack, Self::Tabs, Self::Bindings];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfirmBack => "confirm",
+            Self::Tabs => "tabs",
+            Self::Bindings => "bindings",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "confirm" | "confirm_back" | "ab" | "accept" => Some(Self::ConfirmBack),
+            "tabs" | "shoulders" | "lbrb" => Some(Self::Tabs),
+            "bindings" | "custom" | "keys" => Some(Self::Bindings),
+            _ => None,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Tabs,
+            2 => Self::Bindings,
+            _ => Self::ConfirmBack,
+        }
+    }
+}
+
+static SIDE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn side_buttons_mode() -> MenuSideButtons {
+    MenuSideButtons::from_u8(SIDE_MODE.load(Ordering::Relaxed))
+}
+
+pub(crate) fn set_side_buttons_mode(mode: MenuSideButtons) {
+    let code = match mode {
+        MenuSideButtons::ConfirmBack => 0,
+        MenuSideButtons::Tabs => 1,
+        MenuSideButtons::Bindings => 2,
+    };
+    SIDE_MODE.store(code, Ordering::Relaxed);
+}
+
+fn side_button_bits(mode: MenuSideButtons) -> Option<(u32, u32)> {
+    match mode {
+        MenuSideButtons::ConfirmBack => Some((A, B)),
+        MenuSideButtons::Tabs => Some((LEFT_SHOULDER, RIGHT_SHOULDER)),
+        MenuSideButtons::Bindings => None,
+    }
+}
+
 /// What the mouse is for now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UiMode {
@@ -316,9 +380,15 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         }
         wm::WM_RBUTTONUP => ui.rmb = false,
         wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+            let Some((m4_btn, m5_btn)) = side_button_bits(side_buttons_mode()) else {
+                return false;
+            };
             let down = message == wm::WM_XBUTTONDOWN;
-            let (held, button) =
-                if (wparam >> 16) & 0xffff == 2 { (&mut ui.xb2, RIGHT_SHOULDER) } else { (&mut ui.xb1, LEFT_SHOULDER) };
+            let (held, button) = if (wparam >> 16) & 0xffff == 2 {
+                (&mut ui.xb2, m5_btn)
+            } else {
+                (&mut ui.xb1, m4_btn)
+            };
             *held = down;
             if down {
                 ui.pulse(button);
@@ -375,11 +445,13 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     if ui.rmb {
         buttons |= B;
     }
-    if ui.xb1 {
-        buttons |= LEFT_SHOULDER;
-    }
-    if ui.xb2 {
-        buttons |= RIGHT_SHOULDER;
+    if let Some((m4_btn, m5_btn)) = side_button_bits(side_buttons_mode()) {
+        if ui.xb1 {
+            buttons |= m4_btn;
+        }
+        if ui.xb2 {
+            buttons |= m5_btn;
+        }
     }
     // The wheel: one press per notch, a gap between.
     if let Some((_, since)) = ui.wheel_now

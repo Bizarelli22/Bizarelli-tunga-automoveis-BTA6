@@ -58,7 +58,23 @@ pub fn zip_logs(base: &Path, root: &Path, config: &Config) -> Result<PathBuf> {
     let logs = base.join("logs");
     let data = crate::config::data_dir(&config.paths.data_dir).ok();
     let title = data.as_ref().map(|dir| dir.join("7952987A"));
-    let mut files: Vec<(&str, PathBuf)> = vec![("launcher.log", logs.join("launcher.log"))];
+    let launcher_log_path = logs.join("launcher.log");
+
+    // Append DXGI live VRAM budget, RAM headroom, and latest session hitch/stability summary.
+    let opt_snap = crate::optimizer::scan();
+    specs.push_str(&format!(
+        "ram_free_mb: {} / {}\n",
+        opt_snap.free_ram_mb, opt_snap.total_ram_mb
+    ));
+    specs.push_str(&format!(
+        "dxgi_vram_dedicated_mb: {}\ndxgi_vram_budget_mb: {}\nvram_pressure: {}\n",
+        opt_snap.vram_dedicated_mb, opt_snap.vram_budget_mb, opt_snap.vram_pressure
+    ));
+    if let Some(log_text) = read_tail(&launcher_log_path) {
+        specs.push_str(&summarize_launcher_log(&log_text));
+    }
+
+    let mut files: Vec<(&str, PathBuf)> = vec![("launcher.log", launcher_log_path)];
     let boot_dirs = [Some(logs.clone()), Some(root.to_owned()), title.clone(), data.clone()];
     if let Some(boot) = newest_boot_err(boot_dirs.iter().flatten()) {
         files.push(("boot.err", boot));
@@ -74,8 +90,16 @@ pub fn zip_logs(base: &Path, root: &Path, config: &Config) -> Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let target = desktop.join(format!("bta6-logs-{stamp}.zip"));
-    let mut zip = ZipWriter::new(fs::File::create(&target).context("Creating the zip on the Desktop")?);
+    let diag_dir = logs.join("diagnostics");
+    let target = if fs::create_dir_all(&diag_dir).is_ok() {
+        diag_dir.join(format!("bta6-diagnostics-{stamp}.zip"))
+    } else {
+        desktop.join(format!("bta6-diagnostics-{stamp}.zip"))
+    };
+    let mut zip = ZipWriter::new(
+        fs::File::create(&target)
+            .with_context(|| format!("Creating diagnostic zip at {}", target.display()))?,
+    );
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut included = Vec::new();
     for (name, path) in files {
@@ -156,9 +180,70 @@ fn redact(text: &str, user: &str) -> String {
     out
 }
 
+/// Extracts a concise hitch, VRAM, and stability summary from `launcher.log`
+/// so maintainers can triage reports immediately from `specs.txt`.
+fn summarize_launcher_log(text: &str) -> String {
+    let mut errors = 0usize;
+    let mut dev_removed = 0usize;
+    let mut hitches = 0usize;
+    let mut mesh_refused = 0usize;
+    let mut wall_gaps = 0usize;
+    let mut last_cardmem: Option<&str> = None;
+    let mut last_borderless: Option<&str> = None;
+
+    for line in text.lines() {
+        if line.contains("DXGI_ERROR_DEVICE_REMOVED") || line.contains("DXGI_ERROR_DEVICE_HUNG") {
+            dev_removed += 1;
+        }
+        if line.contains(" ERROR ") || line.starts_with("ERROR ") {
+            errors += 1;
+        }
+        if line.contains("frame hitch") || line.contains("HITCH_") {
+            hitches += 1;
+        }
+        if line.contains("mesh pipeline refused") || line.contains("0x80070057") {
+            mesh_refused += 1;
+        }
+        if line.contains("wall_gap") {
+            wall_gaps += 1;
+        }
+        if line.contains("card memory summary") {
+            last_cardmem = Some(line.trim());
+        }
+        if line.contains("borderless layout applied") {
+            last_borderless = Some(line.trim());
+        }
+    }
+    let mut out = format!(
+        "\n[Diagnostics Summary]\nlog_errors: {errors}\ndevice_removed: {dev_removed}\nhitch_lines: {hitches}\nmesh_refused: {mesh_refused}\nwall_gaps: {wall_gaps}\n"
+    );
+    if let Some(b) = last_borderless {
+        out.push_str(&format!("display_layout: {b}\n"));
+    }
+    if let Some(c) = last_cardmem {
+        out.push_str(&format!("last_cardmem: {c}\n"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_log_summary_counts_key_health_signals() {
+        let log = "INFO borderless layout applied style=WS_POPUP\n\
+                   INFO frame hitch total_ms=80\n\
+                   WARN wall_gap detected\n\
+                   ERROR DXGI_ERROR_DEVICE_HUNG\n\
+                   INFO card memory summary pools=AliasPool 666\n";
+        let sum = summarize_launcher_log(log);
+        assert!(sum.contains("log_errors: 1"));
+        assert!(sum.contains("device_removed: 1"));
+        assert!(sum.contains("hitch_lines: 1"));
+        assert!(sum.contains("wall_gaps: 1"));
+        assert!(sum.contains("AliasPool 666"));
+    }
 
     #[test]
     fn the_user_name_in_paths_is_redacted() {

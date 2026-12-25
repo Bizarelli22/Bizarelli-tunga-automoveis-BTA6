@@ -2,6 +2,22 @@
 
 All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
 
+## 2026-12-25 — v2.5.0 (Waves 9–14.2): Native FidelityFX Masks, 6-Biome PGO + Zero-Alloc Submit, Dota 2 PC Controls & Live Prompts, and `BTA6_QoL.asi` Pack
+
+### Native FPS Records, Visual Fidelity & CPU Submit Optimization (Waves 9–12)
+- **Native Engine FidelityFX Masks (`fsr_native_masks`, opt-out `LARP_NATIVE_FSR_MASKS=0`):** Enables the title's built-in `reactive` and `transparency_and_composition` masks with FSR-only `pre_exposure` compensation (`9.6 / 1024.0`), restoring crisp native falling rain/screen effects while saving `-0.08 ms` GPU by skipping synthetic auto-reactive generation.
+- **4 KiB Write-in-Place Heap Feed & Zero-Alloc Submission (`direct.rs`, `host.rs`, `barriers.rs`):** Reduces `direct.rs` span from `16 KiB → 4 KiB` (`70–98.2%` write-in-place), converts `SUBMIT_BATCH` (`host.rs`) and `COMPUTE_SCRATCH` (`barriers.rs`) to zero-alloc `thread_local!` buffers with `FastMap` (`SplitMix64`) + MRU cache, cutting `prep_ms_max` by **`-27.4%`** (`13.5 → 9.8 ms`) and `display_latency_p99` (`65.71 → 61.44 ms`).
+- **6-Biome PGO (`x86-64-v3 + Fat LTO + CGU=1`) & 6-Core Guardrail:** New 6-biome PGO profile achieves all-time native (`FG=off`) records on RX 6600 8 GB (`45.93 FPS` Downtown Day, `57.23 FPS` Night Storm, `51.75 FPS` Bay Water, `43.58 FPS` Dense Rain with `35.43–36.33 FPS` 1% low, `36.30 FPS` Grassrivers Foliage, `99.97% Independent Flip`, `Errors=0`); `Auto-Calibrar PC` automatically disables blocking frame pacing on `<= 8` logical threads (`-54%` hitches on 6-core CPUs).
+
+### Dota 2 Style PC Controls, Live Dynamic On-Screen Prompts & Vehicle Ergonomics (Waves 13–14.2)
+- **Live Dynamic Stacked Keycap Prompts (`prompts.rs`, `prompts/hook.rs`, `mnk.rs`):** Full key label coverage (`WheelUp/Down`, `Num0..9`, `M4/M5`, punctuation), stacked Primary + Alternate keycaps (`ShowAltPrompt=1`, e.g., `Shift / ↵`, `J / Q`), live `RwLock + AtomicU64` prompt redraw on rebind without restart, and live `PromptStyle` switching.
+- **Customizable Primary + Alternate Keys Including Right Stick (`I/J/K/L`):** Both `F10 -> Controles` and `Biza's Launcher -> Keybinds` expose Primary + Alternate slots across all actions — including `LookUp`/`LookDown`/`LookLeft`/`LookRight` (`I/K/J/L`) — with live on-screen prompt updates, category filters, 1-click presets (`BTA6 PC Padrao` / `GTA V PC Classico` / `FPS Tatico`), single-row reset (`Backspace`), conflict detection, scroll/M4/M5 navigation in `F10`, and discreet top-right Toast HUD (`Place::Toast`).
+- **Vehicle Controls & Conflict-Free `WASD` Navigation:** Fixed 4-wheel car horn (`Ctrl` lean restricted to 2-wheelers via `vehicle::is_two_wheeler()`), added dedicated left-hand native vehicle bindings (`VehicleHorn = E`, `Headlights = H`, `ConvertibleRoof = T`, `VehicleMenu = Z`, `VehicleDuck = X`), `VehicleShiftConfirm = auto`, `MenuSideButtons = confirm` (`M4=A` / `M5=B`), and strict `WASD -> D-Pad` gating to Pause/Menus (`UiMode::Menu`), `F10`, and physical cellphone-in-hand (`bta6_set_phone_active` PE bridge from `PED::IS_PED_RUNNING_MOBILE_PHONE_TASK`).
+
+### `BTA6_QoL.asi` Native ViceHook Mod & Biza's Launcher v2.5.0
+- **Bundled `BTA6_QoL.asi` (`mods/BTA6_QoL/settings.ini`, ~500 ms hot-reload):** Automatic Phone Auto-Pilot when picking up the cellphone with a GPS waypoint set, manual Auto-Pilot (`B`, `Tap`/`Hold`/`Double-Tap`, Normal/Fast/Cautious, Wander fallback), Cruise Control (`K`), 1-tap Door Lock (`G`), 1-tap Windows (`N`), Keep Engine On Exit (`F` Tap vs Hold), Turn Signals/Hazards (`,` / `.` / `/`), Personal Vehicle Anti-Despawn, and optional Walk Toggle.
+- **Biza's Launcher v2.5.0:** Live `BTA6 Quality of Life Pack` configuration card inside the `Mods` tab, uncollapsed Right Stick (`I/J/K/L`) keybind section with live `Tela:` preview, `HoldThresholdMs` slider, and `v2.5.0` SHA-256 updater metadata.
+
 ## 2026-12-21 — v2.4.0 (Waves 7C & 8A–8E): D3D12 Root-Signature Binding Promotion (`LARP_PROMOTE_BINDINGS`), Top-4 Compute Shaders `cs_6_6`, `ViewShadow`, `PLACED_SHARDS` 64-Way & `Pool::Bind` Spare Cap
 
 ### Root-Signature Binding Promotion & Top-4 Compute Shaders (Issue #1 — Waves 8A–8C)

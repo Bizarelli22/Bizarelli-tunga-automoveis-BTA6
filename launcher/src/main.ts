@@ -14,19 +14,26 @@ import {
   dualsenseFields,
   gameTabPathKeys,
   graphicsTabFields,
+  holdToggleOptions,
   icons,
   isBinarySwitchDef,
+  keybindContextTabs,
   keybindGroups,
+  type KeybindContext,
   launchFields,
+  menuSideButtonsOptions,
   pathFields,
   postfxFields,
   worldFields,
   promptStyleOptions,
+  qolDriveStyleOptions,
+  qolTriggerOptions,
   runtimeHighlights,
   segmentedTitleControls,
   settingsTabs,
   sprintModeOptions,
   upscalingTabFields,
+  vehicleShiftConfirmOptions,
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
@@ -54,19 +61,29 @@ import type {
   Config,
   Definition,
   Hardware,
+  HoldToggleMode,
   Language,
   LaunchOptions,
   LiveTelemetry,
   LogFilter,
   LogLine,
+  MenuSideButtonsMode,
   ModEntry,
+  OptimizeAction,
+  OptimizeOutcome,
+  OptimizePlan,
   Package,
   PathCheckState,
   Paths,
+  PrefetchReport,
   PresetId,
   ProcessKind,
   ProcessStatus,
   PromptStyle,
+  QolConfig,
+  QolDriveStyle,
+  QolTriggerMode,
+  QualityPreset,
   RuntimeProgress,
   SaveSource,
   SetupCheck,
@@ -79,6 +96,7 @@ import type {
   UpdateProgress,
   UpdateTarget,
   Values,
+  VehicleShiftConfirmMode,
 } from './types'
 import './theme.css'
 import './style.css'
@@ -138,6 +156,8 @@ let starting = false
 let stopping = false
 let modsList: ModEntry[] = []
 let modsLoading = false
+let qolConfig: QolConfig | null = null
+let qolSaveTimer: number | undefined
 let runtimeBusy = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
@@ -174,6 +194,16 @@ let logFilter: LogFilter = 'all'
 let autoScroll = true
 let search = ''
 let settingsTab: SettingsTab = 'graphics'
+let advancedSettingsMode = false
+let qualityPresets: QualityPreset[] = []
+let optimizeOpen = false
+let optimizeLoading = false
+let optimizeApplying = false
+let optimizePlan: OptimizePlan | null = null
+let optimizeSelection: Record<string, { checked: boolean; mode: 'ecoqos' | 'close' }> = {}
+let prefetchReport: PrefetchReport | null = null
+let prefetchRunning = false
+let prefetchTriggered = false
 let untestedOpen = false
 let paletteOpen = false
 let tokensOpen = false
@@ -186,6 +216,9 @@ let bindingsLoading = false
 let bindingsError: string | undefined
 let bindingsSaveTimer: number | undefined
 let capturingBind: { action: string; index: number | null } | null = null
+let keybindContext: KeybindContext = 'all'
+let keybindSearch = ''
+let keybindConflict: { token: string; targetAction: string; otherAction: string; previousToken: string | null } | null = null
 let lookKeysOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
@@ -1241,52 +1274,148 @@ function renderXessBannerOnPlay(): string {
     </div>`
 }
 
+function detectQualityPresetId(): string {
+  if (!qualityPresets.length) return 'default'
+  for (const preset of qualityPresets) {
+    const keys = Object.keys(preset.values)
+    if (keys.length && keys.every(k => (values[k] ?? 'default') === preset.values[k])) {
+      return preset.id
+    }
+  }
+  const managedKeys = Object.keys(qualityPresets[0].values)
+  const allDefault = managedKeys.every(k => !values[k] || values[k] === 'default')
+  return allDefault ? 'default' : 'custom'
+}
+
+function renderImpactBadges(def: Definition): string {
+  const imp = def.impact
+  if (!imp) return ''
+  const items: [string, string][] = [
+    ['CPU', imp.cpu],
+    ['GPU', imp.gpu],
+    ['VRAM', imp.vram],
+    ['RAM', imp.ram],
+  ].filter(([, lvl]) => lvl && lvl !== 'none') as [string, string][]
+  if (!items.length) return ''
+  const label = (lvl: string) =>
+    lvl === 'very_high' ? 'VH' : lvl === 'high' ? 'H' : lvl === 'medium' ? 'M' : 'L'
+  return `<span class="impact-badges" aria-label="Resource impact">${items
+    .map(
+      ([res, lvl]) =>
+        `<span class="impact-badge lvl-${esc(lvl)}" title="${esc(res)} impact: ${esc(lvl.replace('_', ' '))}">${esc(res)} ${label(lvl)}</span>`,
+    )
+    .join('')}</span>`
+}
+
+function renderQualityPresetBar(): string {
+  if (!qualityPresets.length) return ''
+  const active = detectQualityPresetId()
+  const activeObj = qualityPresets.find(p => p.id === active)
+  const desc = activeObj
+    ? activeObj.description
+    : active === 'custom'
+      ? 'Perfil personalizado: você ajustou opções individuais abaixo. Escolha um preset para padronizar 50 alavancas reais do motor sem alterar resolução ou upscaler.'
+      : 'Valores nativos do console. Escolha Low, Medium, High ou Ultra para escalonar CPU e GPU de forma real sem reduzir sua resolução.'
+  const btns: [string, string][] = [
+    ['default', 'Auto'],
+    ...qualityPresets.map(p => [p.id, p.label] as [string, string]),
+  ]
+  return `
+    <section class="preset-bar" aria-label="Quality Preset">
+      <div class="preset-bar-head">
+        <div class="preset-bar-copy">
+          <div class="preset-bar-title">
+            <span>Perfil de Qualidade Gráfica</span>
+            <span class="preset-state-tag">${esc(active === 'custom' ? 'Personalizado' : active === 'default' ? 'Console Auto' : activeObj?.label ?? active)}</span>
+          </div>
+          <p class="preset-bar-desc">${esc(desc)}</p>
+        </div>
+        <div class="segmented" role="radiogroup" aria-label="Quality preset">
+          ${btns
+            .map(
+              ([id, label]) =>
+                `<button type="button" class="seg-btn" data-action="apply-quality-preset" data-quality-preset="${esc(id)}" aria-pressed="${active === id}">${esc(label)}</button>`,
+            )
+            .join('')}
+        </div>
+      </div>
+    </section>`
+}
+
 function renderQuickGraphicsInner(): string {
   const up = settingValue('upscaler')
+  const upMode = settingValue('upscaler_mode')
   const fg = settingValue('frame_generation')
-  const fgOff = fg === 'default' || fg === 'off'
-  const gen = settingValue('frame_generator')
-
-  const row = (label: string, hint: string, control: string): string => `
-      <div class="quick-item">
-        <div class="quick-copy">
-          <span class="quick-label">${label}</span>
-          <small class="quick-hint">${hint}</small>
-        </div>
-        <div class="quick-pair">${control}</div>
-      </div>`
+  const fpsCap = settingValue('frame_rate')
+  const res = config.launch.resolution === 'default' ? defaultResolutionLabel() : config.launch.resolution
+  const consoleLabel = config.launch.console === 'series-x' ? 'Series X' : 'Series S'
+  const presetId = detectQualityPresetId()
+  const presetLabel =
+    presetId === 'default'
+      ? 'Console Auto'
+      : presetId === 'custom'
+        ? 'Personalizado'
+        : presetId.charAt(0).toUpperCase() + presetId.slice(1)
+  const upscalerText =
+    up === 'off'
+      ? 'Nativo (Off)'
+      : `${displayToken(up === 'default' ? hardware?.recommendedUpscaler ?? 'fsr' : up)} · ${displayToken(upMode === 'default' ? 'performance' : upMode)}`
 
   return `
-    <div class="quick-grid">
-      ${row(
-        t('Console profile'),
-        vramGiB() > 0 && vramGiB() < 10.5
-          ? `Sua GPU tem ${vramGiB().toFixed(1)} GB VRAM — Series S evita vazamento de VRAM.`
-          : t('Which Xbox the game runs as. Series S asks less of the GPU.'),
-        renderSegmentedHtml('option', 'console', config.launch.console, consoleProfileOptions()),
-      )}
-      ${row(t('Resolution'), t('Size of the game window.'), renderResolutionSelectHtml('quick-resolution'))}
-      ${row(
-        t('Upscaler'),
-        t('Draws at a lower resolution and upscales the picture.'),
-        renderSegmentedHtml('setting', 'upscaler', up, upscalerOptions()) +
-          renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
-      )}
-      ${row(
-        t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
-          : !fgOff && gen === 'fsr'
-            ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
-            : t('Inserts generated frames between rendered ones.'),
-        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
-          renderSegmentedHtml('setting', 'frame_generator', gen, frameGeneratorOptions(), fgOff),
-      )}
-      ${row(
-        t('FPS cap'),
-        t('Highest frame rate the game runs at.'),
-        renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
-      )}
+    <div class="play-summary-grid">
+      <div class="play-summary-pill">
+        <span class="play-pill-label">Console</span>
+        <strong class="play-pill-val">${esc(consoleLabel)}</strong>
+      </div>
+      <div class="play-summary-pill">
+        <span class="play-pill-label">Qualidade</span>
+        <strong class="play-pill-val">${esc(presetLabel)}</strong>
+      </div>
+      <div class="play-summary-pill">
+        <span class="play-pill-label">Resolução</span>
+        <strong class="play-pill-val">${esc(res)}</strong>
+      </div>
+      <div class="play-summary-pill">
+        <span class="play-pill-label">Upscaler</span>
+        <strong class="play-pill-val">${esc(upscalerText)}</strong>
+      </div>
+      <div class="play-summary-pill">
+        <span class="play-pill-label">FPS / FG</span>
+        <strong class="play-pill-val">${esc(fpsCap === 'default' ? 'Auto' : `${fpsCap} FPS`)} · FG ${esc(fg === 'default' ? 'Off' : displayToken(fg))}</strong>
+      </div>
+    </div>
+    <div class="play-quick-actions">
+      <button type="button" class="btn sm btn-calibrate" data-action="apply-best-preset" title="Aplica perfil seguro otimizado para sua GPU e VRAM (FPS nativo, zero regressão)">
+        ${icons.spark}<span>${esc(t('Auto-Calibrate PC'))}</span>
+      </button>
+      <button type="button" class="btn sm" data-action="open-optimizer" title="Reduz uso de VRAM/CPU de apps em segundo plano (WhatsApp, Wallpaper Engine, navegadores) de forma transparente e reversível">
+        ${icons.setup}<span>Otimizar PC</span>
+      </button>
+      <button type="button" class="btn sm" data-jump-settings="graphics">
+        ${icons.settings}<span>Ajustar Gráficos &amp; Presets</span>
+      </button>
+      <button type="button" class="btn sm ghost" data-action="zip-logs" title="Gera um .zip sanitizado com logs, orçamento DXGI de VRAM e resumo de hitches (nada é enviado online)">
+        ${icons.download}<span>Exportar Diagnóstico (.zip)</span>
+      </button>
+    </div>
+    <div class="mfg-inline-bar" style="margin-top:10px;">
+      <div class="mfg-inline-info">
+        <span class="dot ${config.launch.autoOptimizeOnPlay ? 'ok' : 'hollow'}"></span>
+        <span>
+          <strong>Auto-Otimizar PC ao Jogar</strong>
+          <span class="mfg-inline-sub">${
+            config.launch.autoOptimizeOnPlay
+              ? `Ativo · aplica EcoQoS em apps concorrentes ao iniciar${config.launch.closeOnPlay?.length ? ` + fecha ${config.launch.closeOnPlay.length} app(s) escolhido(s)` : ''} e restaura ao sair.`
+              : 'Desativado · você ainda pode otimizar manualmente pelo botão Otimizar PC.'
+          }</span>
+        </span>
+      </div>
+      <div class="mfg-inline-actions">
+        <label class="switch" title="Ativar/desativar otimização automática reversível ao clicar em Jogar">
+          <input type="checkbox" data-option="autoOptimizeOnPlay"${config.launch.autoOptimizeOnPlay ? ' checked' : ''}>
+          <span class="switch-track"></span>
+        </label>
+      </div>
     </div>
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
@@ -1324,7 +1453,20 @@ function renderFactsBarInner(): string {
     <button type="button" class="fact-item clickable" data-tab="Runtimes">
       <span class="dot ${!runtimesChecked ? 'hollow' : rtOk ? 'ok' : 'warn'}"></span>
       <span>${esc(rtLabel)}</span>
-    </button>`
+    </button>
+    ${
+      prefetchRunning
+        ? `<span class="fact-item" title="Pré-aquecendo bta6.exe, shaders e cache de pipelines na Standby Cache do Windows (0 MB RAM privada)">
+            <span class="dot live"></span>
+            <span>Pré-aquecendo cache…</span>
+          </span>`
+        : prefetchReport && !prefetchReport.skippedReason && prefetchReport.filesTouched > 0
+          ? `<span class="fact-item" title="Arquivos quentes pré-carregados no Standby Page Cache do Windows em ${prefetchReport.elapsedMs} ms (memória imediatamente liberável pelo SO)">
+              <span class="dot ok"></span>
+              <span>Cache Standby: ${prefetchReport.filesTouched} arqs · ${esc(formatBytes(prefetchReport.bytesWarmed))}</span>
+            </span>`
+          : ''
+    }`
 }
 
 function updateFactsBar(): void {
@@ -1380,13 +1522,10 @@ function renderPlay(): string {
           </dl>
         </div>
 
-      <section class="quick-card" aria-label="Quick graphics settings">
+      <section class="quick-card" aria-label="Active profile and quick actions">
         <div class="section-head">
-          <h2 class="section-title">${esc(t('Quick settings'))}</h2>
+          <h2 class="section-title">Pronto para Jogar · Resumo Ativo</h2>
           <div class="quick-head-actions">
-            <button type="button" class="btn sm btn-calibrate" data-action="apply-best-preset" title="Aplica perfil seguro otimizado para sua GPU e VRAM (FPS nativo, zero regressão)">
-              ${icons.spark}<span>${esc(t('Auto-Calibrate PC'))}</span>
-            </button>
             <button type="button" class="link-btn" data-jump-settings="graphics">
               <span>${esc(t('All settings'))}</span>${icons.arrowRight}
             </button>
@@ -1472,6 +1611,7 @@ function renderTitleSettingRow(def: Definition): string {
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(t(def.label))}</label>
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
+          ${renderImpactBadges(def)}
         </div>
         <p class="setting-desc">${esc(t(desc))}</p>
       </div>
@@ -1878,11 +2018,27 @@ function scheduleBindingsSave(label = 'Saved', delay = 180): void {
   }, delay)
 }
 
+function actionContext(actionKey: string): string {
+  for (const g of keybindGroups) {
+    if (g.actions.some(a => a.key === actionKey)) return g.context
+  }
+  return 'combat'
+}
+
+function actionLabel(actionKey: string): string {
+  for (const g of keybindGroups) {
+    const hit = g.actions.find(a => a.key === actionKey)
+    if (hit) return hit.label
+  }
+  return actionKey
+}
+
 function commitCapturedKey(token: string): void {
   if (!capturingBind || !bindingsState) return
   const { action, index } = capturingBind
   capturingBind = null
   const current = [...(bindingsState.keys[action] ?? [])]
+  const previousToken = index !== null && index < current.length ? current[index] : null
   const existingIdx = current.findIndex(k => k.toLowerCase() === token.toLowerCase())
   if (index === null) {
     if (existingIdx === -1) current.push(token)
@@ -1895,6 +2051,26 @@ function commitCapturedKey(token: string): void {
     else current.push(token)
   }
   bindingsState.keys[action] = current
+
+  // Detect same-context keybind conflicts for 1-click Dota 2 style Swap.
+  const myCtx = actionContext(action)
+  let conflictWith: string | null = null
+  for (const g of keybindGroups) {
+    if (g.context !== myCtx) continue
+    for (const a of g.actions) {
+      if (a.key === action) continue
+      const list = bindingsState.keys[a.key] ?? []
+      if (list.some(k => k.toLowerCase() === token.toLowerCase())) {
+        conflictWith = a.key
+        break
+      }
+    }
+    if (conflictWith) break
+  }
+  keybindConflict = conflictWith
+    ? { token, targetAction: action, otherAction: conflictWith, previousToken }
+    : null
+
   drawSettingsTabContent()
   void persistBindings('Keybind saved')
 }
@@ -1991,10 +2167,19 @@ function renderKeybindsTab(): string {
   const b = bindingsState
   const aimSliderPct = Math.max(0, Math.min(100, ((b.aimSensitivity - 0.0001) / (0.01 - 0.0001)) * 100))
   const stickSliderPct = Math.max(0, Math.min(100, ((b.sensitivity - 0.01) / (0.5 - 0.01)) * 100))
+  const scalePct = (v: number) => Math.max(0, Math.min(100, ((v - 0.2) / (3.0 - 0.2)) * 100))
+  const q = keybindSearch.trim().toLowerCase()
 
   const groupsHtml = keybindGroups
+    .filter(group => q.length > 0 || keybindContext === 'all' || group.context === keybindContext)
     .map(group => {
-      const rowsHtml = group.actions
+      const visibleActions = group.actions.filter(action => {
+        if (!q) return true
+        const bound = (b.keys[action.key] ?? []).join(' ')
+        return `${group.title} ${action.key} ${action.label} ${action.description} ${bound}`.toLowerCase().includes(q)
+      })
+      if (!visibleActions.length) return ''
+      const rowsHtml = visibleActions
         .map(action => {
           const bound = b.keys[action.key] ?? []
           const isCapturingHere = capturingBind?.action === action.key
@@ -2021,7 +2206,16 @@ function renderKeybindsTab(): string {
                   <button type="button" class="btn sm ghost" data-kb-bind-esc="1" title="Bind Escape key">Esc</button>
                   <button type="button" class="btn sm ghost" data-kb-cancel="1">Cancel</button>
                 </span>`
-              : `<button type="button" class="kb-add-btn" data-kb-capture="${esc(action.key)}">${bound.length ? '+ Add' : '+ Bind'}</button>`
+              : `<button type="button" class="kb-add-btn" data-kb-capture="${esc(action.key)}">${bound.length === 0 ? '+ Primária' : bound.length === 1 ? '+ Alternativa' : '+ Extra'}</button>`
+
+          const promptPreviewHtml =
+            bound.length > 0
+              ? `<span class="kb-pad-tag" title="Preview ao vivo na tela">${esc(
+                  (b.showAltPrompt ?? true) && bound.length > 1
+                    ? `Tela: ${formatKeyLabel(bound[0])} / ${formatKeyLabel(bound[1])}`
+                    : `Tela: ${formatKeyLabel(bound[0])}`,
+                )}</span>`
+              : ''
 
           return `
             <div class="setting-row">
@@ -2029,17 +2223,19 @@ function renderKeybindsTab(): string {
                 <div class="setting-label-row">
                   <span class="setting-label">${esc(action.label)}</span>
                   <span class="kb-pad-tag">${esc(action.pad)}</span>
+                  ${promptPreviewHtml}
                 </div>
                 <p class="setting-desc">${esc(action.description)}</p>
               </div>
               <div class="setting-control-cell">
                 <div class="kb-pills">${pillsHtml}${addCaptureHtml}</div>
+                <button type="button" class="btn sm icon-only ghost" data-kb-clear="${esc(action.key)}" title="Unbind ${esc(action.label)}" aria-label="Unbind ${esc(action.label)}">${icons.revert}</button>
               </div>
             </div>`
         })
         .join('')
 
-      if (group.collapsible) {
+      if (group.collapsible && !q) {
         return `
           <details class="card adv-disclosure" id="kb-look-disclosure"${lookKeysOpen ? ' open' : ''}>
             <summary>
@@ -2060,6 +2256,35 @@ function renderKeybindsTab(): string {
         </div>`
     })
     .join('')
+
+  const conflictBanner = keybindConflict
+    ? `<div class="callout" role="alert">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.info}</span>
+          <span class="callout-text"><strong>Conflito detectado:</strong> <code>${esc(formatKeyLabel(keybindConflict.token))}</code> já está em uso por <strong>${esc(actionLabel(keybindConflict.otherAction))}</strong> no mesmo contexto.</span>
+        </div>
+        <div class="callout-actions">
+          <button type="button" class="btn sm primary" data-action="kb-swap-conflict">Trocar (Swap)</button>
+          <button type="button" class="btn sm ghost" data-action="kb-dismiss-conflict">Manter ambos</button>
+        </div>
+      </div>`
+    : ''
+
+  const contextBar = `
+    <div class="adv-search-row" style="margin-bottom:10px">
+      <div class="segmented" role="tablist" aria-label="Keybind context filter">
+        ${keybindContextTabs
+          .map(
+            item =>
+              `<button type="button" class="seg-btn" data-kb-context="${item.id}" aria-pressed="${keybindContext === item.id}">${esc(item.label)}</button>`,
+          )
+          .join('')}
+      </div>
+      <div class="search-wrap" style="max-width:260px">
+        <span class="search-icon">${icons.search}</span>
+        <input type="text" class="input" id="kb-search" value="${esc(keybindSearch)}" placeholder="Filtrar ações ou teclas…" autocomplete="off" spellcheck="false" aria-label="Filter keybinds">
+      </div>
+    </div>`
 
   return `
     <div class="kb-toolbar">
@@ -2117,6 +2342,81 @@ function renderKeybindsTab(): string {
 
         <div class="setting-row">
           <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">ADS Aim Scale</span></div>
+            <p class="setting-desc">Multiplier applied while aiming down sights / zoomed (default 1.0×).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="kb-sens-control">
+              <input type="range" class="range" data-kb-range="aimAdsScale" min="0.2" max="3.0" step="0.05"
+                value="${b.aimAdsScale ?? 1.0}" style="--fill:${scalePct(b.aimAdsScale ?? 1.0)}%">
+              <input type="number" class="input num" data-kb-num="aimAdsScale" min="0.2" max="3.0" step="0.05"
+                value="${b.aimAdsScale ?? 1.0}">
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Vehicle Sensitivity Scale</span></div>
+            <p class="setting-desc">Multiplier applied to mouse look inside cars, boats and aircraft (default 1.0×).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="kb-sens-control">
+              <input type="range" class="range" data-kb-range="vehicleSensScale" min="0.2" max="3.0" step="0.05"
+                value="${b.vehicleSensScale ?? 1.0}" style="--fill:${scalePct(b.vehicleSensScale ?? 1.0)}%">
+              <input type="number" class="input num" data-kb-num="vehicleSensScale" min="0.2" max="3.0" step="0.05"
+                value="${b.vehicleSensScale ?? 1.0}">
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">First-Person Sensitivity Scale</span></div>
+            <p class="setting-desc">Multiplier applied when first-person view (F7) is active (default 1.0×).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="kb-sens-control">
+              <input type="range" class="range" data-kb-range="firstPersonSensScale" min="0.2" max="3.0" step="0.05"
+                value="${b.firstPersonSensScale ?? 1.0}" style="--fill:${scalePct(b.firstPersonSensScale ?? 1.0)}%">
+              <input type="number" class="input num" data-kb-num="firstPersonSensScale" min="0.2" max="3.0" step="0.05"
+                value="${b.firstPersonSensScale ?? 1.0}">
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Aim Trigger Mode</span></div>
+            <p class="setting-desc">Hold RMB to aim (classic) or click once to Toggle aim on foot.</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Aim Mode">${holdToggleOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-kb-aim-mode="${esc(opt.value)}" aria-pressed="${(b.aimMode ?? 'hold') === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Crouch Trigger Mode</span></div>
+            <p class="setting-desc">Hold Ctrl to crouch or click once to Toggle crouch on foot.</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Crouch Mode">${holdToggleOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-kb-crouch-mode="${esc(opt.value)}" aria-pressed="${(b.crouchMode ?? 'hold') === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">Stick Look Sensitivity</span></div>
             <p class="setting-desc">Fallback right-stick deflection per pixel when Native Aim is off or in weapon wheel (default 0.135).</p>
           </div>
@@ -2153,6 +2453,77 @@ function renderKeybindsTab(): string {
               <input type="checkbox" data-kb-bool="menuMouse"${b.menuMouse ? ' checked' : ''}>
               <span class="switch-track"></span>
             </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">WASD navega Celular &amp; Menus</span></div>
+            <p class="setting-desc">Permite usar W/A/S/D como setas direcionais ao pegar o celular na mão, abrir painéis internos, menus do jogo e F10.</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" data-kb-bool="wasdMenuNav"${(b.wasdMenuNav ?? true) ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Shift confirma no Carro &amp; Celular</span></div>
+            <p class="setting-desc">Auto: libera Shift para aceitar troca de equipamento / ações no celular dentro do carro sem puxar freio em movimento.</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Vehicle Shift Confirm">${vehicleShiftConfirmOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-kb-shift-confirm="${esc(opt.value)}" aria-pressed="${(b.vehicleShiftConfirm ?? 'auto') === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Botões Laterais do Mouse (M4/M5) em Menus &amp; Celular</span></div>
+            <p class="setting-desc">Define Mouse4/Mouse5 para Confirmar/Voltar em menus, mapa e celular, trocar abas (LB/RB), ou seguir seus binds.</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Menu Side Buttons">${menuSideButtonsOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-kb-side-buttons="${esc(opt.value)}" aria-pressed="${(b.menuSideButtons ?? 'confirm') === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Exibir Tecla Alternativa nos Prompts da Tela</span></div>
+            <p class="setting-desc">Mostra Primária + Alternativa empilhadas nos botões exibidos na tela (ex.: Shift / ↵, Q / M5) e atualiza ao vivo ao editar.</p>
+          </div>
+          <div class="setting-control-cell">
+            <label class="switch">
+              <input type="checkbox" data-kb-bool="showAltPrompt"${(b.showAltPrompt ?? true) ? ' checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Tempo de Segurar vs Toque Rápido (Hold Threshold)</span></div>
+            <p class="setting-desc">Duração em milissegundos para diferenciar toque rápido (Tap) de segurar (Hold) nas ações inteligentes (padrão 280 ms).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="kb-sens-control">
+              <input type="range" class="range" data-kb-range="holdThresholdMs" min="150" max="700" step="10"
+                value="${Math.min(700, Math.max(150, b.holdThresholdMs ?? 280))}" style="--fill:${Math.max(0, Math.min(100, (((b.holdThresholdMs ?? 280) - 150) / (700 - 150)) * 100))}%">
+              <input type="number" class="input num" data-kb-num="holdThresholdMs" min="150" max="700" step="10"
+                value="${b.holdThresholdMs ?? 280}">
+            </div>
           </div>
         </div>
 
@@ -2242,7 +2613,9 @@ function renderKeybindsTab(): string {
       </div>
     </div>
 
-    ${groupsHtml}`
+    ${conflictBanner}
+    ${contextBar}
+    ${groupsHtml || `<div class="empty-state">Nenhuma ação encontrada para “${esc(keybindSearch.trim())}”.</div>`}`
 }
 
 function drawSettingsTabContent(): void {
@@ -2263,6 +2636,7 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     host.innerHTML = `
+      ${renderQualityPresetBar()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
@@ -2408,17 +2782,26 @@ function drawSettingsTabContent(): void {
 }
 
 function renderSettings(): string {
+  const visibleTabs = advancedSettingsMode
+    ? settingsTabs
+    : settingsTabs.filter(item => item.id !== 'advanced')
+  if (!advancedSettingsMode && settingsTab === 'advanced') {
+    settingsTab = 'graphics'
+  }
   return `
     <div class="settings-shell">
       <div class="tabs-row">
         <div class="underline-tabs" role="tablist" aria-label="Settings categories">
-          ${settingsTabs
+          ${visibleTabs
             .map(
               item => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">${esc(t(item.label))}</button>`,
             )
             .join('')}
         </div>
         <div class="settings-header-right">
+          <button type="button" class="btn sm ${advancedSettingsMode ? 'primary' : 'ghost'}" data-action="toggle-advanced-mode" aria-pressed="${advancedSettingsMode}" title="Alternar entre Modo Simples (recomendado) e Modo Avançado (+70 opções brutas do motor)">
+            <span>${advancedSettingsMode ? 'Modo: Avançado (Ativo)' : 'Modo: Simples (+70 opções)'}</span>
+          </button>
           <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
           <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
             ${icons.revert}<span>${esc(t('Reset tab'))}</span>
@@ -2926,6 +3309,142 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
  * Main View Renderer
  * ============================================================================ */
 
+async function persistQolConfig(label = 'BTA6 QoL salvo (hot-reload)'): Promise<void> {
+  if (!qolConfig) return
+  savingCount += 1
+  updateSyncPill()
+  try {
+    qolConfig = await invoke<QolConfig>('save_qol_config', { config, qol: qolConfig })
+    flashSaved(label)
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    savingCount = Math.max(0, savingCount - 1)
+    updateSyncPill()
+  }
+}
+
+function scheduleQolSave(label = 'BTA6 QoL salvo (hot-reload)', delay = 180): void {
+  window.clearTimeout(qolSaveTimer)
+  qolSaveTimer = window.setTimeout(() => {
+    void persistQolConfig(label)
+  }, delay)
+}
+
+function renderQolConfigCard(): string {
+  if (!qolConfig || !qolConfig.installed) return ''
+  const q = qolConfig
+  const speedPct = Math.max(0, Math.min(100, ((q.autoPilotSpeedKmh - 25) / (220 - 25)) * 100))
+  const holdPct = Math.max(0, Math.min(100, ((q.holdThresholdMs - 150) / (700 - 150)) * 100))
+  const sw = (field: string, title: string, desc: string, checked: boolean) => `
+    <div class="setting-row">
+      <div class="setting-info">
+        <div class="setting-label-row"><span class="setting-label">${esc(title)}</span></div>
+        <p class="setting-desc">${esc(desc)}</p>
+      </div>
+      <div class="setting-control-cell">
+        <label class="switch">
+          <input type="checkbox" data-qol-bool="${esc(field)}"${checked ? ' checked' : ''}>
+          <span class="switch-track"></span>
+        </label>
+      </div>
+    </div>`
+  const keyRow = (field: string, title: string, desc: string, val: string) => `
+    <div class="setting-row">
+      <div class="setting-info">
+        <div class="setting-label-row"><span class="setting-label">${esc(title)}</span></div>
+        <p class="setting-desc">${esc(desc)}</p>
+      </div>
+      <div class="setting-control-cell">
+        <input type="text" class="input" style="max-width:130px;text-align:center" data-qol-key="${esc(field)}" value="${esc(val)}" spellcheck="false" autocomplete="off" placeholder="none">
+      </div>
+    </div>`
+
+  return `
+    <div class="adv-section" style="margin-top:18px">
+      <h3 class="adv-section-title">BTA6 Quality of Life Pack — Configuração Ao Vivo (Hot-Reload)</h3>
+      <p class="setting-desc" style="margin:0 0 10px 0">Salvo automaticamente em <code>mods/BTA6_QoL/settings.ini</code> e recarregado ao vivo dentro do jogo (~500 ms) sem reiniciar.</p>
+      <div class="flat-rows">
+        ${sw('enabled', 'Ativar BTA6 QoL Pack', 'Chave geral do mod nativo (piloto automático, travas, vidros, setas, motor ligado).', q.enabled)}
+        ${sw('phoneAutoPilot', 'Piloto Automático ao Pegar Celular', 'Com rota GPS marcada, assume o volante automaticamente quando você abre o celular no banco do motorista (retoma controle ao tocar W/A/S/D ou fechar).', q.phoneAutoPilot)}
+        ${sw('autoPilotWanderFallback', 'Passeio Livre sem GPS (Manual)', 'Quando você aciona o Piloto Automático manual sem waypoint no mapa, dirige seguindo o trânsito pela cidade.', q.autoPilotWanderFallback)}
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Estilo de Direção do Piloto Automático</span></div>
+            <p class="setting-desc">Normal segue as regras de trânsito; Rápido ultrapassa; Cauteloso evita freadas bruscas.</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Auto-Pilot Style">${qolDriveStyleOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-qol-style="${esc(opt.value)}" aria-pressed="${q.autoPilotStyle === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Velocidade Máxima do Piloto Automático (km/h)</span></div>
+            <p class="setting-desc">Velocidade-alvo em km/h nas vias abertas (25–220 km/h, padrão 90).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="kb-sens-control">
+              <input type="range" class="range" data-qol-range="autoPilotSpeedKmh" min="25" max="220" step="5"
+                value="${q.autoPilotSpeedKmh}" style="--fill:${speedPct}%">
+              <input type="number" class="input num" data-qol-num="autoPilotSpeedKmh" min="25" max="220" step="5"
+                value="${q.autoPilotSpeedKmh}">
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Gatilho do Piloto Automático Manual</span></div>
+            <p class="setting-desc">Define se a tecla do Piloto Automático ativa com toque simples, segurando ou duplo toque.</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="segmented" role="radiogroup" aria-label="Auto-Pilot Trigger">${qolTriggerOptions
+              .map(
+                opt =>
+                  `<button type="button" class="seg-btn" data-qol-trigger="${esc(opt.value)}" aria-pressed="${q.autoPilotTrigger === opt.value}">${esc(opt.label)}</button>`,
+              )
+              .join('')}</div>
+          </div>
+        </div>
+        ${keyRow('autoPilotKey', 'Tecla do Piloto Automático Manual', 'Liga/desliga o piloto automático manualmente (padrão B).', q.autoPilotKey)}
+        ${sw('cruiseControl', 'Cruise Control (Piloto de Cruzeiro)', 'Trava a velocidade atual do veículo; cancela ao frear ou acionar novamente.', q.cruiseControl)}
+        ${keyRow('cruiseKey', 'Tecla do Cruise Control', 'Trava/solta a velocidade de cruzeiro (padrão K).', q.cruiseKey)}
+        ${sw('doorLockEnabled', 'Travar / Destravar Portas em 1 Toque', 'Alterna trava das portas do veículo com pisca de confirmação.', q.doorLockEnabled)}
+        ${keyRow('doorLockKey', 'Tecla Travar Portas', 'Tranca e destranca portas dentro do carro (padrão G).', q.doorLockKey)}
+        ${sw('windowsEnabled', 'Vidros Elétricos em 1 Toque', 'Abaixa ou fecha todos os vidros do veículo.', q.windowsEnabled)}
+        ${keyRow('windowsKey', 'Tecla dos Vidros', 'Abaixa/fecha vidros do carro (padrão N).', q.windowsKey)}
+        ${sw('keepEngineOnExit', 'Manter Motor Ligado ao Sair (Tap vs Hold)', 'Toque curto em F sai mantendo motor e faróis acesos; segurar F desliga o motor normalmente.', q.keepEngineOnExit)}
+        ${keyRow('exitVehicleKey', 'Tecla de Saída do Veículo', 'Tecla monitorada para Tap vs Hold ao sair (padrão F).', q.exitVehicleKey)}
+        ${sw('indicatorsEnabled', 'Setas e Pisca-Alerta', 'Ativa seta esquerda (,), seta direita (.) e pisca-alerta (/).', q.indicatorsEnabled)}
+        ${keyRow('indicatorLeftKey', 'Seta Esquerda', 'Padrão Comma (,).', q.indicatorLeftKey)}
+        ${keyRow('indicatorRightKey', 'Seta Direita', 'Padrão Period (.).', q.indicatorRightKey)}
+        ${keyRow('hazardKey', 'Pisca-Alerta', 'Padrão Slash (/).', q.hazardKey)}
+        ${sw('protectVehicle', 'Proteger Último Veículo (Anti-Despawn)', 'Marca o último carro dirigido como protegido para não sumir facilmente ao se afastar.', q.protectVehicle)}
+        ${sw('walkToggleEnabled', 'Modo Caminhada (Toggle Opcional)', 'Trava velocidade de caminhada a pé (desligado por padrão; configure uma tecla se desejar).', q.walkToggleEnabled)}
+        ${keyRow('walkKey', 'Tecla de Caminhada', 'Use "none" para desativar ou defina ex.: Alt / CapsLock.', q.walkKey)}
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row"><span class="setting-label">Tempo de Segurar QoL (Hold Threshold ms)</span></div>
+            <p class="setting-desc">Tempo para diferenciar Tap de Hold ao sair do carro e no gatilho Hold (150–700 ms).</p>
+          </div>
+          <div class="setting-control-cell">
+            <div class="kb-sens-control">
+              <input type="range" class="range" data-qol-range="holdThresholdMs" min="150" max="700" step="10"
+                value="${q.holdThresholdMs}" style="--fill:${holdPct}%">
+              <input type="number" class="input num" data-qol-num="holdThresholdMs" min="150" max="700" step="10"
+                value="${q.holdThresholdMs}">
+            </div>
+          </div>
+        </div>
+        ${sw('showNotifications', 'Notificações Discretas na Tela', 'Exibe avisos leves no HUD quando ações QoL são acionadas.', q.showNotifications)}
+      </div>
+    </div>`
+}
+
 function renderMods(): string {
   const rows = modsList.length
     ? modsList
@@ -2955,6 +3474,7 @@ function renderMods(): string {
       <button type="button" class="btn sm" data-action="mods-refresh">Refresh</button>
     </div>
     <div class="mods-list">${rows}</div>
+    ${renderQolConfigCard()}
   `
 }
 
@@ -2962,7 +3482,12 @@ async function refreshMods(): Promise<void> {
   modsLoading = true
   if (tab === 'Mods') renderPane()
   try {
-    modsList = await invoke<ModEntry[]>('list_mods', { config })
+    const [list, qol] = await Promise.all([
+      invoke<ModEntry[]>('list_mods', { config }),
+      invoke<QolConfig>('load_qol_config', { config }).catch(() => null),
+    ])
+    modsList = list
+    qolConfig = qol
   } catch (error) {
     setNotice(error, true)
   } finally {
@@ -3063,6 +3588,9 @@ async function refreshReady(): Promise<void> {
   })
 
   ready = requiredKeys.every(k => pathStates[k].state === 'ok')
+  if (ready && !prefetchTriggered) {
+    void triggerCachePrefetch()
+  }
   if (tab === 'Play' && (wasReady !== ready || !ready)) {
     renderPane()
   } else if (tab === 'Play') {
@@ -3154,6 +3682,21 @@ async function pickPath(key: keyof Paths | 'mfgUnlocker'): Promise<void> {
   if (typeof chosen === 'string') await changePath(key, chosen)
 }
 
+async function triggerCachePrefetch(): Promise<void> {
+  if (prefetchTriggered || prefetchRunning || !ready) return
+  prefetchTriggered = true
+  prefetchRunning = true
+  if (tab === 'Play') updateFactsBar()
+  try {
+    prefetchReport = await invoke<PrefetchReport>('warm_cache_prefetch', { config })
+  } catch {
+    // Non-fatal: prefetch is strictly opportunistic Standby Page Cache warming.
+  } finally {
+    prefetchRunning = false
+    if (tab === 'Play') updateFactsBar()
+  }
+}
+
 async function launchProcess(kind: ProcessKind): Promise<void> {
   if (isBusyProcess() || runtimeBusy) return
   if (kind === 'play' && !ready) return
@@ -3165,6 +3708,18 @@ async function launchProcess(kind: ProcessKind): Promise<void> {
   try {
     await flushSettingWrites()
     await Promise.all([configQueue, settingsQueue])
+    if (kind === 'play' && config.launch.autoOptimizeOnPlay) {
+      try {
+        const outcome = await invoke<OptimizeOutcome>('auto_optimize_for_play', {
+          closeImages: config.launch.closeOnPlay ?? [],
+        })
+        if (outcome.throttledPids > 0 || outcome.closedWindows > 0) {
+          setNotice(`Auto-Otimizar: ${outcome.summary}`)
+        }
+      } catch {
+        // Never block game launch if background optimizer cannot adjust a process.
+      }
+    }
     await invoke<void>('start_process', { config, kind, changes: {} })
   } catch (error) {
     telemetry.startedAt = null
@@ -3333,14 +3888,15 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * Settings Mutation & Presets
  * ============================================================================ */
 
-function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | string[] | null): void {
   Object.assign(config.launch, { [key]: value })
   if (key === 'console') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
-  const valStr = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : Array.isArray(value) ? `${value.length} items` : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
-  refreshSettingsViewPreservingFocus()
+  if (tab === 'Play') updateQuickGraphics()
+  else refreshSettingsViewPreservingFocus()
 }
 
 function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: keyof LaunchOptions): void {
@@ -3369,6 +3925,7 @@ function applyBestPreset(enableDlssFg = false): void {
   const vram = vramGiB()
   const recConsole = vram >= 11.0 ? 'series-x' : 'series-s'
   const recTexture = vram > 0 && vram < 7.0 ? '2 levels down' : 'default'
+  const profileLabel = recConsole === 'series-x' ? 'Series X · High' : 'Series S · Stock 8 GB'
 
   config.launch.console = recConsole
   if (nvidia && enableDlssFg) {
@@ -3377,60 +3934,122 @@ function applyBestPreset(enableDlssFg = false): void {
   dropNativeOnSeriesS()
   void saveConfig(`Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'})`).catch(() => undefined)
 
-  pendingSettingWrites.texture_detail = recTexture
-  if (recTexture === 'default') delete values.texture_detail
-  else values.texture_detail = recTexture
+  const commitUpscaler = (clearStaleUntested: boolean): void => {
+    // Single Source of Truth on Series S (<= 8 GB): clear any stale manual
+    // advanced overrides (e.g. GI=high / reflection=high / SSRO=4 from older
+    // tests) back to the title's tuned Series S baseline, then apply the
+    // empirically proven "Series S+ Studio" Zero-VRAM package (+66 MB real
+    // VRAM, lowest hitch count = 14, flat frametime graph, Series X hair &
+    // dynamic rain/particle/volumetric lighting, anti-shimmer -0.5 mip bias).
+    if (clearStaleUntested) {
+      for (const [key, def] of definitions) {
+        if (def.advanced && !def.launchOnly && values[key] !== undefined) {
+          delete values[key]
+          pendingSettingWrites[key] = 'default'
+        }
+      }
+      // Wave 11 "Series S+ Studio" Zero-VRAM package:
+      // - Clears stale advanced overrides (resets vrs_enabled -> off for crisp
+      //   screen effects/rain and volumetrics_lighting_quality -> Series S low
+      //   to avoid volumetric froxel trails behind vehicles in sea mist/fog).
+      // - Smooth adaptive frame pacing (0.3 ms median frame-to-frame jitter) on
+      //   >= 12 logical-thread CPUs (off on <= 8T to avoid the 50 ms pacer floor,
+      //   cutting 6-core hitches by -54%) + draw_scale 80% + crowd 75% + traffic 85%.
+      const smoothPacing = (hardware?.logicalCores ?? 12) >= 12 ? 'on' : 'off'
+      const studioSeriesS: Record<string, string> = {
+        draw_scale: '80%',
+        crowd_density: '75%',
+        traffic_density: '85%',
+        frame_pacing: smoothPacing,
+        shadow_particle_shadows: 'off',
+        particle_lighting_quality: 'high',
+        hair_quality: 'high',
+        timecycle_quality: 'medium',
+        shadow_alpha_tinted_shadows: 'on',
+        manual_mip_bias: '-0.5',
+      }
+      for (const [k, v] of Object.entries(studioSeriesS)) {
+        pendingSettingWrites[k] = v
+        values[k] = v
+      }
+    }
+    pendingSettingWrites.texture_detail = recTexture
+    if (recTexture === 'default') delete values.texture_detail
+    else values.texture_detail = recTexture
 
-  if (nvidia) {
-    pendingSettingWrites.upscaler = 'dlss'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = enableDlssFg ? '2x' : 'off'
-    pendingSettingWrites.frame_generator = 'dlss'
-    pendingSettingWrites.reflex = 'on'
-    pendingSettingWrites.frame_rate = '60'
-    values.upscaler = 'dlss'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = enableDlssFg ? '2x' : 'off'
-    values.frame_generator = 'dlss'
-    values.reflex = 'on'
-    values.frame_rate = '60'
-    void flushSettingWrites(
-      enableDlssFg
-        ? `RTX Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'} · DLSS Quality + FG 2× + Reflex)`
-        : `RTX Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'} · DLSS Quality · FPS Nativo · Reflex On)`,
-    )
-  } else if (intel) {
-    pendingSettingWrites.upscaler = 'xess'
-    pendingSettingWrites.upscaler_mode = 'quality'
-    pendingSettingWrites.frame_generation = 'off'
-    pendingSettingWrites.frame_generator = 'xess'
-    pendingSettingWrites.frame_rate = '60'
-    values.upscaler = 'xess'
-    values.upscaler_mode = 'quality'
-    values.frame_generation = 'off'
-    values.frame_generator = 'xess'
-    values.frame_rate = '60'
-    void flushSettingWrites(
-      `Intel Arc Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'} · XeSS Quality · FPS Nativo · 60 FPS cap)`,
-    )
-  } else {
-    pendingSettingWrites.upscaler = 'fsr'
-    pendingSettingWrites.upscaler_mode = 'ultra quality'
-    pendingSettingWrites.upscaler_sharpening = '0.1'
-    pendingSettingWrites.frame_generation = 'off'
-    pendingSettingWrites.frame_generator = 'fsr'
-    pendingSettingWrites.frame_rate = '60'
-    values.upscaler = 'fsr'
-    values.upscaler_mode = 'ultra quality'
-    values.upscaler_sharpening = '0.1'
-    values.frame_generation = 'off'
-    values.frame_generator = 'fsr'
-    values.frame_rate = '60'
-    void flushSettingWrites(
-      `AMD Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'} · FSR Ultra Quality · Nitidez 0.1 · FPS Nativo · 60 FPS cap)`,
-    )
+    if (nvidia) {
+      pendingSettingWrites.upscaler = 'dlss'
+      pendingSettingWrites.upscaler_mode = 'quality'
+      pendingSettingWrites.frame_generation = enableDlssFg ? '2x' : 'off'
+      pendingSettingWrites.frame_generator = 'dlss'
+      pendingSettingWrites.reflex = 'on'
+      pendingSettingWrites.frame_rate = '60'
+      values.upscaler = 'dlss'
+      values.upscaler_mode = 'quality'
+      values.frame_generation = enableDlssFg ? '2x' : 'off'
+      values.frame_generator = 'dlss'
+      values.reflex = 'on'
+      values.frame_rate = '60'
+      void flushSettingWrites(
+        enableDlssFg
+          ? `RTX Auto-Calibrado (${profileLabel} · DLSS Quality + FG 2× + Reflex)`
+          : `RTX Auto-Calibrado (${profileLabel} · DLSS Quality · FPS Nativo · Reflex On)`,
+      )
+    } else if (intel) {
+      pendingSettingWrites.upscaler = 'xess'
+      pendingSettingWrites.upscaler_mode = 'quality'
+      pendingSettingWrites.frame_generation = 'off'
+      pendingSettingWrites.frame_generator = 'xess'
+      pendingSettingWrites.frame_rate = '60'
+      values.upscaler = 'xess'
+      values.upscaler_mode = 'quality'
+      values.frame_generation = 'off'
+      values.frame_generator = 'xess'
+      values.frame_rate = '60'
+      void flushSettingWrites(
+        `Intel Arc Auto-Calibrado (${profileLabel} · XeSS Quality · FPS Nativo · 60 FPS cap)`,
+      )
+    } else {
+      pendingSettingWrites.upscaler = 'fsr'
+      pendingSettingWrites.upscaler_mode = 'ultra quality'
+      pendingSettingWrites.upscaler_sharpening = '0.3'
+      pendingSettingWrites.frame_generation = 'off'
+      pendingSettingWrites.frame_generator = 'fsr'
+      pendingSettingWrites.frame_rate = '60'
+      values.upscaler = 'fsr'
+      values.upscaler_mode = 'ultra quality'
+      values.upscaler_sharpening = '0.3'
+      values.frame_generation = 'off'
+      values.frame_generator = 'fsr'
+      values.frame_rate = '60'
+      void flushSettingWrites(
+        `AMD Auto-Calibrado (${profileLabel} · FSR Ultra Quality · Nitidez 0.3 · FPS Nativo · 60 FPS cap)`,
+      )
+    }
+    refreshSettingsViewPreservingFocus()
   }
-  refreshSettingsViewPreservingFocus()
+
+  if (recConsole === 'series-x' && config.paths.dataDir) {
+    savingCount++
+    updateSyncPill()
+    void invoke<Values>('apply_quality_preset', {
+      dataDir: config.paths.dataDir,
+      preset: 'high',
+    })
+      .then(nextValues => {
+        values = nextValues
+        commitUpscaler(false)
+      })
+      .catch(() => {
+        commitUpscaler(false)
+      })
+      .finally(() => {
+        savingCount--
+        updateSyncPill()
+      })
+  } else {
+    commitUpscaler(true)
+  }
 }
 
 async function resetActiveSettingsTab(): Promise<void> {
@@ -3528,7 +4147,7 @@ function recommendedPreset(): { console: string; texture: string } | null {
 async function refreshSetup(): Promise<void> {
   if (setupLoading) return
   setupLoading = true
-  if (tab === 'Setup') renderPane()
+  if (tab === 'Setup' || tab === 'Saves') renderPane()
   try {
     const [checks, saves] = await Promise.all([
       invoke<SetupCheck[]>('pc_checks', {
@@ -3546,7 +4165,7 @@ async function refreshSetup(): Promise<void> {
     setNotice(error, true)
   } finally {
     setupLoading = false
-    if (tab === 'Setup') renderPane()
+    if (tab === 'Setup' || tab === 'Saves') renderPane()
     updateSetupBadge()
   }
 }
@@ -3561,7 +4180,7 @@ function updateSetupBadge(): void {
 
 async function applySetupFix(id: string): Promise<boolean> {
   setupBusy = id
-  if (tab === 'Setup') renderPane()
+  if (tab === 'Setup' || tab === 'Saves') renderPane()
   try {
     if (id === 'preset') {
       const preset = recommendedPreset()
@@ -3648,14 +4267,19 @@ function renderSaves(): string {
                   <span class="dot ok"></span>
                   <h2 class="runtime-title">${esc(src.label)}</h2>
                   <span class="runtime-tag">${src.slots} save${src.slots === 1 ? '' : 's'}</span>
+                  ${src.alreadyActive ? `<span class="upd-pill ok">Em uso</span>` : ''}
                 </div>
                 <p class="runtime-detail">${esc(src.dataDir)} · newest ${esc(when)}</p>
                 ${setupResults['saves:' + src.dataDir] ? `<p class="runtime-files-note">${esc(setupResults['saves:' + src.dataDir])}</p>` : ''}
               </div>
               <div class="runtime-actions">
-                <button type="button" class="btn sm primary" data-action="saves-import" data-source="${esc(src.dataDir)}"${setupBusy ? ' disabled' : ''}>
+                ${
+                  src.alreadyActive
+                    ? `<span class="verify-badge" data-status="Verified"><span>Já ativo no BTA6</span></span>`
+                    : `<button type="button" class="btn sm primary" data-action="saves-import" data-source="${esc(src.dataDir)}"${setupBusy ? ' disabled' : ''}>
                   ${icons.download}<span>Import saves</span>
-                </button>
+                </button>`
+                }
               </div>
             </article>`
         })
@@ -3697,6 +4321,8 @@ function renderSetup(): string {
           <div class="runtimes-dir"><span class="runtimes-dir-text">${needsAdmin ? 'Some fixes ask for administrator approval once. ' : ''}Nothing changes until you press a button.</span></div>
         </div>
         <div class="runtimes-top-actions">
+          <button type="button" class="btn sm" data-action="open-optimizer">${icons.setup}<span>Otimizar PC</span></button>
+          <button type="button" class="btn sm" data-action="zip-logs">${icons.download}<span>Exportar Diagnóstico (.zip)</span></button>
           <button type="button" class="btn sm" data-action="setup-recheck"${setupLoading ? ' disabled' : ''}>${icons.refresh}<span>Recheck</span></button>
           <button type="button" class="btn primary" data-action="setup-apply-all"${!fixable.length || setupBusy || setupLoading ? ' disabled' : ''}>
             ${icons.check}<span>${fixable.length ? `Apply all recommended (${fixable.length})` : 'Nothing to fix'}</span>
@@ -3880,7 +4506,119 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'zip-logs': {
       const path = await invoke<string>('zip_logs', { config })
-      setNotice(`Report zip saved: ${path}. Attach it to your GitHub issue (nothing was uploaded).`)
+      setNotice(`Diagnóstico exportado (sanitizado, zero envio online): ${path}`)
+      break
+    }
+    case 'toggle-advanced-mode': {
+      advancedSettingsMode = !advancedSettingsMode
+      if (advancedSettingsMode) {
+        settingsTab = 'advanced'
+        untestedOpen = true
+      } else if (settingsTab === 'advanced') {
+        settingsTab = 'graphics'
+      }
+      if (tab === 'Settings') renderPane()
+      break
+    }
+    case 'apply-quality-preset': {
+      const preset = triggerBtn?.dataset.qualityPreset ?? ''
+      if (!preset || !config.paths.dataDir) break
+      savingCount++
+      updateSyncPill()
+      try {
+        values = await invoke<Values>('apply_quality_preset', {
+          dataDir: config.paths.dataDir,
+          preset,
+        })
+        flashSaved(`Preset ${preset} salvo`)
+        setNotice(`Perfil gráfico "${preset}" aplicado (50 alavancas reais do motor; resolução e upscaler preservados).`)
+        if (tab === 'Settings') drawSettingsTabContent()
+        else if (tab === 'Play') updateQuickGraphics()
+      } finally {
+        savingCount--
+        updateSyncPill()
+      }
+      break
+    }
+    case 'open-optimizer': {
+      optimizeOpen = true
+      drawOptimizerModal()
+      await refreshOptimizerPlan()
+      break
+    }
+    case 'close-optimizer': {
+      optimizeOpen = false
+      drawOptimizerModal()
+      break
+    }
+    case 'optimizer-refresh': {
+      await refreshOptimizerPlan()
+      break
+    }
+    case 'optimizer-apply': {
+      if (!optimizePlan) break
+      const actions: OptimizeAction[] = optimizePlan.candidates
+        .filter(c => optimizeSelection[c.image]?.checked)
+        .map(c => ({
+          image: c.image,
+          mode: optimizeSelection[c.image]?.mode ?? 'ecoqos',
+        }))
+      if (!actions.length) {
+        setNotice('Selecione ao menos um aplicativo na lista para otimizar.', true)
+        break
+      }
+      optimizeApplying = true
+      drawOptimizerModal()
+      try {
+        const outcome = await invoke<OptimizeOutcome>('apply_pc_optimizer', { actions })
+        const rememberClose = actions.filter(a => a.mode === 'close').map(a => a.image)
+        if (rememberClose.length) {
+          const merged = Array.from(new Set([...(config.launch.closeOnPlay ?? []), ...rememberClose]))
+          config.launch.closeOnPlay = merged
+          void saveConfig('Auto-close list')
+        }
+        setNotice(outcome.summary)
+        await refreshOptimizerPlan()
+      } finally {
+        optimizeApplying = false
+        drawOptimizerModal()
+      }
+      break
+    }
+    case 'kb-swap-conflict': {
+      if (!keybindConflict || !bindingsState) break
+      const { token, otherAction, previousToken } = keybindConflict
+      const otherList = [...(bindingsState.keys[otherAction] ?? [])].filter(
+        k => k.toLowerCase() !== token.toLowerCase(),
+      )
+      if (previousToken && !otherList.some(k => k.toLowerCase() === previousToken.toLowerCase())) {
+        otherList.push(previousToken)
+      }
+      bindingsState.keys[otherAction] = otherList
+      keybindConflict = null
+      drawSettingsTabContent()
+      void persistBindings('Keybinds swapped')
+      break
+    }
+    case 'kb-dismiss-conflict':
+      keybindConflict = null
+      drawSettingsTabContent()
+      break
+    case 'optimizer-clear-autoclose': {
+      config.launch.closeOnPlay = []
+      await saveConfig('Auto-close limpo')
+      drawOptimizerModal()
+      if (tab === 'Play') updateQuickGraphics()
+      break
+    }
+    case 'optimizer-restore': {
+      const count = await invoke<number>('restore_pc_optimizer')
+      setNotice(
+        count > 0
+          ? `Prioridades restauradas em ${count} processo(s).`
+          : 'Nenhum processo estava em EcoQoS nesta sessão.',
+      )
+      await refreshOptimizerPlan()
       break
     }
     case 'open-link':
@@ -3906,7 +4644,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (typeof chosen === 'string') {
         savesExtra = chosen
         await refreshSetup()
-        if (!(saveSources ?? []).length) setNotice('No saves found in that folder (looked for data\\7952987A\\saves).', true)
+        const found = saveSources ?? []
+        if (!found.length) {
+          setNotice('Nenhum save encontrado nessa pasta (aceita raiz, data\\, 7952987A\\ ou saves\\).', true)
+        } else if (found.every(s => s.alreadyActive)) {
+          setNotice('Essa pasta já é a pasta ativa de saves do BTA6 — seus saves já estão carregados.')
+        }
       }
       break
     }
@@ -4180,6 +4923,11 @@ function wireEvents(): void {
       setPaletteOpen(false)
       return
     }
+    if (target.id === 'optimizer-modal-backdrop') {
+      optimizeOpen = false
+      drawOptimizerModal()
+      return
+    }
 
     const button = target.closest<HTMLButtonElement>('button')
     if (!button) return
@@ -4216,6 +4964,25 @@ function wireEvents(): void {
           void persistBindings('Keybind removed')
         }
         return
+      } else if (button.dataset.kbContext) {
+        keybindContext = button.dataset.kbContext as KeybindContext
+        drawSettingsTabContent()
+        return
+      } else if (button.dataset.kbClear && bindingsState) {
+        bindingsState.keys[button.dataset.kbClear] = []
+        drawSettingsTabContent()
+        void persistBindings('Keybind cleared')
+        return
+      } else if (button.dataset.kbAimMode && bindingsState) {
+        bindingsState.aimMode = button.dataset.kbAimMode as HoldToggleMode
+        drawSettingsTabContent()
+        void persistBindings('Aim mode saved')
+        return
+      } else if (button.dataset.kbCrouchMode && bindingsState) {
+        bindingsState.crouchMode = button.dataset.kbCrouchMode as HoldToggleMode
+        drawSettingsTabContent()
+        void persistBindings('Crouch mode saved')
+        return
       } else if (button.dataset.kbSprint && bindingsState) {
         bindingsState.sprintMode = button.dataset.kbSprint as SprintMode
         drawSettingsTabContent()
@@ -4230,6 +4997,26 @@ function wireEvents(): void {
         bindingsState.vehicleAutoCenter = button.dataset.kbAutocenter as AutoCenterMode
         drawSettingsTabContent()
         void persistBindings('Vehicle auto-center saved')
+        return
+      } else if (button.dataset.kbShiftConfirm && bindingsState) {
+        bindingsState.vehicleShiftConfirm = button.dataset.kbShiftConfirm as VehicleShiftConfirmMode
+        drawSettingsTabContent()
+        void persistBindings('Car Shift confirm saved')
+        return
+      } else if (button.dataset.kbSideButtons && bindingsState) {
+        bindingsState.menuSideButtons = button.dataset.kbSideButtons as MenuSideButtonsMode
+        drawSettingsTabContent()
+        void persistBindings('Menu side buttons saved')
+        return
+      } else if (button.dataset.qolStyle && qolConfig) {
+        qolConfig.autoPilotStyle = button.dataset.qolStyle as QolDriveStyle
+        if (tab === 'Mods') renderPane()
+        void persistQolConfig()
+        return
+      } else if (button.dataset.qolTrigger && qolConfig) {
+        qolConfig.autoPilotTrigger = button.dataset.qolTrigger as QolTriggerMode
+        if (tab === 'Mods') renderPane()
+        void persistQolConfig()
         return
       } else if (button.dataset.jumpSettings) {
         capturingBind = null
@@ -4318,24 +5105,89 @@ function wireEvents(): void {
         | 'nativeAim'
         | 'invertY'
         | 'menuMouse'
+        | 'wasdMenuNav'
+        | 'showAltPrompt'
         | 'keyboardDriving'
         | 'nativeActions'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings('Saved')
     } else if (target.dataset.kbNum && bindingsState) {
-      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
+      const key = target.dataset.kbNum as
+        | 'aimSensitivity'
+        | 'sensitivity'
+        | 'aimAdsScale'
+        | 'vehicleSensScale'
+        | 'firstPersonSensScale'
+        | 'holdThresholdMs'
       const parsed = Number.parseFloat(target.value)
       if (Number.isFinite(parsed) && parsed > 0) {
         bindingsState[key] =
           key === 'aimSensitivity'
             ? Math.min(0.05, Math.max(0.00005, parsed))
-            : Math.min(5, Math.max(0.005, parsed))
+            : key === 'sensitivity'
+              ? Math.min(5, Math.max(0.005, parsed))
+              : key === 'holdThresholdMs'
+                ? Math.round(Math.min(700, Math.max(150, parsed)))
+                : Math.min(3.0, Math.max(0.2, parsed))
         drawSettingsTabContent()
-        void persistBindings('Sensitivity saved')
+        void persistBindings(key === 'holdThresholdMs' ? 'Hold threshold saved' : 'Sensitivity saved')
       } else {
         target.value = String(bindingsState[key])
       }
+    } else if (target.dataset.qolBool && qolConfig) {
+      const key = target.dataset.qolBool as
+        | 'enabled'
+        | 'showNotifications'
+        | 'phoneAutoPilot'
+        | 'autoPilotWanderFallback'
+        | 'cruiseControl'
+        | 'doorLockEnabled'
+        | 'windowsEnabled'
+        | 'keepEngineOnExit'
+        | 'indicatorsEnabled'
+        | 'walkToggleEnabled'
+        | 'protectVehicle'
+      qolConfig[key] = (target as HTMLInputElement).checked
+      void persistQolConfig()
+    } else if (target.dataset.qolKey && qolConfig) {
+      const key = target.dataset.qolKey as
+        | 'autoPilotKey'
+        | 'cruiseKey'
+        | 'doorLockKey'
+        | 'windowsKey'
+        | 'exitVehicleKey'
+        | 'indicatorLeftKey'
+        | 'indicatorRightKey'
+        | 'hazardKey'
+        | 'walkKey'
+      const v = target.value.trim() || 'none'
+      qolConfig[key] = v
+      target.value = v
+      void persistQolConfig()
+    } else if (target.dataset.qolNum && qolConfig) {
+      const key = target.dataset.qolNum as 'autoPilotSpeedKmh' | 'holdThresholdMs'
+      const parsed = Number.parseInt(target.value, 10)
+      if (Number.isFinite(parsed)) {
+        qolConfig[key] =
+          key === 'autoPilotSpeedKmh'
+            ? Math.min(220, Math.max(25, parsed))
+            : Math.min(700, Math.max(150, parsed))
+        if (tab === 'Mods') renderPane()
+        void persistQolConfig()
+      } else {
+        target.value = String(qolConfig[key])
+      }
+    } else if (target.dataset.optCheck) {
+      const img = target.dataset.optCheck
+      const prev = optimizeSelection[img] ?? { checked: false, mode: 'ecoqos' as const }
+      optimizeSelection[img] = { ...prev, checked: (target as HTMLInputElement).checked }
+      drawOptimizerModal()
+    } else if (target.dataset.optMode) {
+      const img = target.dataset.optMode
+      const prev = optimizeSelection[img] ?? { checked: true, mode: 'ecoqos' as const }
+      optimizeSelection[img] = { ...prev, mode: target.value === 'close' ? 'close' : 'ecoqos' }
+      drawOptimizerModal()
     } else if (target.dataset.swatchHex) {
       const token = target.dataset.swatchHex
       if (!isValidHex(target.value)) {
@@ -4349,7 +5201,16 @@ function wireEvents(): void {
   app.addEventListener('input', event => {
     const target = event.target as HTMLInputElement
 
-    if (target.id === 'setting-search') {
+    if (target.id === 'kb-search') {
+      keybindSearch = target.value
+      const caret = target.selectionStart
+      drawSettingsTabContent()
+      const nextInp = el<HTMLInputElement>('kb-search')
+      if (nextInp) {
+        nextInp.focus()
+        if (caret != null) nextInp.setSelectionRange(caret, caret)
+      }
+    } else if (target.id === 'setting-search') {
       if (!search.trim()) untestedOpen = !!el<HTMLDetailsElement>('advanced-disclosure')?.open
       search = target.value
       const caret = target.selectionStart
@@ -4371,17 +5232,36 @@ function wireEvents(): void {
         syncSliderInPlace(key)
       }
     } else if (target.dataset.kbRange && bindingsState) {
-      const key = target.dataset.kbRange as 'aimSensitivity' | 'sensitivity'
+      const key = target.dataset.kbRange as
+        | 'aimSensitivity'
+        | 'sensitivity'
+        | 'aimAdsScale'
+        | 'vehicleSensScale'
+        | 'firstPersonSensScale'
+        | 'holdThresholdMs'
       const parsed = Number.parseFloat(target.value)
       if (Number.isFinite(parsed) && parsed > 0) {
-        bindingsState[key] = parsed
+        bindingsState[key] = key === 'holdThresholdMs' ? Math.round(parsed) : parsed
         const min = Number.parseFloat(target.min)
         const max = Number.parseFloat(target.max)
         const pct = Math.max(0, Math.min(100, ((parsed - min) / (max - min)) * 100))
         target.style.setProperty('--fill', `${pct}%`)
         const numInput = document.querySelector<HTMLInputElement>(`input[data-kb-num="${key}"]`)
+        if (numInput) numInput.value = String(bindingsState[key])
+        scheduleBindingsSave(key === 'holdThresholdMs' ? 'Hold threshold saved' : 'Sensitivity saved')
+      }
+    } else if (target.dataset.qolRange && qolConfig) {
+      const key = target.dataset.qolRange as 'autoPilotSpeedKmh' | 'holdThresholdMs'
+      const parsed = Number.parseInt(target.value, 10)
+      if (Number.isFinite(parsed)) {
+        qolConfig[key] = parsed
+        const min = Number.parseFloat(target.min)
+        const max = Number.parseFloat(target.max)
+        const pct = Math.max(0, Math.min(100, ((parsed - min) / (max - min)) * 100))
+        target.style.setProperty('--fill', `${pct}%`)
+        const numInput = document.querySelector<HTMLInputElement>(`input[data-qol-num="${key}"]`)
         if (numInput) numInput.value = String(parsed)
-        scheduleBindingsSave('Sensitivity saved')
+        scheduleQolSave()
       }
     } else if (target.dataset.swatchPicker) {
       const key = target.dataset.swatchPicker
@@ -4392,24 +5272,46 @@ function wireEvents(): void {
         | 'nativeAim'
         | 'invertY'
         | 'menuMouse'
+        | 'wasdMenuNav'
+        | 'showAltPrompt'
         | 'keyboardDriving'
         | 'nativeActions'
         | 'wheelWeaponSwitch'
       bindingsState[key] = (target as HTMLInputElement).checked
       void persistBindings('Saved')
     } else if (target.dataset.kbNum && bindingsState) {
-      const key = target.dataset.kbNum as 'aimSensitivity' | 'sensitivity'
+      const key = target.dataset.kbNum as
+        | 'aimSensitivity'
+        | 'sensitivity'
+        | 'aimAdsScale'
+        | 'vehicleSensScale'
+        | 'firstPersonSensScale'
+        | 'holdThresholdMs'
       const parsed = Number.parseFloat(target.value)
       if (Number.isFinite(parsed) && parsed > 0) {
         bindingsState[key] =
           key === 'aimSensitivity'
             ? Math.min(0.05, Math.max(0.00005, parsed))
-            : Math.min(5, Math.max(0.005, parsed))
+            : key === 'sensitivity'
+              ? Math.min(5, Math.max(0.005, parsed))
+              : key === 'holdThresholdMs'
+                ? Math.round(Math.min(700, Math.max(150, parsed)))
+                : Math.min(3.0, Math.max(0.2, parsed))
         drawSettingsTabContent()
-        void persistBindings('Sensitivity saved')
+        void persistBindings(key === 'holdThresholdMs' ? 'Hold threshold saved' : 'Sensitivity saved')
       } else {
         target.value = String(bindingsState[key])
       }
+    } else if (target.dataset.optCheck) {
+      const img = target.dataset.optCheck
+      const prev = optimizeSelection[img] ?? { checked: false, mode: 'ecoqos' as const }
+      optimizeSelection[img] = { ...prev, checked: (target as HTMLInputElement).checked }
+      drawOptimizerModal()
+    } else if (target.dataset.optMode) {
+      const img = target.dataset.optMode
+      const prev = optimizeSelection[img] ?? { checked: true, mode: 'ecoqos' as const }
+      optimizeSelection[img] = { ...prev, mode: target.value === 'close' ? 'close' : 'ecoqos' }
+      drawOptimizerModal()
     } else if (target.dataset.swatchHex) {
       const key = target.dataset.swatchHex
       if (isValidHex(target.value)) {
@@ -4449,6 +5351,12 @@ function wireEvents(): void {
         }
         const token = domKeyToToken(event)
         if (token) commitCapturedKey(token)
+        return
+      }
+      if (event.key === 'Escape' && optimizeOpen) {
+        event.preventDefault()
+        optimizeOpen = false
+        drawOptimizerModal()
         return
       }
       if (event.key === 'Escape' && paletteOpen) {
@@ -4772,6 +5680,119 @@ function mountShell(): void {
           <button type="button" class="btn sm ghost" data-action="close-support">Fechar</button>
         </div>
       </div>
+    </div>
+
+    <div class="support-modal-backdrop" id="optimizer-modal-backdrop" hidden>
+      <div class="opt-modal" role="dialog" aria-label="Otimizar PC (Transparente e Reversível)">
+        <div class="opt-modal-head">
+          <div>
+            <h2 class="opt-modal-title">Otimizar PC para o BTA6</h2>
+            <p class="opt-modal-sub">100% transparente e reversível. Processos críticos do Windows (DWM, Explorer, Defender) são invioláveis. EcoQoS reduz prioridade sem fechar seus apps; prioridades são restauradas automaticamente ao sair do jogo.</p>
+          </div>
+          <button type="button" class="btn sm icon-only ghost" data-action="close-optimizer" aria-label="Fechar">${icons.close}</button>
+        </div>
+        <div id="optimizer-modal-body"></div>
+      </div>
+    </div>`
+}
+
+async function refreshOptimizerPlan(): Promise<void> {
+  optimizeLoading = true
+  drawOptimizerModal()
+  try {
+    const plan = await invoke<OptimizePlan>('scan_pc_optimizer')
+    optimizePlan = plan
+    const nextSel: Record<string, { checked: boolean; mode: 'ecoqos' | 'close' }> = {}
+    for (const c of plan.candidates) {
+      nextSel[c.image] = optimizeSelection[c.image] ?? {
+        checked: c.defaultSelected,
+        mode: c.defaultMode,
+      }
+    }
+    optimizeSelection = nextSel
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    optimizeLoading = false
+    drawOptimizerModal()
+  }
+}
+
+function drawOptimizerModal(): void {
+  const backdrop = el('optimizer-modal-backdrop')
+  const body = el('optimizer-modal-body')
+  if (!backdrop || !body) return
+  backdrop.hidden = !optimizeOpen
+  if (!optimizeOpen) return
+
+  if (optimizeLoading && !optimizePlan) {
+    body.innerHTML = `<div class="empty-state">Analisando RAM livre, orçamento DXGI de VRAM e aplicativos em segundo plano…</div>`
+    return
+  }
+  const plan = optimizePlan
+  if (!plan) return
+
+  const vramPct =
+    plan.vramDedicatedMb > 0 ? Math.round((plan.vramBudgetMb / plan.vramDedicatedMb) * 100) : 100
+  const selectedCount = plan.candidates.filter(c => optimizeSelection[c.image]?.checked).length
+
+  const rowsHtml = plan.candidates.length
+    ? plan.candidates
+        .map(c => {
+          const sel = optimizeSelection[c.image] ?? { checked: c.defaultSelected, mode: c.defaultMode }
+          return `
+            <div class="opt-row">
+              <label class="opt-row-check">
+                <input type="checkbox" data-opt-check="${esc(c.image)}"${sel.checked ? ' checked' : ''}>
+                <span class="opt-row-info">
+                  <strong>${esc(c.name)}</strong>
+                  <span class="opt-row-meta">${c.processCount} proc · ${c.memoryMb} MB RAM · ${esc(c.category)}</span>
+                  <small>${esc(c.reason)}</small>
+                </span>
+              </label>
+              <select class="select-native opt-mode-select" data-opt-mode="${esc(c.image)}" aria-label="Modo para ${esc(c.name)}">
+                <option value="ecoqos"${sel.mode === 'ecoqos' ? ' selected' : ''}>EcoQoS (suave)</option>
+                <option value="close"${sel.mode === 'close' ? ' selected' : ''}>Fechar (WM_CLOSE)</option>
+              </select>
+            </div>`
+        })
+        .join('')
+    : `<div class="empty-state">Nenhum aplicativo concorrente de VRAM/DWM detectado em segundo plano. Seu PC já está limpo!</div>`
+
+  body.innerHTML = `
+    <div class="opt-metrics">
+      <div class="opt-metric">
+        <span>RAM Livre</span>
+        <strong class="${plan.standbyRecommended ? 'warn' : ''}">${(plan.freeRamMb / 1024).toFixed(1)} / ${(plan.totalRamMb / 1024).toFixed(0)} GiB</strong>
+      </div>
+      <div class="opt-metric">
+        <span>Orçamento VRAM (DXGI)</span>
+        <strong class="${plan.vramPressure ? 'warn' : ''}">${(plan.vramBudgetMb / 1024).toFixed(1)} / ${(plan.vramDedicatedMb / 1024).toFixed(1)} GiB (${vramPct}%)</strong>
+      </div>
+      <div class="opt-metric">
+        <span>EcoQoS Ativo</span>
+        <strong>${plan.throttledCount} proc</strong>
+      </div>
+    </div>
+    ${
+      plan.standbyRecommended
+        ? `<div class="callout"><div class="callout-body"><span class="callout-icon">${icons.info}</span><p class="callout-text"><strong>RAM livre abaixo de 4 GiB:</strong> considere fechar abas de navegador marcadas abaixo antes de iniciar o jogo.</p></div></div>`
+        : ''
+    }
+    <div class="opt-list">${rowsHtml}</div>
+    ${
+      config.launch.closeOnPlay?.length
+        ? `<div class="callout" style="margin-top:8px;"><div class="callout-body"><span class="callout-icon">${icons.info}</span><p class="callout-text"><strong>Fechamento automático salvo ao Jogar:</strong> ${esc(config.launch.closeOnPlay.join(', '))} (WM_CLOSE gracioso).</p></div><div class="callout-actions"><button type="button" class="btn sm ghost" data-action="optimizer-clear-autoclose">Limpar lista</button></div></div>`
+        : ''
+    }
+    <div class="opt-modal-foot">
+      <button type="button" class="btn sm ghost" data-action="optimizer-refresh"${optimizeLoading ? ' disabled' : ''}>${icons.refresh}<span>Reescanear</span></button>
+      <button type="button" class="btn sm" data-action="optimizer-restore"${plan.throttledCount === 0 ? ' disabled' : ''}>Restaurar prioridades</button>
+      <div style="flex:1"></div>
+      <button type="button" class="btn sm ghost" data-action="close-optimizer">Fechar</button>
+      <button type="button" class="btn sm primary" data-action="optimizer-apply"${optimizeApplying || selectedCount === 0 ? ' disabled' : ''}>
+        ${icons.check}<span>Aplicar (${selectedCount})</span>
+      </button>
     </div>`
 }
 
@@ -4783,6 +5804,7 @@ async function main(): Promise<void> {
   setLanguage(config.language)
   syncShellTranslations()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
+  qualityPresets = boot.presets ?? []
 
   await Promise.all([
     listen<ProcessStatus>('process-status', ({ payload }) => {
@@ -4798,7 +5820,10 @@ async function main(): Promise<void> {
         } else {
           setNotice(process.message, process.failed)
         }
-        if (process.kind === 'play') void refreshSettings()
+        if (process.kind === 'play') {
+          void refreshSettings()
+          void invoke<number>('restore_pc_optimizer').catch(() => {})
+        }
       }
       updateChrome()
     }),

@@ -30,11 +30,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    BLOCK_SIZE, Kind, PresetId, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of,
+};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, force_close,
-    input, input_with_keys,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET_ROW, RIGHT, TOGGLE, UP,
+    force_close, input, input_with_keys,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -71,6 +73,9 @@ fn jitter_required(external: bool, allow_off: Option<&str>) -> bool {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if self.def.is_noop() {
+            return None;
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -258,6 +263,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the option's own values, by its text.
         Target::Reflex | Target::AntiLag => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::FramePacing => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
@@ -310,6 +320,7 @@ fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
         Target::AntiLag => larp_gpu::antilag::set(value != Some(0.0)),
+        Target::FramePacing => larp_gpu::frame::set_frame_pacing(value != Some(0.0)),
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
             Some(2.0) => Mode::Boost,
@@ -356,6 +367,11 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::AntiLag => larp_gpu::antilag::status(),
+        Target::FramePacing => if larp_gpu::frame::frame_pacing() {
+            "adaptive smooth".to_owned()
+        } else {
+            "off".to_owned()
+        },
         Target::FrameWarp => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
@@ -373,6 +389,37 @@ fn ours_status(target: Target) -> String {
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
+}
+
+/// Applies a canonical quality preset from `LARP_PRESET` (`low`, `medium`,
+/// `high`, `ultra`) over `opts`. Individual option environment variables
+/// (`LARP_DRAW_SCALE`, etc.) still win because `o.env` takes precedence over
+/// `o.running` in `Opt::written`.
+fn apply_env_preset(opts: &mut [Opt], raw: Option<&str>) -> Option<PresetId> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let Some(preset) = PresetId::parse(text) else {
+        tracing::warn!(
+            "settings: LARP_PRESET={text} is not a valid preset (low, medium, high, ultra), ignored"
+        );
+        return None;
+    };
+    let mut applied = 0usize;
+    for &(key, val) in preset.entries() {
+        if let Some(o) = opts.iter_mut().find(|o| o.def.key == key)
+            && let Some(pick) = parse(o.def, val)
+        {
+            o.wanted = pick;
+            applied += 1;
+        }
+    }
+    println!(
+        "settings       preset applied from LARP_PRESET={} ({applied} options)",
+        preset.id()
+    );
+    Some(preset)
 }
 
 /// Writes the file's text, through a new file put in its place.
@@ -440,6 +487,11 @@ pub fn load(path: PathBuf) {
             );
             continue;
         };
+        if o.def.is_noop() {
+            // Verified title fields with no retail reader: tolerate legacy
+            // settings.ini entries silently without touching the live block.
+            continue;
+        }
         if o.def.at_launch() {
             // Not read from the file; `default` there asks for nothing.
             if !e.value.eq_ignore_ascii_case("default") {
@@ -465,9 +517,12 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    apply_env_preset(&mut opts, std::env::var("LARP_PRESET").ok().as_deref());
     for o in &mut opts {
         o.running = o.wanted;
-        ours(o.def.target, o.written());
+        if !o.def.is_noop() {
+            ours(o.def.target, o.written());
+        }
     }
     let set: Vec<String> = opts
         .iter()
@@ -690,6 +745,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag
+            | Target::FramePacing
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
@@ -727,6 +783,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag
+            | Target::FramePacing
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
@@ -1275,6 +1332,43 @@ mod tests {
     }
 
     #[test]
+    fn env_preset_overrides_ini_but_respects_specific_env_vars_and_ignores_noops() {
+        let mut opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        // Simulate a specific env var override on draw_scale and a legacy noop.
+        let ds_idx = opts.iter().position(|o| o.def.key == "draw_scale").unwrap();
+        opts[ds_idx].env = Some(("100%".to_owned(), 1.0));
+        let noop_idx = opts.iter().position(|o| o.def.key == "desired_fps").unwrap();
+        opts[noop_idx].running = Some(0);
+
+        assert_eq!(apply_env_preset(&mut opts, Some("low")), Some(PresetId::Low));
+        for o in &mut opts {
+            o.running = o.wanted;
+        }
+        // Preset applied to real levers:
+        let bvh = opts.iter().find(|o| o.def.key == "bvh_quality").unwrap();
+        assert_eq!(bvh.written(), Some(0.0));
+        let ssro = opts.iter().find(|o| o.def.key == "ssro_sample_count").unwrap();
+        assert_eq!(ssro.written(), Some(1.0));
+        // Specific env var wins over preset:
+        assert_eq!(opts[ds_idx].written(), Some(1.0));
+        // Verified NO-OP never emits a block value:
+        assert_eq!(opts[noop_idx].written(), None);
+        // Upscaler/resolution untouched by preset:
+        assert!(opts.iter().find(|o| o.def.key == "upscaler_mode").unwrap().wanted.is_none());
+        assert!(opts.iter().find(|o| o.def.key == "resolution").unwrap().wanted.is_none());
+    }
+
+    #[test]
     fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
         let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
         let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
@@ -1298,6 +1392,8 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
+        // Row 0 on the Picture page is the canonical Quality preset selector.
+        press(DOWN);
         press(CONFIRM);
         press(RIGHT);
         press(CONFIRM);
@@ -1316,5 +1412,61 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn quality_preset_applies_in_single_batch_from_f10_menu() {
+        let path = std::env::temp_dir().join(format!("larp-preset-menu-{}.ini", std::process::id()));
+        let opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse("[picture]\n[untested]\n"),
+            writable: true,
+            opts,
+            menu: menu::Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+        });
+        QUEUED.store(false, Ordering::Release);
+
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        // Open F10 (row 0 = Quality preset, currently `default` idx 0), pick `low` (idx 1).
+        press(TOGGLE);
+        press(CONFIRM);
+        press(RIGHT);
+        press(CONFIRM);
+        assert!(QUEUED.load(Ordering::Acquire), "preset must enqueue block update once");
+        {
+            let guard = state();
+            let s = guard.as_ref().unwrap();
+            let bvh = s.opts.iter().find(|o| o.def.key == "bvh_quality").unwrap();
+            assert_eq!(bvh.wanted, Some(0));
+            let ssro = s.opts.iter().find(|o| o.def.key == "ssro_sample_count").unwrap();
+            assert_eq!(ssro.wanted, Some(0));
+        }
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("bvh_quality = low"));
+        assert!(disk.contains("draw_scale = 60%"));
+        assert!(disk.contains("ssro_sample_count = 1"));
+        assert!(!disk.contains("desired_fps"));
+
+        press(TOGGLE);
+        *state() = None;
+        QUEUED.store(false, Ordering::Release);
+        let _ = std::fs::remove_file(path);
     }
 }

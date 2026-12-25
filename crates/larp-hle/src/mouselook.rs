@@ -104,6 +104,9 @@ impl AtomicPair {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+static ADS_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static VEHICLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static FP_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RIGHT_STICK_OVERRIDE: AtomicBool = AtomicBool::new(false);
@@ -161,6 +164,7 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         return;
     }
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+    set_mode_scales(aim.ads_scale, aim.vehicle_scale, aim.first_person_scale);
     unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
 }
 
@@ -222,7 +226,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    // Check if GTA VI's own `look_pull` disabled camera look on this block:
+    // Check if the title's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -256,13 +260,23 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     } else {
         0
     };
-    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+    let base_sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
     // SAFETY: these are the two look scales in the live LookInputBlock.
     let zoom = |at: usize| {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
     let (sx, sy) = (zoom(0x30), zoom(0x34));
+    let sens = effective_sensitivity(
+        base_sens,
+        sx,
+        sy,
+        f32::from_bits(ADS_SCALE_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(VEHICLE_SCALE_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(FP_SCALE_BITS.load(Ordering::Relaxed)),
+        crate::vehicle::seat() != crate::vehicle::Seat::None,
+        crate::firstperson::on(),
+    );
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
     let (dx, dy) = take_delta(block as usize, now_ms, scale);
@@ -398,6 +412,57 @@ pub(crate) fn set_sensitivity(rad: f32) -> f32 {
 /// Updates live vertical look inversion (`InvertY`).
 pub(crate) fn set_invert_y(on: bool) {
     INVERT_Y.store(on, Ordering::Relaxed);
+}
+
+/// Updates live per-mode mouse sensitivity multipliers (`AimAdsScale`,
+/// `VehicleSensScale`, `FirstPersonSensScale`), clamped to `0.2..=3.0`.
+pub(crate) fn set_mode_scales(ads: f32, vehicle: f32, first_person: f32) {
+    let clamp = |v: f32| if v.is_finite() { v.clamp(0.2, 3.0) } else { 1.0 };
+    ADS_SCALE_BITS.store(clamp(ads).to_bits(), Ordering::Relaxed);
+    VEHICLE_SCALE_BITS.store(clamp(vehicle).to_bits(), Ordering::Relaxed);
+    FP_SCALE_BITS.store(clamp(first_person).to_bits(), Ordering::Relaxed);
+}
+
+/// Computes effective 1:1 mouse sensitivity for the active camera context.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn effective_sensitivity(
+    base: f32,
+    sx: f32,
+    sy: f32,
+    ads_scale: f32,
+    vehicle_scale: f32,
+    first_person_scale: f32,
+    in_vehicle: bool,
+    first_person: bool,
+) -> f32 {
+    let mut mult = 1.0f32;
+    if sx < 0.95 || sy < 0.95 {
+        mult *= ads_scale;
+    }
+    if in_vehicle {
+        mult *= vehicle_scale;
+    }
+    if first_person {
+        mult *= first_person_scale;
+    }
+    (base * mult).clamp(0.00002, 0.15)
+}
+
+#[cfg(test)]
+mod mode_scale_tests {
+    use super::*;
+
+    #[test]
+    fn effective_sensitivity_applies_ads_vehicle_and_first_person_scales() {
+        let base = 0.0020;
+        // Normal on-foot hipfire -> unchanged
+        assert!((effective_sensitivity(base, 1.0, 1.0, 0.5, 1.5, 1.25, false, false) - base).abs() < 1e-6);
+        // ADS zoom (sx < 0.95) -> 0.5x
+        assert!((effective_sensitivity(base, 0.6, 0.6, 0.5, 1.5, 1.25, false, false) - 0.0010).abs() < 1e-6);
+        // Vehicle + first-person -> 1.5 * 1.25 = 1.875x
+        assert!((effective_sensitivity(base, 1.0, 1.0, 0.5, 1.5, 1.25, true, true) - 0.00375).abs() < 1e-6);
+    }
 }
 
 /// Scales the live 1:1 `AimSensitivity` multiplier by `factor` (clamped to

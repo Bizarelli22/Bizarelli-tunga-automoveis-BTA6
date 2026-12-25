@@ -97,9 +97,10 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Toast = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -108,7 +109,14 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+/// Expiry timestamp (ms since process start) for `Place::Toast`.
+static TOAST_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn toast_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -169,8 +177,32 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
+/// Shows a discreet auto-hiding BTA6 toast pill in the top-right corner for `duration_ms`.
+pub fn toast(tag: &str, message: &str, duration_ms: u64) {
+    let tag_text = format!(" {tag} ");
+    let msg_text = format!(" {message} ");
+    let cols = (tag_text.chars().count() + msg_text.chars().count() + 2).clamp(24, 68) as u16;
+    let panel = Panel {
+        columns: cols,
+        rows: vec![Row {
+            band: Band::Plain,
+            spans: vec![
+                Span { column: 1, text: tag_text.clone(), tone: Tone::Now },
+                Span { column: 1 + tag_text.chars().count() as u16, text: msg_text, tone: Tone::Heading },
+            ],
+        }],
+    };
+    TOAST_UNTIL_MS.store(toast_now_ms().saturating_add(duration_ms.max(400)), Ordering::Release);
+    put(Place::Toast, panel);
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
+    if SLOTS[Place::Toast as usize].shown.load(Ordering::Relaxed)
+        && toast_now_ms() >= TOAST_UNTIL_MS.load(Ordering::Acquire)
+    {
+        take_away(Place::Toast);
+    }
     SHOWN.load(Ordering::Acquire)
 }
 
@@ -216,9 +248,10 @@ impl Look {
 }
 
 /// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
-/// menu, and pipeline compilation banner). Mirrors the VODKA launcher's CSS
-/// design tokens (`launcher/src/theme.css`), defaulting to **Ember** (dark
-/// volcanic charcoal & orange) and overridable via `LARP_OVERLAY_THEME`.
+/// menu, and pipeline compilation banner). Mirrors Biza's Launcher CSS design
+/// tokens (`launcher/src/palette.ts`), defaulting to **Biza's Neon** (midnight
+/// obsidian, Emerald Neon `#10e88a`, and Royal Gold `#f5c542`) and overridable
+/// via `LARP_OVERLAY_THEME`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OverlayPalette {
     bg: [u8; 3],
@@ -252,23 +285,23 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
-    /// BTA6 São Gonçalo Brazilian Neon palette (default — matched to cover art & Biza's Launcher):
-    /// deep midnight obsidian glass, Brazilian solar amber/gold accent, neon cyan hairlines,
-    /// and Rio tropical emerald telemetry indicators.
+    /// BTA6 Biza's Neon palette (default — 1:1 token parity with Biza's Launcher):
+    /// deep midnight obsidian glass, Emerald Neon `#10e88a` accent, Royal Gold
+    /// `#f5c542` warnings, and cool steel borders.
     const BIZA: Self = Self {
-        bg: [0x09, 0x0b, 0x10],
-        bg_elevated: [0x0f, 0x13, 0x1c],
-        surface: [0x15, 0x1b, 0x26],
-        surface_hover: [0x1d, 0x26, 0x36],
-        border: [0x1e, 0x2d, 0x42],
-        border_strong: [0x00, 0xd4, 0xff],
-        fg: [0xf4, 0xf7, 0xfb],
-        fg_muted: [0x9c, 0xae, 0xc4],
-        fg_subtle: [0x61, 0x73, 0x8a],
-        accent: [0xff, 0x8a, 0x1f],
-        ok: [0x00, 0xe5, 0x8b],
-        warn: [0xff, 0xc8, 0x3d],
-        danger: [0xff, 0x3b, 0x6b],
+        bg: [0x07, 0x0a, 0x11],
+        bg_elevated: [0x0c, 0x11, 0x1c],
+        surface: [0x13, 0x1a, 0x29],
+        surface_hover: [0x1b, 0x25, 0x3a],
+        border: [0x20, 0x2b, 0x42],
+        border_strong: [0x33, 0x45, 0x69],
+        fg: [0xf3, 0xf6, 0xfc],
+        fg_muted: [0x9f, 0xb0, 0xcc],
+        fg_subtle: [0x64, 0x74, 0x94],
+        accent: [0x10, 0xe8, 0x8a],
+        ok: [0x10, 0xe8, 0x8a],
+        warn: [0xf5, 0xc5, 0x42],
+        danger: [0xfb, 0x71, 0x85],
     };
 
     const EMBER: Self = Self {
@@ -440,6 +473,10 @@ pub(crate) fn accent_rgb() -> [u8; 3] {
 
 pub(crate) fn ok_rgb() -> [u8; 3] {
     palette().ok
+}
+
+pub(crate) fn danger_rgb() -> [u8; 3] {
+    palette().danger
 }
 
 pub(crate) fn free_rgb() -> [u8; 3] {
@@ -867,7 +904,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1038,7 +1075,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => corner_look(panel, width, height),
+            Place::Corner | Place::Top | Place::Toast => corner_look(panel, width, height),
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
             let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
@@ -1059,6 +1096,7 @@ mod copy {
             Place::Middle => [(width - f.Width) / 2, (height - f.Height) / 2],
             Place::Corner => [inset, inset],
             Place::Top => [(width - f.Width) / 2, inset],
+            Place::Toast => [width.saturating_sub(f.Width + inset), inset],
         };
         Some(PanelCopy { buffer: buffer.clone(), footprint: *footprint, offset, blend: blend.clone() })
     }

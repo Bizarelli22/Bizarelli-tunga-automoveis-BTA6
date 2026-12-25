@@ -75,6 +75,14 @@ fn tune_allocator() {
 #[used]
 static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
+/// Host export for in-process ViceHook plugins (e.g. `BTA6_QoL.asi`) to report
+/// authoritative cellphone task state (`PED::IS_PED_RUNNING_MOBILE_PHONE_TASK`)
+/// so `WASD -> D-Pad` and `M4/M5` activate strictly when the phone is open.
+#[unsafe(no_mangle)]
+pub extern "C" fn bta6_set_phone_active(active: u8) {
+    larp_hle::native_actions::set_bridge_phone_active(active != 0);
+}
+
 #[derive(Parser)]
 #[command(
     name = "bta6",
@@ -266,7 +274,7 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
-            // Mods load before the title is mapped and started, as LarpCity's do.
+            // Mods load before the title is mapped and started, as upstream's do.
             if execute {
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();

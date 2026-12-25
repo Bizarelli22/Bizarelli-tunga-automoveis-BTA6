@@ -102,9 +102,64 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 
 const BUFFER: u32 = 1;
-/// The most upload bytes that wait for a submission; past it an event's
-/// bytes are read and detiled at the drain instead.
+/// Default upper bound of upload bytes waiting for a submission on >16 GiB RAM PCs;
+/// past it an event's bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
+/// Tighter staging bound on <=16 GiB RAM PCs to avoid open-world spawn commit spikes.
+const BOUND_LOW_RAM: u64 = 128 << 20;
+
+fn upload_bound_for(ram_gib: Option<u64>, raw: Option<&str>) -> u64 {
+    if let Some(mb) = raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb.clamp(32, 1024) << 20;
+    }
+    match ram_gib {
+        Some(gb) if gb <= 16 => BOUND_LOW_RAM,
+        _ => BOUND,
+    }
+}
+
+fn upload_bound() -> u64 {
+    static LIM: OnceLock<u64> = OnceLock::new();
+    *LIM.get_or_init(|| {
+        #[repr(C)]
+        struct MemStat {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemStat) -> i32;
+        }
+        let mut mem = MemStat {
+            dw_length: std::mem::size_of::<MemStat>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        // SAFETY: initialized MEMORYSTATUSEX struct of size 64 bytes.
+        let ram_gib = (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ull_total_phys > 0)
+            .then_some(mem.ull_total_phys >> 30);
+        let raw = std::env::var("LARP_TEXEVENT_BOUND_MB").ok();
+        let bound = upload_bound_for(ram_gib, raw.as_deref());
+        tracing::info!(
+            bound_mb = bound >> 20,
+            ram_gib = ?ram_gib,
+            "texture events: upload staging bound (LARP_TEXEVENT_BOUND_MB)"
+        );
+        bound
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
@@ -465,7 +520,7 @@ pub(crate) struct Hosted {
     rest: D3D12_RESOURCE_STATES,
     /// The heap of the layer's pools its texture was placed in
     /// (`crate::texheap::heap_of`), once made; 0: none of them (a heap of
-    /// its own, or not made yet). (LarpCity PR #5691.)
+    /// its own, or not made yet). (Upstream PR #5691.)
     heap: AtomicU64,
     /// The first title level from which every level's bytes were there at
     /// its last read that went into a copy (`NEVER_READ`,
@@ -709,7 +764,7 @@ impl Hosted {
     /// state): the same description and resting state, made already, never
     /// drained. `crate::mips` copies every level into it and shows it in
     /// this one's place.
-    /// (LarpCity PR #5691: heap compaction.)
+    /// (Upstream PR #5691: heap compaction.)
     pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
         let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
         ALIVE[0].fetch_add(1, Relaxed);
@@ -739,14 +794,14 @@ impl Hosted {
     }
 
     /// The heap of the layer's pools its texture lies in; 0: none.
-    /// (LarpCity PR #5691: heap compaction.)
+    /// (Upstream PR #5691: heap compaction.)
     pub(crate) fn heap(&self) -> u64 {
         self.heap.load(Relaxed)
     }
 
     /// Its first drain's copy is behind every list: what is in it now is
     /// on the card for any copy out of it.
-    /// (LarpCity PR #5691: heap compaction.)
+    /// (Upstream PR #5691: heap compaction.)
     pub(crate) fn settled(&self) -> bool {
         self.copied_before_any_reader() && self.queued.load(Relaxed) == 0
     }
@@ -848,7 +903,7 @@ impl Hosted {
         MADE[self.kind].fetch_add(1, Relaxed);
         MADE_BY[by as usize].fetch_add(1, Relaxed);
         // For the heaps' compaction (`crate::mips` `compact`).
-        // (LarpCity PR #5691.)
+        // (Upstream PR #5691.)
         self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
         Some((texture, bytes))
     }
@@ -1295,10 +1350,11 @@ fn read_bytes(late: &Late, by_drain: bool, charge: &mut Option<UploadCharge>) ->
         return Bytes::Dropped;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
+    let bound = upload_bound();
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| (by_drain || q.bytes == 0 || q.bytes.saturating_add(f.total) <= BOUND)
+            |q| (by_drain || q.bytes == 0 || q.bytes.saturating_add(f.total) <= bound)
                 && matches!(*late.state(), Bytes::Reading),
             |q, cut| {
                 if !by_drain {
@@ -1446,9 +1502,11 @@ fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
     if let Some(n) = raw.and_then(|v| v.trim().parse::<usize>().ok()) {
         return n.clamp(1, 8);
     }
-    if logical >= 8 {
+    // Keep 4c/8t and 6-core CPUs at 2 detiling threads so open-world texture bursts
+    // never contend with the render/submit threads; 12t/16t+ stay at 4.
+    if logical >= 12 {
         4
-    } else if logical >= 4 {
+    } else if logical >= 6 {
         2
     } else {
         1
@@ -1484,7 +1542,7 @@ fn init_reader_flags() -> bool {
 fn send_late(late: &Arc<Late>) {
     static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
     let shards = POOL.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = larp_core::logical_cpus();
         let raw = std::env::var("LARP_TEXEVENT_THREADS").ok();
         let count = texevent_threads_for(logical, raw.as_deref());
         let defer_blocked = init_reader_flags();
@@ -3435,7 +3493,7 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
 
 /// Collects every distinct title slot showing a texture at any of `addresses`,
 /// preserving first-seen order without repeating duplicate addresses or slots
-/// (larpcity/larp#5399).
+/// (upstream PR #5399).
 fn collect_slots_showing<T>(
     addresses: &[u64],
     by_address: &BTreeMap<u64, Vec<(u64, T)>>,
@@ -3460,7 +3518,7 @@ fn collect_slots_showing<T>(
 
 /// All distinct title slots whose host slot shows a texture at any of
 /// `addresses` (a mip handle's, `crate::mips`), gathered under one registry
-/// lock (larpcity/larp#5399).
+/// lock (upstream PR #5399).
 pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
     if addresses.is_empty() {
         return Vec::new();
@@ -5813,7 +5871,7 @@ mod slots_showing_batch_tests {
 
         // Duplicate address 0x1000 and shared slot 12 are each emitted once,
         // preserving first-seen order; missing address 0x9999 is ignored.
-        // (larpcity/larp#5399)
+        // (upstream PR #5399)
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
@@ -5873,12 +5931,17 @@ mod arena_tests {
     #[test]
     fn texevent_pool_sizing_and_per_texture_sharding() {
         assert_eq!(super::texevent_threads_for(2, None), 1);
-        assert_eq!(super::texevent_threads_for(4, None), 2);
-        assert_eq!(super::texevent_threads_for(8, None), 4);
+        assert_eq!(super::texevent_threads_for(4, None), 1);
+        assert_eq!(super::texevent_threads_for(6, None), 2);
+        assert_eq!(super::texevent_threads_for(8, None), 2);
+        assert_eq!(super::texevent_threads_for(12, None), 4);
         assert_eq!(super::texevent_threads_for(16, None), 4);
         assert_eq!(super::texevent_threads_for(16, Some("1")), 1);
         assert_eq!(super::texevent_threads_for(16, Some("99")), 8);
         assert_eq!(super::texevent_threads_for(16, Some("0")), 1);
+        assert_eq!(super::upload_bound_for(Some(16), None), 128 << 20);
+        assert_eq!(super::upload_bound_for(Some(32), None), 256 << 20);
+        assert_eq!(super::upload_bound_for(Some(16), Some("192")), 192 << 20);
         let s1 = super::texevent_shard_for(0x1234_5000, 4);
         let s2 = super::texevent_shard_for(0x1234_5000, 4);
         assert_eq!(s1, s2);

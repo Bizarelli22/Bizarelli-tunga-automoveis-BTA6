@@ -1645,6 +1645,57 @@ pub(crate) fn disable_thread_power_throttling() {
     }
 }
 
+/// Process-wide scheduling shield (`LARP_PROCESS_PRIORITY`: default
+/// `above_normal`, accepts `high`, `normal`/`0`/`off`):
+/// 1. Raises the process priority class above background apps (browsers,
+///    WhatsApp/WebView2, Discord, indexers) without starving DWM/audio.
+/// 2. Disables Windows 11 EcoQoS execution-speed throttling AND clears
+///    `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` process-wide so 1 ms
+///    wait/pacing timers stay accurate even under DWM composition.
+pub fn boost_process_scheduling() {
+    use windows::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+    };
+    let raw = std::env::var("LARP_PROCESS_PRIORITY")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase());
+    let (label, class) = match raw.as_deref() {
+        Some("0" | "off" | "false" | "normal") => ("normal", None),
+        Some("high") => ("high", Some(HIGH_PRIORITY_CLASS)),
+        _ => ("above_normal", Some(ABOVE_NORMAL_PRIORITY_CLASS)),
+    };
+    // SAFETY: pseudo-handle for current process; `state` outlives the call.
+    unsafe {
+        let proc = GetCurrentProcess();
+        let prio_ok = match class {
+            Some(c) => SetPriorityClass(proc, c).is_ok(),
+            None => true,
+        };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let throttle_ok = SetProcessInformation(
+            proc,
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+        .is_ok();
+        tracing::info!(
+            priority = label,
+            prio_ok,
+            ecoqos_off = throttle_ok,
+            "scheduler: process scheduling shield applied (LARP_PROCESS_PRIORITY)"
+        );
+    }
+}
+
 /// Per-frame microsecond breakdown slots for hitch diagnostics (`LARP_HITCH_MS`).
 pub(crate) const HITCH_PRESENT: usize = 0;
 pub(crate) const HITCH_DLSSFG: usize = 1;
@@ -1675,6 +1726,48 @@ fn hitch_threshold_us() -> u64 {
             .unwrap_or(65)
             .saturating_mul(1000)
     })
+}
+
+/// Opt-in microsecond profiler for `Host::submit` `prep_ms` sub-stages (`LARP_PREP_PROFILE=1`).
+/// Zero runtime cost when unset (single `OnceLock` bool check).
+const PREP_EARLY_SEND: usize = 0;
+const PREP_ASK_ONCE: usize = 1;
+const PREP_STEPS: usize = 2;
+const PREP_PRELUDES: usize = 3;
+const PREP_FLUSH_SNAP: usize = 4;
+const PREP_MID_SEND: usize = 5;
+const PREP_LATE_SEND: usize = 6;
+const PREP_CARD_BEFORE: usize = 7;
+const PREP_CALLS: usize = 8;
+static PREP_PROF_US: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+#[inline]
+fn prep_profile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PREP_PROFILE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[inline]
+fn early_send_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_EARLY_SEND")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[inline]
+fn prep_prof_mark(prof: bool, prev: &mut std::time::Instant, slot: usize) {
+    if prof {
+        let now = std::time::Instant::now();
+        PREP_PROF_US[slot].fetch_add(now.saturating_duration_since(*prev).as_micros() as u64, Ordering::Relaxed);
+        *prev = now;
+    }
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -1953,7 +2046,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host device: D3D12 device made");
-        // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
+        // Before anything else has a static sampler (upstream/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         Ok(Host {
             device,
@@ -5374,8 +5467,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5516,7 +5609,7 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    let mut plan: FastMap<usize, Planned> = FastMap::default();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -7366,9 +7459,18 @@ impl Host {
                 PreludeWork::Fills(fills) => {
                     // Adjacent fills use separate scratch allocations. Order
                     // their sources once and transition each scratch buffer
-                    // once, after all its copies.
-                    let mut chunks: FastSet<usize> = FastSet::default();
-                    let mut read = Vec::new();
+                    // once, after all its copies. Reuse thread-local buffers to
+                    // avoid ~20 heap alloc/frees per frame on the submit hot path.
+                    thread_local! {
+                        static PRELUDE_CHUNKS: std::cell::RefCell<FastSet<usize>> =
+                            std::cell::RefCell::new(FastSet::default());
+                        static PRELUDE_READ: std::cell::RefCell<Vec<D3D12_RESOURCE_BARRIER>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let mut chunks = PRELUDE_CHUNKS.take();
+                    chunks.reuse();
+                    let mut read = PRELUDE_READ.take();
+                    read.clear();
                     // SAFETY: the title lists keep the source and scratch
                     // buffers alive through the submission.
                     unsafe {
@@ -7395,8 +7497,13 @@ impl Host {
                                 read.push(transition(&chunk, D3D12_RESOURCE_STATE_COPY_DEST, read_state));
                             }
                         }
-                        list.ResourceBarrier(&read);
+                        if !read.is_empty() {
+                            list.ResourceBarrier(&read);
+                        }
                     }
+                    read.clear();
+                    PRELUDE_CHUNKS.set(chunks);
+                    PRELUDE_READ.set(read);
                 }
             }
             if title.is_none() {
@@ -7502,7 +7609,7 @@ impl Host {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
                     // transition back to `COMMON` explicitly so subsequent lists
                     // in the same batch observe the copied bytes (no submit-end decay).
-                    let mut seen = std::collections::HashSet::with_capacity(owned.len());
+                    let mut seen = FastSet::with_capacity_and_hasher(owned.len(), Default::default());
                     let to_common: Vec<D3D12_RESOURCE_BARRIER> = owned
                         .iter()
                         .filter(|send| seen.insert(send.copy.buffer.as_raw() as usize))
@@ -7993,7 +8100,7 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
         }
         // Until this submission has finished (it is counted started).
-        // Each arena buffer once: uploads share them (larpcity/larp#5399).
+        // Each arena buffer once: uploads share them (upstream PR #5399).
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
@@ -8035,7 +8142,7 @@ impl Host {
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
-        // O(1) lookup by Arc pointer address (larpcity #4404) replacing O(N) Arc::ptr_eq scan.
+        // O(1) lookup by Arc pointer address (upstream #4404) replacing O(N) Arc::ptr_eq scan.
         fn find(
             seen: &mut Vec<Seen>,
             seen_idx: &mut FastMap<usize, usize>,
@@ -8292,7 +8399,7 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        // Each arena buffer once: uploads share them (larpcity/larp#5399).
+        // Each arena buffer once: uploads share them (upstream PR #5399).
         retire_unique_upload_buffers(buffers);
         // The GPU detiles' scratch outputs, each arena once: the hold beside
         // each buffer keeps its arena alive until this
@@ -10509,6 +10616,7 @@ impl Host {
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_SPANS: std::cell::RefCell<FastMap<usize, (usize, usize)>> = std::cell::RefCell::new(FastMap::default());
             static SUBMIT_RANGES: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SUBMIT_BATCH: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
@@ -10518,7 +10626,8 @@ impl Host {
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
-        let mut batch = Batch::default();
+        let mut batch = SUBMIT_BATCH.take();
+        batch.reset();
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
@@ -10530,23 +10639,29 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        // Drain the heap while the CPU is still preparing. The late drain
-        // covers writes announced during preparation. It can share the copy
-        // fence with this drain if neither needs an early graphics wait.
-        if crate::heapfeed::queued() {
-            crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.heap_send(this_submission, prelude_sends.as_mut());
+        let prep_prof = prep_profile_on();
+        let mut prof_t = if prep_prof { started } else { started };
+        if prep_prof {
+            PREP_PROF_US[PREP_CALLS].fetch_add(1, Ordering::Relaxed);
         }
-        if !own {
-            // Drain any already-queued piece and owned buffer uploads early and
-            // signal the copy queue immediately so copy DMA overlaps submission prep
-            // (OceanDrive 58d4718b8b).
-            self.pieces_send(this_submission);
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission, prelude_sends.as_mut());
+        // Coalesce heap/pieces/small uploads into the single late drain below by
+        // default: splitting every submission into two D3D12 copy-queue open/close/
+        // execute/signal cycles (`early_send` + `late_send`) costs ~1.2 ms/frame CPU
+        // on CPU-bound workloads while GPU wait is 0.0 ms. Opt-in via `LARP_EARLY_SEND=1`.
+        if early_send_on() {
+            if crate::heapfeed::queued() {
+                crate::submitzones::to(crate::submitzones::Place::SmallSend);
+                self.heap_send(this_submission, prelude_sends.as_mut());
             }
-            self.signal_copies();
+            if !own {
+                self.pieces_send(this_submission);
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission, prelude_sends.as_mut());
+                }
+                self.signal_copies();
+            }
         }
+        prep_prof_mark(prep_prof, &mut prof_t, PREP_EARLY_SEND);
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -10626,6 +10741,7 @@ impl Host {
             }
             SUBMIT_RANGES.set(ranges);
         }
+        prep_prof_mark(prep_prof, &mut prof_t, PREP_ASK_ONCE);
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
@@ -10668,6 +10784,7 @@ impl Host {
                 }
             }
             list.run_deferred(&mut batch);
+            prep_prof_mark(prep_prof, &mut prof_t, PREP_STEPS);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -10730,6 +10847,7 @@ impl Host {
             if write_mark {
                 ends.push(lists.len());
             }
+            prep_prof_mark(prep_prof, &mut prof_t, PREP_PRELUDES);
         }
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
             // This maintenance follows the last fence mark. Copy-backs and
@@ -10746,8 +10864,11 @@ impl Host {
         if !own {
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
+        prep_prof_mark(prep_prof, &mut prof_t, PREP_PRELUDES);
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
+        batch.reset();
+        SUBMIT_BATCH.set(batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -10761,6 +10882,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        prep_prof_mark(prep_prof, &mut prof_t, PREP_FLUSH_SNAP);
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
@@ -10828,6 +10950,7 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
+        prep_prof_mark(prep_prof, &mut prof_t, PREP_MID_SEND);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -10854,8 +10977,9 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
-        // likewise ahead of the lists (larpcity/larp#5693).
+        // likewise ahead of the lists (upstream PR #5693).
         crate::poolheap::send(self);
+        prep_prof_mark(prep_prof, &mut prof_t, PREP_LATE_SEND);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
@@ -10872,6 +10996,7 @@ impl Host {
             self.sends_signal(&mut submitted, late);
             false
         };
+        prep_prof_mark(prep_prof, &mut prof_t, PREP_CARD_BEFORE);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -12723,7 +12848,7 @@ impl HostList {
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` immediately at recording time (used for hair colour LUTs
-    /// `#1881` / `larpcity/larp#3450` so later frames cannot overwrite rows).
+    /// `#1881` / `upstream PR #3450` so later frames cannot overwrite rows).
     pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
         if len == 0 {
             return;
@@ -13388,6 +13513,9 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        // Hoist `PLANNED` emptiness check out of the 14,000-step/frame loop to
+        // eliminate per-step TLS lookup, RefCell borrow and HashMap probe when empty.
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -13421,10 +13549,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -13458,10 +13588,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -13495,39 +13627,41 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.mark_dirty(DIRTY_CARD_CLOSED);
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.mark_dirty(DIRTY_CARD_CLOSED);
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -13619,11 +13753,13 @@ static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::ato
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<Gathered>,
-    /// Where each copy (by address) is in `refreshes`: the list that makes
-    /// the heap's buffers ready adds some 4,100 copies, and searching them
-    /// for every refresh of a submission was tens of millions of
-    /// comparisons a frame.
-    index: std::collections::HashMap<usize, usize>,
+    /// Where each copy (by address) is in `refreshes`: uses `FastMap` (1-cycle
+    /// SplitMix64 hash instead of SipHash) + thread-local reuse across submissions.
+    index: FastMap<usize, usize>,
+    /// 1-entry MRU cache avoiding even the hash lookup for consecutive refreshes
+    /// hitting the same big buffer.
+    last_key: usize,
+    last_idx: usize,
 }
 
 /// What a batch has gathered for one copy.
@@ -13644,13 +13780,26 @@ struct Gathered {
 }
 
 impl Batch {
+    #[inline]
+    fn reset(&mut self) {
+        self.refreshes.clear();
+        self.index.reuse();
+        self.last_key = 0;
+        self.last_idx = 0;
+    }
+
     /// The copy's entry, made if it has none.
+    #[inline]
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.last_key == key && self.last_idx < self.refreshes.len() {
+            return &mut self.refreshes[self.last_idx];
+        }
         let at = match self.index.get(&key) {
             Some(&at) => at,
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let idx = self.refreshes.len();
+                self.index.insert(key, idx);
                 self.refreshes.push(Gathered {
                     shadow: shadow.clone(),
                     from: usize::MAX,
@@ -13661,9 +13810,11 @@ impl Batch {
                     #[cfg(feature = "diagnostics")]
                     exact_members: Vec::new(),
                 });
-                self.refreshes.len() - 1
+                idx
             }
         };
+        self.last_key = key;
+        self.last_idx = at;
         &mut self.refreshes[at]
     }
 
@@ -13703,6 +13854,7 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        self.last_key = 0;
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -13763,6 +13915,7 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
+        self.last_key = 0;
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
@@ -14836,6 +14989,18 @@ impl Meter {
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
+        if prep_profile_on() {
+            let p = PREP_PROF_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64);
+            let calls = p[PREP_CALLS] / frames;
+            let [early, ask, steps, prel, flush, mid, late_s, card_b] =
+                [0, 1, 2, 3, 4, 5, 6, 7].map(|i| p[i] / 1000.0 / frames);
+            let sum = early + ask + steps + prel + flush + mid + late_s + card_b;
+            tracing::info!(
+                "prep profile (LARP_PREP_PROFILE=1) ms/frame: early_send={early:.2} ask_once={ask:.2} \
+                 steps={steps:.2} preludes={prel:.2} flush_snap={flush:.2} mid_send={mid:.2} \
+                 late_send={late_s:.2} card_before={card_b:.2} total={sum:.2} calls/f={calls:.1}"
+            );
+        }
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -15696,7 +15861,7 @@ impl Host {
 
     /// Whether the host adapter is an AMD one (VendorId 0x1002): the alias
     /// pool's tiled copies are measured on other cards so far
-    /// (larpcity/larp#5693).
+    /// (upstream PR #5693).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
@@ -16029,7 +16194,7 @@ impl Host {
     }
 
     /// [`Host::owned_title_buffer`]'s buffer reserved, its memory the tiles
-    /// its caller maps (`crate::poolheap::map`) (larpcity/larp#5693).
+    /// its caller maps (`crate::poolheap::map`) (upstream PR #5693).
     pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = crate::poolheap::buffer_desc(size);
@@ -16094,7 +16259,7 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`] in card memory the CPU maps
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, where the host has it), the buffer
     /// mapped: what the CPU writes there the card reads in place, with no
-    /// copy (`LARP_HEAP_DIRECT=1`, `crate::heapfeed`; LarpCity #5707). `None`
+    /// copy (`LARP_HEAP_DIRECT=1`, `crate::heapfeed`; upstream #5707). `None`
     /// where the host has no such heaps (Windows 11 before 24H2, or no large
     /// BAR), or one could not be made or mapped: the caller then makes the
     /// default one and feeds it through the copy queue.
@@ -16729,7 +16894,9 @@ fn switch_borderless(hwnd: HWND) {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        // Set WS_POPUP when entering borderless so Windows 11 DWM can promote
+        // full-monitor FLIP_DISCARD swapchains cleanly to Independent Flip.
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !frame) | (WS_POPUP.0 as isize));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let Some(fit) = fit_borderless(hwnd) else {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
@@ -16853,6 +17020,19 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
             fit_w,
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED | z_flags,
+        );
+        tracing::info!(
+            mw,
+            mh,
+            sw,
+            sh,
+            fit_w,
+            borderless_h,
+            foreground,
+            letterboxed,
+            topmost,
+            short,
+            "display mode: borderless layout applied"
         );
         if letterboxed {
             // Made inside the Per-Monitor v2 scope above, so it measures
@@ -17665,7 +17845,7 @@ mod borderless_tests {
 }
 
 /// Deduplicates upload buffers by key and sums each unique buffer's width
-/// once (larpcity/larp#5399).
+/// once (upstream PR #5399).
 fn dedup_buffers_by_key<T>(
     buffers: impl IntoIterator<Item = T>,
     mut key_of: impl FnMut(&T) -> usize,
@@ -17688,7 +17868,7 @@ fn dedup_buffers_by_key<T>(
 /// count its `GetDesc().Width` twice for the reaper budget and drop it
 /// twice. The reaper (`renderopt::reap`) measures every resource it takes, so
 /// one retirement each counts each unique buffer's width once. `retire`
-/// itself is unchanged (larpcity/larp#5399).
+/// itself is unchanged (upstream PR #5399).
 fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
     let (unique, _bytes) = dedup_buffers_by_key(
         buffers,

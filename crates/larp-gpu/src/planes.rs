@@ -406,12 +406,35 @@ const MAX_LOADING_SLIDES: usize = 12;
 const MIN_CAPTURE_GAP: Duration = Duration::from_millis(2500);
 const LOW_DRAW_TRIGGER_FRAMES: u32 = 18;
 const WORLD_DRAW_THRESHOLD: u64 = 50;
+const MAX_RT_SETTLE_FRAMES: u32 = 75;
 const SLIDE_HOLD_SECS: f32 = 5.5;
 const SLIDE_FADE_SECS: f32 = 0.85;
 const SLIDE_MAX_ZOOM: f32 = 1.035;
 
 static LOADING_WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
+static IN_LOADING_SCREEN: AtomicBool = AtomicBool::new(false);
 static LOADING_DRAWN_PREV: AtomicU64 = AtomicU64::new(0);
+
+/// True while the title is inside the low-draw save-loading gap before entering
+/// the 3D world (`1` relaxed atomic load). Lets `pipeline::make` safely raise
+/// worker concurrency during loading and drop back to `in_world_worker_cap`
+/// the exact frame the 3D world begins.
+pub(crate) fn in_loading_screen() -> bool {
+    IN_LOADING_SCREEN.load(Ordering::Relaxed)
+}
+
+/// Keeps the loading slide over the brief initial `LARP_RT_HOLD_FRAMES` settling
+/// window (~1–2 s on AMD) so the player never sees initial RT-off lighting blotches.
+/// Opt-out via `LARP_LOADING_SETTLE_RT=0`.
+fn loading_settle_rt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_LOADING_SETTLE_RT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
+    })
+}
 
 /// Anti-black-loading-gap ring deck is ON by default (capturing up to 12 real
 /// artworks and retiring 100% on frame 1 of the 3D world). Opt-out via
@@ -533,6 +556,7 @@ struct LoadingDeck {
     active_since: Option<Instant>,
     shuffle: ShuffleOrder,
     logged_active: bool,
+    rt_settle_frames: u32,
 }
 
 impl LoadingDeck {
@@ -552,6 +576,7 @@ impl LoadingDeck {
             active_since: None,
             shuffle: ShuffleOrder::new(seed),
             logged_active: false,
+            rt_settle_frames: 0,
         }
     }
 
@@ -566,6 +591,7 @@ impl LoadingDeck {
         self.active_since = None;
         self.logged_active = false;
         self.using_custom = false;
+        self.rt_settle_frames = 0;
         n
     }
 
@@ -760,14 +786,72 @@ pub(crate) fn loading_present(
     let frame_draws = drawn_now.saturating_sub(LOADING_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
 
     if frame_draws >= WORLD_DRAW_THRESHOLD {
+        // Drop loading pipeline concurrency immediately so gameplay owns the CPU.
+        if IN_LOADING_SCREEN.swap(false, Ordering::Release) {
+            tracing::info!(
+                frame_draws,
+                "loading boost: 3D world draws started; returning pipeline workers to in-world cap"
+            );
+        }
+
+        // RT-Hold Settling Veil: while AMD's initial LARP_RT_HOLD_FRAMES window is still
+        // holding back ray-traced GI/shadows/reflections (~1–2 s), keep presenting the
+        // loading slide over the settling 3D frames so the player never sees raw RT-off
+        // lighting blotches or texture pop-in at world entry (0 B extra VRAM/RAM).
+        if loading_settle_rt_enabled() && crate::rt::hold_active()
+            && let Some(m) = LOADING_DECK.get()
+        {
+            let mut deck = m.lock().unwrap_or_else(|e| e.into_inner());
+            if !deck.slides.is_empty() && deck.rt_settle_frames < MAX_RT_SETTLE_FRAMES {
+                deck.rt_settle_frames += 1;
+                if deck.rt_settle_frames == 1 {
+                    tracing::info!(
+                        frame_draws,
+                        slides = deck.slides.len(),
+                        "loading shuffle: holding veil over initial RT-hold settling frames (LARP_LOADING_SETTLE_RT)"
+                    );
+                }
+                let n = deck.slides.len();
+                let now = Instant::now();
+                let started = *deck.active_since.get_or_insert(now);
+                let elapsed_s = now.duration_since(started).as_secs_f32();
+                let (step, fade_alpha, zoom_a, zoom_b) = slide_phase(elapsed_s);
+                let (idx_a, idx_b) = deck.shuffle.pair(n, step);
+                let (tex_a, fmt_a) = deck.slides[idx_a].clone();
+                let (tex_b, fmt_b) = deck.slides[idx_b].clone();
+                drop(deck);
+
+                // SAFETY: `list` is open; `back` is live in `*state`; `tex_a`/`tex_b` are in PIXEL_SHADER_RESOURCE.
+                unsafe {
+                    if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                        list.ResourceBarrier(&[crate::host::transition(
+                            back,
+                            *state,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                        *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    }
+                }
+                let target = host.rtv(0, Some(back), None);
+                record_styled(host, list, target, size, format, &tex_a, fmt_a, false, None, 1.0, zoom_a, false);
+                if fade_alpha > 0.002 && idx_b != idx_a {
+                    record_styled(host, list, target, size, format, &tex_b, fmt_b, true, None, fade_alpha, zoom_b, true);
+                }
+                return;
+            }
+        }
+
         LOADING_WORLD_ENTERED.store(true, Ordering::Release);
         if let Some(m) = LOADING_DECK.get() {
-            let released = m.lock().unwrap_or_else(|e| e.into_inner()).release_all();
-            if released > 0 {
+            let mut deck = m.lock().unwrap_or_else(|e| e.into_inner());
+            let settled = deck.rt_settle_frames;
+            let released = deck.release_all();
+            if released > 0 || settled > 0 {
                 tracing::info!(
                     slides_released = released,
+                    rt_settle_frames = settled,
                     frame_draws,
-                    "loading shuffle: 3D world entered; retired all temporary slide textures (0 B in gameplay)"
+                    "loading shuffle: 3D world settled; retired all temporary slide textures (0 B in gameplay)"
                 );
             }
         }
@@ -789,6 +873,7 @@ pub(crate) fn loading_present(
     let now = Instant::now();
     // Phase 1: Passive slide capture during active carousel (skipped when custom BTA6 artworks exist).
     if (4..=40).contains(&frame_draws) {
+        IN_LOADING_SCREEN.store(false, Ordering::Release);
         deck.low_draw_streak = 0;
         deck.active_since = None;
         deck.logged_active = false;
@@ -834,9 +919,18 @@ pub(crate) fn loading_present(
         return;
     }
 
-    // Phase 2: Black loading gap detection (<= 2 draws/frame) -> Fisher-Yates crossfade.
+    // Phase 2: Black loading gap detection (<= 2 draws/frame) -> Fisher-Yates crossfade + loading pipeline boost.
     if frame_draws <= 2 {
         deck.low_draw_streak = deck.low_draw_streak.saturating_add(1);
+        if deck.low_draw_streak >= LOW_DRAW_TRIGGER_FRAMES
+            && !IN_LOADING_SCREEN.swap(true, Ordering::AcqRel)
+        {
+            tracing::info!(
+                low_draw_streak = deck.low_draw_streak,
+                "loading boost: entered save-loading gap; waking pipeline workers"
+            );
+            crate::pipeline::wake_workers();
+        }
         let min_slides = if deck.using_custom { 1 } else { 2 };
         if deck.slides.len() >= min_slides && deck.low_draw_streak >= LOW_DRAW_TRIGGER_FRAMES {
             let n = deck.slides.len();

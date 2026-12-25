@@ -1,5 +1,5 @@
 //! Bounded per-thread lookup for [`super::texture_at`], from vodka v0.8.1
-//! (after LarpCity #1279 via Clancy). Opt in with `LARP_TEXTURE_AT_CACHE=1`.
+//! (after upstream #1279 via Clancy). Opt in with `LARP_TEXTURE_AT_CACHE=1`.
 //!
 //! Weak entries and the raw handoff pin are adapted from tequila 49973e7
 //! (GPL-3.0). A live allocation can already be evicted, so both fast and

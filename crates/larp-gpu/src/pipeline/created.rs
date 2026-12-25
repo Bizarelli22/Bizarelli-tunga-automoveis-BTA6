@@ -351,7 +351,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
 
 /// The stored containers of a file's bytes by their hash as logged, and
 /// the length up to the last whole one. Parallelizes blake3 hashing across
-/// up to 8 threads for large shader stores (`larpcity/larp#4038`).
+/// up to 8 threads for large shader stores (`upstream PR #4038`).
 fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
     if !bytes.starts_with(SHADERS_TAG) {
         return (HashMap::new(), 0);

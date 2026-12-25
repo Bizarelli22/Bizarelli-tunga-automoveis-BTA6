@@ -1861,7 +1861,7 @@ mod host {
                             apply_split_click(&mut state, create_held);
                         }
                         // VODKA: the map's touchpad pan and pinch zoom are not
-                        // ported (VODKA's map hooks differ from LarpCity's
+                        // ported (VODKA's map hooks differ from upstream's
                         // `mapmouse`); on the map the touchpad does nothing.
                         let _ = (out.map_pan, out.map_zoom);
                         if out.clear_pulse {

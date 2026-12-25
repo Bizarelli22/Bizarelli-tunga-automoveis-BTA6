@@ -1138,7 +1138,7 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
-/// The title's fence wait and its default comparison helper (`larpcity/larp#4477`).
+/// The title's fence wait and its default comparison helper (`upstream PR #4477`).
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
     pub wait: Function,
@@ -1228,7 +1228,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub first_person: Option<FirstPerson>,
-    /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
+    /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via upstream/larp #3362):
     /// the jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (~330 deg/s)
     /// times the frame's time. Motion vectors are derived from that clamped
@@ -2159,7 +2159,7 @@ pub struct FirstPerson {
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
-/// `weather.rs`). Ported from sov87/larp-weather-fix & LarpCity PR #3715
+/// `weather.rs`). Ported from sov87/larp-weather-fix & Upstream PR #3715
 /// (maxdoorman, GPL-3.0-or-later).
 #[derive(Debug, Clone, Copy)]
 pub struct Weather {

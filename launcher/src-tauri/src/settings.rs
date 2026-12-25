@@ -10,10 +10,28 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{Page, SETTINGS};
+pub use title::{Page, PresetId, SETTINGS};
 
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImpactInfo {
+    cpu: &'static str,
+    gpu: &'static str,
+    vram: &'static str,
+    ram: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetInfo {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    values: Values,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,22 +43,68 @@ pub struct Definition {
     default_detail: Option<&'static str>,
     advanced: bool,
     launch_only: bool,
+    impact: ImpactInfo,
 }
 
 pub fn definitions() -> Vec<Definition> {
     SETTINGS
         .iter()
         .filter(|def| !def.ini_only())
-        .map(|def| Definition {
-            key: def.key,
-            label: def.label,
-            description: def.about,
-            choices: def.choices.iter().map(|choice| choice.text).collect(),
-            default_detail: def.target.layer_default(),
-            advanced: def.page == Page::Untested,
-            launch_only: def.at_launch(),
+        .map(|def| {
+            let imp = def.impact();
+            Definition {
+                key: def.key,
+                label: def.label,
+                description: def.about,
+                choices: def.choices.iter().map(|choice| choice.text).collect(),
+                default_detail: def.target.layer_default(),
+                advanced: def.page == Page::Untested,
+                launch_only: def.at_launch(),
+                impact: ImpactInfo {
+                    cpu: imp.cpu.as_str(),
+                    gpu: imp.gpu.as_str(),
+                    vram: imp.vram.as_str(),
+                    ram: imp.ram.as_str(),
+                },
+            }
         })
         .collect()
+}
+
+pub fn presets() -> Vec<PresetInfo> {
+    PresetId::ALL
+        .iter()
+        .map(|&p| PresetInfo {
+            id: p.id(),
+            label: p.label(),
+            description: p.description(),
+            values: p
+                .entries()
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        })
+        .collect()
+}
+
+/// Builds the change map for a canonical quality preset (`low`, `medium`,
+/// `high`, `ultra`) or `"default"` (resets every preset-managed key to
+/// `default` while keeping resolution, upscaler, and frame-rate intact).
+pub fn preset_changes(preset_id: &str) -> Result<Values> {
+    if preset_id.trim().eq_ignore_ascii_case(DEFAULT) {
+        return Ok(PresetId::Low
+            .entries()
+            .iter()
+            .map(|&(k, _)| (k.to_owned(), DEFAULT.to_owned()))
+            .collect());
+    }
+    let preset = PresetId::parse(preset_id)
+        .with_context(|| format!("Unknown quality preset `{preset_id}`"))?;
+    Ok(preset
+        .entries()
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+        .collect())
 }
 
 fn entry(line: &str) -> Option<(&str, &str)> {
@@ -264,6 +328,33 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noops_are_excluded_from_launcher_definitions_and_presets_round_trip() {
+        let defs = definitions();
+        for key in ["desired_fps", "graphics_quality_preset", "texture_quality", "sharpen_intensity"] {
+            assert!(defs.iter().all(|d| d.key != key), "NO-OP {key} leaked to launcher");
+        }
+        // Legacy ini with NO-OP entries stays preserved on unrelated edits.
+        let legacy = "[untested]\ndesired_fps = 60\ntexture_quality = high\n";
+        let edited = rewrite(legacy, &Values::from([("motion_blur".into(), "off".into())])).unwrap();
+        assert!(edited.contains("desired_fps = 60"));
+        assert!(edited.contains("texture_quality = high"));
+
+        // Every canonical preset saves and reloads cleanly via settings::save.
+        let temp = tempfile::tempdir().unwrap();
+        let all_presets = presets();
+        assert_eq!(all_presets.len(), 4);
+        for id in ["low", "medium", "high", "ultra"] {
+            let changes = preset_changes(id).unwrap();
+            let saved = save(temp.path(), &changes).unwrap();
+            for (k, v) in &changes {
+                assert_eq!(saved.get(k), Some(v), "preset {id} mismatch on {k}");
+            }
+        }
+        let reset = save(temp.path(), &preset_changes("default").unwrap()).unwrap();
+        assert!(reset.is_empty(), "default preset must clear all preset-managed overrides");
+    }
 
     #[test]
     fn ini_only_warp_is_preserved_but_unavailable_to_the_launcher() {

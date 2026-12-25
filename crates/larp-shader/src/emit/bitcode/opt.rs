@@ -7110,7 +7110,7 @@ impl Module {
     ///
     /// Keeps a `getDimensions` non-uniform handle's index separate from a uniform load handle's
     /// index in [`Self::merge`] so AMD's `amdxc64` does not crash (`+0x861b9f`, read `0x8`,
-    /// LarpCity `#1723`).
+    /// upstream `#1723`).
     fn heap_index_kinds(&self) -> Vec<u8> {
         const UNIFORM_INDEX: u8 = 1;
         const NON_UNIFORM_INDEX: u8 = 2;
@@ -8244,7 +8244,7 @@ impl Module {
     /// Simplifies the CFG in place by folding identical-target conditional
     /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
     /// trampolines into phi-free targets, and coalescing single-predecessor
-    /// unconditional chains (`a: Br(b)` into `a`) (`larpcity/larp#3758`).
+    /// unconditional chains (`a: Br(b)` into `a`) (`upstream PR #3758`).
     fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
@@ -9304,7 +9304,7 @@ impl Module {
     fn local_heap_values(&mut self) {
         // Preserve AMD's uniform vs non-uniform heap index separation (same rule as `merge()`),
         // so `local_heap_values` never reunifies a uniform load clamp with a non-uniform
-        // `getDimensions` index (`amdxc64` crash, LarpCity #1723).
+        // `getDimensions` index (`amdxc64` crash, upstream #1723).
         let mut index_kinds = self.heap_index_kinds();
         let kinds_apart = |kinds: &[u8], i: u32, cand: V| {
             let V::Inst(f) = cand else { return false };
@@ -15946,7 +15946,7 @@ mod pr3145_tests {
             .collect()
     }
 
-    // Adapted from hodenbaer's ped_searches fixture in skuza-oss/vodka#1489
+    // Adapted from hodenbaer's ped_searches fixture in upstream reference#1489
     // (44b30536e3cb58bc90af7e2ae3f7816ff3a7c020). AMD skinning issue:
     // LeagueRaINi (larp-amd#1026) and VGLALALA (vodka#1162).
     const PED_VELOCITY: u64 = 0xdd24_ff46_af3a_e6ee;

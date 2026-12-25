@@ -47,8 +47,79 @@ pub fn glass_scene(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Enables the title's own native FidelityFX `reactive` and
+/// `transparency_and_composition` masks on the verified retail build so
+/// falling rain streaks, screen droplets, particles, glass and water
+/// reflections are tagged directly by RAGE 9 instead of passing null pointers.
+///
+/// The upscaler object's byte at `+0x98` is zero-initialised by its constructor
+/// (`+0x56d9c20`) and never set to `1`; changing the three `cmp byte ptr
+/// [reg+98h], 1` guards to compare against `0` activates creation, fill and
+/// dispatch of both native masks. Safe across FSR, DLSS and XeSS.
+/// Opt-out via `LARP_NATIVE_FSR_MASKS=0`.
+///
+/// Optionally, `LARP_NATIVE_EXPOSURE=1` also flips the auto-exposure store at
+/// `+0x56d9cdc` (default off so DLSS/XeSS keep standard auto-exposure).
+pub fn fsr_native_masks(blake3_hex: &str, base: usize) {
+    if matches!(
+        std::env::var("LARP_NATIVE_FSR_MASKS").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+    ) {
+        return;
+    }
+    if larp_game::hooks::hooks(blake3_hex).is_none() {
+        return;
+    }
+    // 3 sites: make masks, fill masks, pass masks (`cmp byte ptr [rsi|rdi+98h], 1 -> 0`).
+    const SITES: [(usize, &str, [u8; 7]); 3] = [
+        (0x28f_094e, "make masks", [0x80, 0xbe, 0x98, 0x00, 0x00, 0x00, 0x01]),
+        (0x28e_f77f, "fill masks", [0x80, 0xbf, 0x98, 0x00, 0x00, 0x00, 0x01]),
+        (0x28f_003c, "pass masks", [0x80, 0xbf, 0x98, 0x00, 0x00, 0x00, 0x01]),
+    ];
+    // Pre-verify all 3 sites before mutating any byte (all-or-nothing atomicity).
+    for &(rva, what, expect) in &SITES {
+        // SAFETY: verified retail image mapped at `base`, no title threads running yet.
+        let actual = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expect.len()) };
+        if actual != expect {
+            tracing::warn!(
+                rva = format_args!("{rva:#x}"),
+                what,
+                "hook: fsr_native_masks pre-check mismatch; skipping all 3 sites cleanly"
+            );
+            return;
+        }
+    }
+    for &(rva, what, expect) in &SITES {
+        let mut patched = expect;
+        patched[6] = 0x00;
+        // SAFETY: pre-checked above on mapped image before any title thread starts.
+        if let Err(error) = unsafe { larp_loader::patch(base + rva, &expect, &patched) } {
+            tracing::warn!(%error, rva = format_args!("{rva:#x}"), what, "hook: fsr_native_masks site patch failed");
+            return;
+        }
+    }
+    tracing::info!(
+        "hook: fsr_native_masks installed (title+0x28f094e, +0x28ef77f, +0x28f003c — native reactive + transparency masks enabled; LARP_NATIVE_FSR_MASKS=0 disables)"
+    );
+
+    if matches!(
+        std::env::var("LARP_NATIVE_EXPOSURE").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES")
+    ) {
+        const EXP_RVA: usize = 0x56d_9cdc;
+        const EXP_EXPECT: [u8; 10] = [0xc7, 0x05, 0x66, 0xf2, 0x4b, 0x02, 0x00, 0x01, 0x01, 0x01];
+        let mut exp_patch = EXP_EXPECT;
+        exp_patch[8] = 0x00;
+        // SAFETY: verified retail image mapped at `base`, no title threads running yet.
+        match unsafe { larp_loader::patch(base + EXP_RVA, &EXP_EXPECT, &exp_patch) } {
+            Ok(()) => tracing::info!("hook: fsr_native_exposure installed at title+0x56d9cdc (native 1x1 exposure texture enabled)"),
+            Err(error) => tracing::warn!(%error, "hook: fsr_native_exposure patch at title+0x56d9cdc skipped"),
+        }
+    }
+}
+
 /// Installs the native WaitOnAddress fence wait on the supported retail build
-/// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
+/// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`upstream PR #4477`).
 pub fn fence_wait(blake3_hex: &str, base: usize) {
     if !opt_fence_wait_enabled() {
         return;
@@ -81,7 +152,7 @@ struct FenceDesc {
     compare: usize,
 }
 
-/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (LarpCity #5602).
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (upstream #5602).
 /// `fence::set()` wakes waiters immediately via `WakeByAddressAll`, so 25 ms
 /// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
 const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
@@ -2572,7 +2643,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
-/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via upstream/larp #3362):
 /// removes the title's limit on the camera's turn between two frames, which
 /// made the motion vectors of fast turns far too short (`LARP_TURN_LIMIT=1`
 /// leaves the clamp in place). Call before the title runs.
@@ -3060,7 +3131,7 @@ fn install_population_group(
 }
 
 /// Detours the title's population density getters in the image at `base` so
-/// the crowd and traffic density sliders adjust ambient spawns live (larpcity #2563).
+/// the crowd and traffic density sliders adjust ambient spawns live (upstream #2563).
 pub fn population(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
         tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");

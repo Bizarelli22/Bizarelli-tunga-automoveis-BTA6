@@ -167,6 +167,8 @@ fn warn_once(warning: Warning) {
 struct Drawn {
     original: Box<[u8]>,
     style: Style,
+    /// Bindings revision when drawn (0 for style-independent looks like PlayStation).
+    revision: u64,
     redrawn: &'static [u8],
 }
 
@@ -177,6 +179,8 @@ struct Stored {
     tag: String,
     address: usize,
     len: usize,
+    original: Box<[u8]>,
+    revision: u64,
     served: Vec<(Option<Style>, &'static [u8])>,
 }
 
@@ -185,6 +189,7 @@ struct Stored {
 struct Combined {
     original: Box<[u8]>,
     base: Option<Style>,
+    revision: u64,
     movie: &'static [u8],
 }
 
@@ -398,12 +403,16 @@ struct NotIconMovie;
 fn redrawn(
     original: &[u8],
     style: Style,
+    revision: u64,
     fonts: &OnceCell<Fonts>,
 ) -> Result<Option<&'static [u8]>, NotIconMovie> {
+    let want_rev = if style == Style::KeyCaps { revision } else { 0 };
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.style == style && *drawn.original == *original)
+            .find(|drawn| {
+                drawn.style == style && drawn.revision == want_rev && *drawn.original == *original
+            })
             .map(|drawn| drawn.redrawn)
     };
     let refused_before = |kept: &Kept| {
@@ -419,7 +428,12 @@ fn redrawn(
         if refused_before(&kept) {
             return Ok(None);
         }
-        if kept.drawn.len() >= MOST_DRAWN {
+        let has_older_rev = style == Style::KeyCaps
+            && kept
+                .drawn
+                .iter()
+                .any(|d| d.style == style && *d.original == *original);
+        if !has_older_rev && kept.drawn.len() >= MOST_DRAWN {
             drop(kept);
             warn_once(Warning::TooManyMovies);
             return Ok(None);
@@ -434,15 +448,21 @@ fn redrawn(
                 return Ok(Some(redrawn));
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
+            if style == Style::KeyCaps {
+                kept.drawn
+                    .retain(|d| !(d.style == style && *d.original == *original));
+            }
             kept.drawn.push(Drawn {
                 original: original.into(),
                 style,
+                revision: want_rev,
                 redrawn,
             });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
                     bytes = redrawn.len(),
+                    revision = want_rev,
                     "prompts: key caps drawn into the icon movie"
                 ),
                 Style::PlayStation => tracing::info!(
@@ -472,13 +492,16 @@ fn redrawn(
 fn combined(
     original: &[u8],
     base: Option<Style>,
+    revision: u64,
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
 ) -> &'static [u8] {
     let made_before = |kept: &Kept| {
         kept.combined
             .iter()
-            .find(|made| made.base == base && *made.original == *original)
+            .find(|made| {
+                made.base == base && made.revision == revision && *made.original == *original
+            })
             .map(|made| made.movie)
     };
     {
@@ -486,7 +509,11 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        let has_older_rev = kept
+            .combined
+            .iter()
+            .any(|made| made.base == base && *made.original == *original);
+        if !has_older_rev && kept.combined.len() >= MOST_DRAWN * 3 {
             return base_movie;
         }
     }
@@ -502,18 +529,45 @@ fn combined(
         return movie;
     }
     let movie: &'static [u8] = Box::leak(movie.into_boxed_slice());
+    kept.combined
+        .retain(|made| !(made.base == base && *made.original == *original));
     kept.combined.push(Combined {
         original: original.into(),
         base,
+        revision,
         movie,
     });
     drop(kept);
     note_exported(&exported);
     tracing::info!(
         bytes = movie.len(),
+        revision,
         "prompts: the icon movie carries every look, for the prompts to follow the last device used"
     );
     movie
+}
+
+fn build_served(original: &[u8], revision: u64) -> Vec<(Option<Style>, &'static [u8])> {
+    let fonts = OnceCell::new();
+    let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
+    let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
+    for &style in styles() {
+        match self::redrawn(original, style, revision, &fonts) {
+            Ok(Some(copy)) => redrawn.push((style, copy)),
+            Ok(None) => {}
+            // No other style makes it the icon movie.
+            Err(NotIconMovie) => break,
+        }
+    }
+    if !redrawn.is_empty() {
+        let own: &'static [u8] = own_movie(original);
+        let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
+        looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
+        for &(base, base_movie) in &looks {
+            served.push((base, combined(original, base, revision, base_movie, &looks)));
+        }
+    }
+    served
 }
 
 /// Keeps the copies served of the movie at `memory` when it is the icon
@@ -526,27 +580,10 @@ fn combined(
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
     let original = unsafe { copy_of(memory) };
-    let fonts = OnceCell::new();
-    let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
-    if let Some(original) = &original {
-        let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
-        for &style in styles() {
-            match self::redrawn(original, style, &fonts) {
-                Ok(Some(copy)) => redrawn.push((style, copy)),
-                Ok(None) => {}
-                // No other style makes it the icon movie.
-                Err(NotIconMovie) => break,
-            }
-        }
-        if !redrawn.is_empty() {
-            let own: &'static [u8] = own_movie(original);
-            let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
-            looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
-            for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks)));
-            }
-        }
-    }
+    let revision = super::bindings_generation();
+    let served = original
+        .as_deref()
+        .map_or_else(Vec::new, |bytes| build_served(bytes, revision));
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     if served.is_empty() {
@@ -555,12 +592,16 @@ unsafe fn keep(memory: &InMemory) {
     if kept.stored.len() >= MOST_STORED {
         kept.stored.remove(0);
     }
-    kept.stored.push(Stored {
-        tag: memory.tag.to_owned(),
-        address: memory.address,
-        len: memory.len,
-        served,
-    });
+    if let Some(original) = original {
+        kept.stored.push(Stored {
+            tag: memory.tag.to_owned(),
+            address: memory.address,
+            len: memory.len,
+            original,
+            revision,
+            served,
+        });
+    }
 }
 
 /// The title's own icon movie, kept for as long as it runs: once for each
@@ -578,16 +619,35 @@ fn own_movie(original: &[u8]) -> &'static [u8] {
     movie
 }
 
-/// The copies served of the movie the store keeps at `memory`, one per look
-/// of its own icon classes.
+/// The copies served of the movie the store keeps at `memory`, refreshing
+/// KeyCaps live when `bindings_generation()` advanced since it was drawn.
 fn served(memory: &InMemory) -> Option<Vec<(Option<Style>, &'static [u8])>> {
-    kept()
-        .stored
-        .iter()
-        .find(|stored| {
-            stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
-        })
-        .map(|stored| stored.served.clone())
+    let cur_rev = super::bindings_generation();
+    let stale_original: Option<Box<[u8]>> = {
+        let kept = kept();
+        let entry = kept.stored.iter().find(|stored| {
+            stored.tag == memory.tag
+                && stored.address == memory.address
+                && stored.len == memory.len
+        })?;
+        if entry.revision == cur_rev {
+            return Some(entry.served.clone());
+        }
+        Some(entry.original.clone())
+    };
+    let original = stale_original?;
+    let refreshed = build_served(&original, cur_rev);
+    if refreshed.is_empty() {
+        return None;
+    }
+    let mut kept = kept();
+    if let Some(entry) = kept.stored.iter_mut().find(|stored| {
+        stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
+    }) {
+        entry.revision = cur_rev;
+        entry.served = refreshed.clone();
+    }
+    Some(refreshed)
 }
 
 /// Answers a movie that loads the icon movie by name with our copy whose

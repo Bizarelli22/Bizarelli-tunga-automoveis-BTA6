@@ -63,6 +63,8 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  autoOptimizeOnPlay: boolean
+  closeOnPlay: string[]
 }
 
 export interface Theme {
@@ -77,6 +79,22 @@ export interface Config {
   language: Language
 }
 
+export type ImpactLevel = 'none' | 'low' | 'medium' | 'high' | 'very_high'
+
+export interface SettingImpact {
+  cpu: ImpactLevel
+  gpu: ImpactLevel
+  vram: ImpactLevel
+  ram: ImpactLevel
+}
+
+export interface QualityPreset {
+  id: 'low' | 'medium' | 'high' | 'ultra'
+  label: string
+  description: string
+  values: Values
+}
+
 export interface Definition {
   key: string
   label: string
@@ -85,6 +103,7 @@ export interface Definition {
   defaultDetail: string | null
   advanced: boolean
   launchOnly: boolean
+  impact: SettingImpact
 }
 
 export interface Bootstrap {
@@ -94,6 +113,7 @@ export interface Bootstrap {
   configPath: string
   defaultLaunch: LaunchOptions
   definitions: Definition[]
+  presets: QualityPreset[]
   notice: string | null
 }
 
@@ -192,6 +212,38 @@ export interface ModEntry {
   builtin: boolean
 }
 
+export type QolDriveStyle = 'normal' | 'fast' | 'cautious'
+export type QolTriggerMode = 'tap' | 'hold' | 'double_tap'
+
+export interface QolConfig {
+  installed: boolean
+  enabled: boolean
+  showNotifications: boolean
+  holdThresholdMs: number
+  doubleTapMs: number
+  phoneAutoPilot: boolean
+  autoPilotStyle: QolDriveStyle
+  autoPilotSpeedKmh: number
+  autoPilotWanderFallback: boolean
+  autoPilotKey: string
+  autoPilotTrigger: QolTriggerMode
+  cruiseControl: boolean
+  cruiseKey: string
+  doorLockEnabled: boolean
+  doorLockKey: string
+  windowsEnabled: boolean
+  windowsKey: string
+  keepEngineOnExit: boolean
+  exitVehicleKey: string
+  indicatorsEnabled: boolean
+  indicatorLeftKey: string
+  indicatorRightKey: string
+  hazardKey: string
+  walkToggleEnabled: boolean
+  walkKey: string
+  protectVehicle: boolean
+}
+
 export interface PathCheckState {
   state: 'ok' | 'missing' | 'optional' | 'error'
   detail: string
@@ -210,12 +262,26 @@ export interface LiveTelemetry {
   frameMs: number | null
 }
 
+export type HoldToggleMode = 'hold' | 'toggle'
+export type VehicleShiftConfirmMode = 'auto' | 'on' | 'off'
+export type MenuSideButtonsMode = 'confirm' | 'tabs' | 'bindings'
+
 export interface Bindings {
   sensitivity: number
   nativeAim: boolean
   aimSensitivity: number
+  aimAdsScale: number
+  vehicleSensScale: number
+  firstPersonSensScale: number
+  aimMode: HoldToggleMode
+  crouchMode: HoldToggleMode
   invertY: boolean
   menuMouse: boolean
+  wasdMenuNav: boolean
+  vehicleShiftConfirm: VehicleShiftConfirmMode
+  menuSideButtons: MenuSideButtonsMode
+  showAltPrompt: boolean
+  holdThresholdMs: number
   prompts: PromptStyle
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
@@ -246,4 +312,46 @@ export interface SaveSource {
   label: string
   slots: number
   newest: number
+  alreadyActive: boolean
+}
+
+export interface OptimizeCandidate {
+  image: string
+  name: string
+  category: string
+  reason: string
+  processCount: number
+  memoryMb: number
+  defaultSelected: boolean
+  defaultMode: 'ecoqos' | 'close'
+}
+
+export interface OptimizePlan {
+  freeRamMb: number
+  totalRamMb: number
+  vramDedicatedMb: number
+  vramBudgetMb: number
+  vramPressure: boolean
+  standbyRecommended: boolean
+  throttledCount: number
+  candidates: OptimizeCandidate[]
+}
+
+export interface OptimizeAction {
+  image: string
+  mode: 'ecoqos' | 'close'
+}
+
+export interface OptimizeOutcome {
+  throttledPids: number
+  closedWindows: number
+  skippedProtected: number
+  summary: string
+}
+
+export interface PrefetchReport {
+  filesTouched: number
+  bytesWarmed: number
+  elapsedMs: number
+  skippedReason: string | null
 }

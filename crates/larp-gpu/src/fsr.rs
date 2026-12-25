@@ -116,10 +116,10 @@ fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context) {
     );
     const SPECS: &[(&str, u64, f32, f32, Option<f32>)] = &[
         ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0, Some(0.50)),
-        ("LARP_FSR_REACTIVE_SCALE", KEY_REACTIVENESS_SCALE, 0.0, 4.0, Some(0.90)),
+        ("LARP_FSR_REACTIVE_SCALE", KEY_REACTIVENESS_SCALE, 0.0, 4.0, Some(1.00)),
         ("LARP_FSR_SHADING_CHANGE_SCALE", KEY_SHADING_CHANGE_SCALE, 0.0, 4.0, None),
         ("LARP_FSR_ACCUMULATION_PER_FRAME", KEY_ACCUMULATION_ADDED_PER_FRAME, 0.05, 1.0, None),
-        ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0, Some(-0.10)),
+        ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0, Some(-0.04)),
     ];
     for &(env_name, key, min_v, max_v, default_val) in SPECS {
         let (mut val, source) = match std::env::var(env_name) {
@@ -204,6 +204,11 @@ static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
     running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+}
+
+/// Zero-cost cached version of the active FSR context (never probes FFX DLLs).
+pub(crate) fn running_version() -> Option<String> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -404,8 +409,15 @@ fn once_failed(what: &str, result: u32) {
 }
 
 /// Minimum wall-clock gap between consecutive 3D FSR dispatches that indicates
-/// a pause-menu / alt-tab / loading transition.
-const PAUSE_RESET_GAP_MS: u64 = 250;
+/// a genuine Alt+Tab / minimize / loading stall (Wave 9A: raised from 250 ms to
+/// 2000 ms so 250-800 ms DWM/Present/streaming hitches during active gameplay
+/// do not falsely trigger static BLAS rehydration; actual Pause/Map menus are
+/// still caught immediately at ~16 ms frame intervals by `check_draw_menu_exit`).
+/// Overridable via `LARP_FSR_PAUSE_GAP_MS` (clamped `250..=30000`).
+const PAUSE_RESET_GAP_MS_DEFAULT: u64 = 2_000;
+/// Minimum cooldown between consecutive `wall_gap` resets (prevents repeated
+/// BLAS rehydration cascades on consecutive stalls, e.g. epoch 17/18/19).
+const PAUSE_WALL_GAP_COOLDOWN_MS: u64 = 5_000;
 /// In-game pause/map menus keep dispatching FSR at 60 FPS (~80-300 draws/frame),
 /// so wall-clock gap stays ~16 ms. Detect menu exit by a sustained low-draw streak
 /// returning to full 3D world draw density.
@@ -413,10 +425,22 @@ const PAUSE_LOW_DRAWS: u64 = 350;
 const PAUSE_WORLD_DRAWS: u64 = 800;
 const PAUSE_LOW_STREAK_MIN: u32 = 10;
 static LAST_DISPATCH_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WALL_GAP_RESET_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DISPATCH_DRAWN: AtomicU64 = AtomicU64::new(0);
 static LOW_DRAW_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static PAUSE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static PAUSE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+fn pause_reset_gap_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_FSR_PAUSE_GAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(250, 30_000))
+            .unwrap_or(PAUSE_RESET_GAP_MS_DEFAULT)
+    })
+}
 
 /// Opt-out toggle (`LARP_FSR_PAUSE_RESET`, default ON) for bumping the static
 /// BLAS dedup epoch (`PAUSE_EPOCH`) after a pause/unpause transition so mirrors,
@@ -435,8 +459,10 @@ pub(crate) fn pause_epoch() -> u64 {
     PAUSE_EPOCH.load(Relaxed)
 }
 
-fn should_force_pause_reset(prev_ms: u64, now_ms: u64) -> bool {
-    prev_ms != 0 && now_ms.saturating_sub(prev_ms) >= PAUSE_RESET_GAP_MS
+fn should_force_pause_reset(prev_ms: u64, now_ms: u64, last_wall_reset_ms: u64, gap_threshold_ms: u64) -> bool {
+    prev_ms != 0
+        && now_ms.saturating_sub(prev_ms) >= gap_threshold_ms
+        && (last_wall_reset_ms == 0 || now_ms.saturating_sub(last_wall_reset_ms) >= PAUSE_WALL_GAP_COOLDOWN_MS)
 }
 
 /// Tracks low-draw pause-menu frames and returns `true` on the first full-world
@@ -503,12 +529,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let prev_ms = LAST_DISPATCH_MS.swap(now_ms, Relaxed);
             let drawn_now = crate::draw::drawn();
             let prev_drawn = LAST_DISPATCH_DRAWN.swap(drawn_now, Relaxed);
-            let gap_reset = should_force_pause_reset(prev_ms, now_ms);
+            let last_wall_reset = LAST_WALL_GAP_RESET_MS.load(Relaxed);
+            let gap_reset = should_force_pause_reset(prev_ms, now_ms, last_wall_reset, pause_reset_gap_ms());
             let mut streak = LOW_DRAW_STREAK.load(Relaxed);
             let draw_reset = check_draw_menu_exit(prev_drawn, drawn_now, &mut streak);
             LOW_DRAW_STREAK.store(streak, Relaxed);
             let forced_pause_reset = pause_reset_enabled() && (gap_reset || draw_reset);
             if forced_pause_reset {
+                if gap_reset && !draw_reset {
+                    LAST_WALL_GAP_RESET_MS.store(now_ms, Relaxed);
+                }
                 let epoch = PAUSE_EPOCH.fetch_add(1, Relaxed) + 1;
                 PAUSE_RESETS.fetch_add(1, Relaxed);
                 // Keep `effective_reset` aligned with `title.reset`: forcing FSR 3.1
@@ -527,6 +557,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             d.reset = u8::from(effective_reset);
+            // When the title supplies its own 1x1 exposure texture (`host[3].is_some()`),
+            // its exposure writer subtracts 10 EV (`2^10 = 1024`), while FidelityFX aims
+            // `(colour / pre_exposure) * exposure` at `1 / 9.6`. Scale `pre_exposure` by
+            // `9.6 / 1024.0` so FSR keeps exact scene brightness.
+            if host[3].is_some() {
+                const TITLE_EXPOSURE_PRE_SCALE: f32 = 9.6 / 1024.0;
+                let base = if d.pre_exposure.is_finite() && d.pre_exposure > 0.0 {
+                    d.pre_exposure
+                } else {
+                    1.0
+                };
+                d.pre_exposure = base * TITLE_EXPOSURE_PRE_SCALE;
+            }
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
@@ -559,8 +602,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             static LOGGED_INPUTS: AtomicBool = AtomicBool::new(false);
+            static FIRST_HAD_MASKS: AtomicBool = AtomicBool::new(false);
             static LOGGED_LATE_MASKS: AtomicBool = AtomicBool::new(false);
             if !LOGGED_INPUTS.swap(true, Relaxed) {
+                if !named[4].is_null() && !named[5].is_null() {
+                    FIRST_HAD_MASKS.store(true, Relaxed);
+                }
                 tracing::info!(
                     render = format_args!("{}x{}", d.render[0], d.render[1]),
                     upscale = format_args!("{}x{}", d.upscale[0], d.upscale[1]),
@@ -575,7 +622,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     sharpness,
                     "FSR: first dispatch telemetry snapshot"
                 );
-            } else if (!named[4].is_null() || !named[5].is_null()) && !LOGGED_LATE_MASKS.swap(true, Relaxed) {
+            } else if !FIRST_HAD_MASKS.load(Relaxed)
+                && (!named[4].is_null() || !named[5].is_null())
+                && !LOGGED_LATE_MASKS.swap(true, Relaxed)
+            {
                 tracing::info!(
                     has_reactive = host[4].is_some(),
                     has_transparency = host[5].is_some(),
@@ -683,12 +733,18 @@ mod tests {
 
     #[test]
     fn pause_reset_triggers_only_after_gap_and_not_first_frame() {
-        assert!(!should_force_pause_reset(0, 10_000));
-        assert!(!should_force_pause_reset(1_000, 1_033));
-        assert!(!should_force_pause_reset(1_000, 1_000 + PAUSE_RESET_GAP_MS - 1));
-        assert!(should_force_pause_reset(1_000, 1_000 + PAUSE_RESET_GAP_MS));
-        assert!(should_force_pause_reset(1_000, 15_000));
-        assert!(!should_force_pause_reset(5_000, 4_999));
+        let th = PAUSE_RESET_GAP_MS_DEFAULT;
+        assert!(!should_force_pause_reset(0, 10_000, 0, th));
+        assert!(!should_force_pause_reset(1_000, 1_033, 0, th));
+        // 350-600 ms Present/DWM hitches during active gameplay must NOT trigger BLAS rehydration.
+        assert!(!should_force_pause_reset(1_000, 1_360, 0, th));
+        assert!(!should_force_pause_reset(1_000, 1_600, 0, th));
+        assert!(!should_force_pause_reset(1_000, 1_000 + th - 1, 0, th));
+        // Genuine >= 2000 ms Alt+Tab/loading gap triggers once, then respects 5000 ms cooldown.
+        assert!(should_force_pause_reset(1_000, 1_000 + th, 0, th));
+        assert!(!should_force_pause_reset(4_000, 4_000 + th, 1_000 + th, th));
+        assert!(should_force_pause_reset(10_000, 10_000 + th, 1_000 + th, th));
+        assert!(!should_force_pause_reset(5_000, 4_999, 0, th));
     }
 
     #[test]

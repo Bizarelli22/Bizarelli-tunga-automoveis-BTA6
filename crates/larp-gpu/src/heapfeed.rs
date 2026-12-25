@@ -1147,7 +1147,7 @@ fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge
 }
 
 // ---------------------------------------------------------------------------
-// Shards (larpcity/larp#3859). Each title thread announces through one shard
+// Shards (upstream PR #3859). Each title thread announces through one shard
 // of its own choosing (round robin at its first announcement): a lock, upload
 // memory and a queue of its own, so title job threads announcing thousands of
 // ranges a frame do not all contend on one global lock, and copies happen

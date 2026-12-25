@@ -12,7 +12,8 @@
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -186,6 +187,8 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x04 => "MMB",
         0x05 => "M4",
         0x06 => "M5",
+        0x0E => "Wh\u{2191}",
+        0x0F => "Wh\u{2193}",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
@@ -205,6 +208,16 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_DOWN => "\u{2193}",
         0x2D => "Ins",
         0x2E => "Del",
+        0x60 => "N0",
+        0x61 => "N1",
+        0x62 => "N2",
+        0x63 => "N3",
+        0x64 => "N4",
+        0x65 => "N5",
+        0x66 => "N6",
+        0x67 => "N7",
+        0x68 => "N8",
+        0x69 => "N9",
         0x70 => "F1",
         0x71 => "F2",
         0x72 => "F3",
@@ -217,6 +230,17 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "~",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -242,33 +266,86 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+/// The keys MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
+/// updated live whenever bindings change in `F10 -> Controls`.
+static BOUND_KEYS: RwLock<Option<Vec<(PadControl, Vec<u8>)>>> = RwLock::new(None);
+/// When true, single-control icons with both a primary and an alternate key
+/// render both keys stacked inside the key cap (e.g., `Shift` / `↵`, `Q` / `M5`).
+static SHOW_ALT_KEY: AtomicBool = AtomicBool::new(false);
+/// Monotonic generation bumped on every live binding or alt-display change so
+/// [`hook`] redraws cached KeyCaps movies cleanly on the next UI load.
+static BOUND_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// instead of the stand-in pad's. Updates live and returns `true`.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    update_bound_keys(keys, SHOW_ALT_KEY.load(Ordering::Relaxed));
+    true
+}
+
+/// Live-updates the bound keys and whether single-control prompts display the
+/// alternate key on a second line.
+pub fn update_bound_keys(keys: Vec<(PadControl, Vec<u8>)>, show_alt: bool) {
+    SHOW_ALT_KEY.store(show_alt, Ordering::Relaxed);
+    let mut guard = BOUND_KEYS.write().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(keys);
+    drop(guard);
+    BOUND_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Current monotonic revision of bound key-cap labels.
+pub fn bindings_generation() -> u64 {
+    BOUND_GEN.load(Ordering::Acquire)
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let guard = BOUND_KEYS.read().unwrap_or_else(|e| e.into_inner());
+    labels_for_mode(
+        guard.as_deref(),
+        controls,
+        SHOW_ALT_KEY.load(Ordering::Relaxed),
+    )
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
-/// the first of its keys that has a label; without, the stand-in pad's key.
-/// When KBM bindings are active and the right stick axes have no keyboard key
-/// (the mouse drives the right stick), right-stick prompts show `Mouse` / `M↑`
-/// instead of the controller `(R)` stick icon.
+/// the first of its keys that has a label (plus its alternate key when
+/// `show_alt` is true for single-control icons); without, the stand-in pad's key.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
+    labels_for_mode(bound, controls, false)
+}
+
+fn labels_for_mode(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+    show_alt: bool,
+) -> Option<Vec<&'static str>> {
     if let Some(bound) = bound {
+        if show_alt && controls.len() == 1 {
+            let control = controls[0];
+            let mut found: Vec<&'static str> = Vec::with_capacity(2);
+            for &key in bound
+                .iter()
+                .filter(|(bound_to, _)| *bound_to == control)
+                .flat_map(|(_, keys)| keys)
+            {
+                if let Some(lbl) = key_label(key)
+                    && !found.contains(&lbl)
+                {
+                    found.push(lbl);
+                    if found.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            if !found.is_empty() {
+                return Some(found);
+            }
+            return right_stick_mouse_labels(controls);
+        }
         let direct: Option<Vec<&'static str>> = controls
             .iter()
             .map(|&control| {
@@ -339,10 +416,22 @@ fn cap() -> Contour {
 }
 
 /// The labels of `keys` placed in the cell, from `glyphs`: in one row, or
-/// in two rows of two keys for four. `None` when a character has no glyph.
+/// in two rows (four keys as 2×2, or two stacked primary/alternate keys when
+/// `stacked` is true). `None` when a character has no glyph.
+#[cfg(test)]
 fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
+    label_with_stack(keys, glyphs, false)
+}
+
+fn label_with_stack(
+    keys: &[&str],
+    glyphs: &HashMap<char, Glyph>,
+    stacked: bool,
+) -> Option<Vec<Contour>> {
     let rows: Vec<String> = if keys.len() == 4 {
         keys.chunks(2).map(<[&str]>::concat).collect()
+    } else if stacked && keys.len() == 2 {
+        keys.iter().map(|s| (*s).to_owned()).collect()
     } else {
         vec![keys.concat()]
     };
@@ -568,10 +657,16 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(ctrl_list) = controls(*number) else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
+        let Some(keys) = input_labels(ctrl_list) else {
+            continue;
+        };
+        let stacked = ctrl_list.len() == 1 && keys.len() == 2;
+        let Some(label) = label_with_stack(&keys, &glyphs, stacked)
+            .or_else(|| stacked.then(|| label_with_stack(&keys[..1], &glyphs, false)).flatten())
+            .and_then(|label| gfx::shape(*front, BLACK, &label))
         else {
             continue;
         };
@@ -1342,14 +1437,23 @@ mod tests {
 
     #[test]
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
-        use super::labels_for;
+        use super::{labels_for, labels_for_mode};
         let bound = vec![
-            (PadControl::A, vec![0x0E, 0x10, 0x0D]),
+            (PadControl::A, vec![0xFF, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
+            (PadControl::LeftShoulder, vec![0x0E, 0x05]),
         ];
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
+        assert_eq!(
+            labels_for_mode(Some(&bound), &[PadControl::A], true),
+            Some(vec!["Shift", "\u{21B5}"])
+        );
+        assert_eq!(
+            labels_for_mode(Some(&bound), &[PadControl::LeftShoulder], true),
+            Some(vec!["Wh\u{2191}", "M4"])
+        );
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
         // Not bound to keyboard keys (the right stick is the mouse): show Mouse key caps

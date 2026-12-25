@@ -327,7 +327,7 @@ mod sampler {
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 30;
+    const COLUMNS: u16 = 38;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -353,6 +353,10 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// Cumulative host draws at the previous refresh and recent draws/frame.
+        last_drawn: u64,
+        frames_since_refresh: u32,
+        draws_per_frame: Option<u32>,
     }
 
     impl Sampler {
@@ -365,6 +369,9 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                last_drawn: crate::draw::drawn(),
+                frames_since_refresh: 0,
+                draws_per_frame: None,
             }
         }
 
@@ -383,6 +390,9 @@ mod sampler {
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
+            self.last_drawn = from.last_drawn;
+            self.frames_since_refresh = from.frames_since_refresh;
+            self.draws_per_frame = from.draws_per_frame;
         }
     }
 
@@ -541,10 +551,18 @@ mod sampler {
             }
         }
         s.last = now;
+        s.frames_since_refresh = s.frames_since_refresh.saturating_add(1);
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
         s.refreshed = Some(now);
+        let drawn_now = crate::draw::drawn();
+        let delta_drawn = drawn_now.saturating_sub(s.last_drawn);
+        if s.frames_since_refresh > 0 && delta_drawn > 0 {
+            s.draws_per_frame = Some((delta_drawn / u64::from(s.frames_since_refresh)) as u32);
+        }
+        s.last_drawn = drawn_now;
+        s.frames_since_refresh = 0;
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
@@ -596,23 +614,23 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
-    /// A pool's colour, harmonized with the BTA6 São Gonçalo Neon cover palette.
+    /// A pool's colour, harmonized with BTA6 Biza's Neon palette.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [0xff, 0x8a, 0x1f],   // Solar amber
-            Pool::Textures => [0xff, 0xc8, 0x3d],   // Brazilian gold
-            Pool::Copies => [0x00, 0xe5, 0x8b],     // Rio tropical emerald
-            Pool::FedHeap => [0x00, 0xd4, 0xff],    // Neon cyan
-            Pool::Geometry => [0xb3, 0x7b, 0xff],   // Night violet
-            Pool::RayTracing => [0xff, 0x3b, 0x6b], // Sunset neon crimson
-            Pool::Bind => [0x14, 0xe8, 0xc7],       // Lagoon teal
-            Pool::FrameGen => [0xff, 0x5c, 0xb8],   // Neon magenta
-            Pool::Sharpen => [0x6e, 0xf7, 0xb2],    // Bright mint
-            Pool::RayReconstruction => [0x60, 0xa5, 0xfa], // Electric sky
-            Pool::Upload => [0x8c, 0xf5, 0x42],     // Neon lime
-            Pool::ReadBack => [0xd9, 0xb3, 0x82],   // Warm sand
-            Pool::Diagnostics => [0x9c, 0xae, 0xc4],// Cool slate
-            Pool::AliasPool => [0xff, 0xdf, 0x5e],  // Gold highlight
+            Pool::Streamed => [0x10, 0xe8, 0x8a],   // Emerald Neon
+            Pool::Textures => [0xf5, 0xc5, 0x42],   // Royal Gold
+            Pool::Copies => [0x38, 0xbd, 0xf8],     // Electric Cyan
+            Pool::FedHeap => [0x2d, 0xd4, 0xbf],    // Lagoon Teal
+            Pool::Geometry => [0xa7, 0x8b, 0xfa],   // Night Violet
+            Pool::RayTracing => [0xfb, 0x71, 0x85], // Neon Rose
+            Pool::Bind => [0x34, 0xd3, 0x99],       // Mint Emerald
+            Pool::FrameGen => [0xf4, 0x72, 0xb6],   // Neon Magenta
+            Pool::Sharpen => [0x6e, 0xf7, 0xb2],    // Bright Mint
+            Pool::RayReconstruction => [0x60, 0xa5, 0xfa], // Electric Sky
+            Pool::Upload => [0xa3, 0xe6, 0x35],     // Neon Lime
+            Pool::ReadBack => [0xfb, 0xbf, 0x24],   // Warm Gold
+            Pool::Diagnostics => [0x9f, 0xb0, 0xcc],// Cool Slate
+            Pool::AliasPool => [0xfd, 0xe0, 0x47],  // Bright Gold
         }
     }
 
@@ -714,27 +732,50 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
-            if Size::of(self.toggles) == Size::Simple {
+            let mode = Size::of(self.toggles);
+            let mode_badge = if mode == Size::Simple { "COMPACT · F9" } else { "FULL · F9" };
+            let mut rows = vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        span(0, "BTA6 TELEMETRY", Tone::Value),
+                        right(mode_badge, Tone::Dim),
+                    ],
+                },
+                Row { band: Band::Head, spans: head },
+            ];
+            if mode == Size::Simple {
                 if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
                 }
+                if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+                    let tone = if g[0][1] > g[0][0] { Tone::Rgb(super::super::danger_rgb()) } else { Tone::Value };
+                    rows.push(line("VRAM", format!("{:.1} / {:.1} GB", gb(g[0][1]), gb(g[0][0])), tone));
+                }
+                rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
                 return Panel { columns: COLUMNS, rows };
             }
             // The frames' times, a bar each, the top of the graph the
-            // longest (at least 33.3 ms, a frame at 30 fps); one more than
-            // half again as long as the median is a hitch.
+            // longest (at least 33.3 ms, a frame at 30 fps); >1.5x median is
+            // warning gold and >2.5x median is severe spike rose.
             let mut sorted: Vec<f32> = self.times.iter().copied().collect();
             sorted.sort_by(f32::total_cmp);
             let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
             let top = longest.max(1000.0 / 30.0);
+            let danger = super::super::danger_rgb();
             let bars = self
                 .times
                 .iter()
                 .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                    let tone = if median > 0.0 && ms > 2.5 * median {
+                        Tone::Rgb(danger)
+                    } else if median > 0.0 && ms > 1.5 * median {
+                        Tone::Fixed
+                    } else {
+                        Tone::Value
+                    };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
@@ -759,6 +800,13 @@ mod sampler {
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
+            if let Some(dpf) = self.draws_per_frame {
+                let tone = if dpf >= 10_000 { Tone::Fixed } else { Tone::Value };
+                rows.push(line("draws", format!("{dpf} / frame"), tone));
+            }
+            if let Some(fsr_ver) = crate::fsr::running_version() {
+                rows.push(line("upscaler", format!("FSR {fsr_ver}"), Tone::Now));
+            }
             // The processors: this process's share of all of them, and the
             // whole PC's (near 100% the PC is the limit, not the card).
             if let Some((own, pc, busiest)) = super::cpu_percent() {
@@ -767,6 +815,16 @@ mod sampler {
                 let tone = if busiest >= 90.0 { Tone::Fixed } else { Tone::Value };
                 rows.push(line("busiest thread", format!("{busiest:.0}%"), tone));
             }
+            // Streaming pressure level (0..=4) from cardmem hysteresis controller.
+            let pressure = crate::cardmem::pressure_level();
+            let (p_label, p_tone) = match pressure {
+                0 => ("Lv 0 · nominal", Tone::Now),
+                1 => ("Lv 1 · trim", Tone::Fixed),
+                2 => ("Lv 2 · thin", Tone::Fixed),
+                3 => ("Lv 3 · tight", Tone::Rgb(super::super::danger_rgb())),
+                _ => ("Lv 4 · critical", Tone::Rgb(super::super::danger_rgb())),
+            };
+            rows.push(line("streaming", p_label, p_tone));
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
             // use, the target the layer aims to stay under

@@ -793,7 +793,7 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
-    /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
+    /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`upstream PR #4234`).
     pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
@@ -893,6 +893,14 @@ fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
     error.code() == windows::Win32::Foundation::E_INVALIDARG && can_reduce
 }
 
+/// Opt-out toggle (`LARP_LINK_MESH`, default ON) for linking oversized mesh
+/// shaders (>32 KiB standalone output budget) against their paired pixel
+/// shader's used input components.
+fn link_mesh_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_LINK_MESH", "linked mesh/pixel signature compaction")
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -977,7 +985,7 @@ impl HostPipeline {
             let selected = translation(s, masked, fallback, lean.of(i))?;
             can_fallback |= lean.can_fallback(fallback, i, masked, selected.replaced);
         }
-        let dxils: Vec<Option<Arc<[u8]>>> = stages
+        let mut dxils: Vec<Option<Arc<[u8]>>> = stages
             .iter()
             .enumerate()
             .map(|(i, &(s, _, quad))| s.dxil_bytes_for(quad, fallback, lean.of(i)))
@@ -985,6 +993,50 @@ impl HostPipeline {
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
+        }
+        // Oversized mesh shaders (>32 KiB vertex output budget) cache a reduced
+        // depth-only form standalone. When paired with a pixel shader, re-link
+        // both stages against the pixel shader's actual used input components so
+        // D3D12 CreatePipelineState never refuses with E_INVALIDARG (0x80070057).
+        if let Some(ms) = mesh.filter(|_| dxils.len() == 2 && link_mesh_enabled()) {
+            let original = translation(ms, false, fallback, lean.of(0))?;
+            if !original.replaced && !ms.container.is_empty() {
+                let linked = larp_shader::emit::link_mesh(
+                    &ms.container,
+                    dxils[0].as_deref()?,
+                    dxils[1].as_deref()?,
+                    lean.of(0),
+                );
+                match linked {
+                    Ok(None) => {}
+                    Ok(Some(mut linked)) => {
+                        let bytes = std::mem::take(&mut linked.dxil);
+                        if linked != original.host {
+                            return refuse("linked mesh binding ABI changed", shaders);
+                        }
+                        dxils[0] = Some(Arc::from(bytes));
+                        let (ps, _, masked) = stages[1];
+                        let pixel = translation(ps, masked, fallback, lean.of(1))?;
+                        if !pixel.replaced && !ps.container.is_empty() {
+                            let strips = crate::shader_cache::postfx_strips(&ps.container);
+                            let mut compact = larp_shader::emit::with_postfx_strips(strips, || {
+                                larp_shader::emit::link_pixel(&ps.container, masked, lean.of(1))
+                            })
+                            .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed"))
+                            .ok()?;
+                            let bytes = std::mem::take(&mut compact.dxil);
+                            if compact != pixel.host {
+                                return refuse("linked pixel binding ABI changed", shaders);
+                            }
+                            dxils[1] = Some(Arc::from(bytes));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(?shaders, %error, "mesh signature link failed");
+                        return None;
+                    }
+                }
+            }
         }
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
