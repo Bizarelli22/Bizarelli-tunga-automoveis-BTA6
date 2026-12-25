@@ -2,7 +2,7 @@
 
 All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
 
-## 2026-12-25 — v2.5.0 (Waves 9–14.2): Native FidelityFX Masks, 6-Biome PGO + Zero-Alloc Submit, Dota 2 PC Controls & Live Prompts, and `BTA6_QoL.asi` Pack
+## 2026-12-25 — v2.5.0 (Waves 9–14.3): Native FidelityFX Masks, 6-Biome PGO + Zero-Alloc Submit, Dota 2 PC Controls & Live Prompts, Clean Frame Generation & `BTA6_QoL.asi` Pack
 
 ### Native FPS Records, Visual Fidelity & CPU Submit Optimization (Waves 9–12)
 - **Native Engine FidelityFX Masks (`fsr_native_masks`, opt-out `LARP_NATIVE_FSR_MASKS=0`):** Enables the title's built-in `reactive` and `transparency_and_composition` masks with FSR-only `pre_exposure` compensation (`9.6 / 1024.0`), restoring crisp native falling rain/screen effects while saving `-0.08 ms` GPU by skipping synthetic auto-reactive generation.
@@ -14,8 +14,13 @@ All notable engineering optimizations and stability changes introduced in this p
 - **Customizable Primary + Alternate Keys Including Right Stick (`I/J/K/L`):** Both `F10 -> Controles` and `Biza's Launcher -> Keybinds` expose Primary + Alternate slots across all actions — including `LookUp`/`LookDown`/`LookLeft`/`LookRight` (`I/K/J/L`) — with live on-screen prompt updates, category filters, 1-click presets (`BTA6 PC Padrao` / `PC Classico` / `FPS Tatico`), single-row reset (`Backspace`), conflict detection, scroll/M4/M5 navigation in `F10`, and discreet top-right Toast HUD (`Place::Toast`).
 - **Vehicle Controls & Conflict-Free `WASD` Navigation:** Fixed 4-wheel car horn (`Ctrl` lean restricted to 2-wheelers via `vehicle::is_two_wheeler()`), added dedicated left-hand native vehicle bindings (`VehicleHorn = E`, `Headlights = H`, `ConvertibleRoof = T`, `VehicleMenu = Z`, `VehicleDuck = X`), `VehicleShiftConfirm = auto`, `MenuSideButtons = confirm` (`M4=A` / `M5=B`), and strict `WASD -> D-Pad` gating to Pause/Menus (`UiMode::Menu`), `F10`, and physical cellphone-in-hand (`bta6_set_phone_active` PE bridge from `PED::IS_PED_RUNNING_MOBILE_PHONE_TASK`).
 
-### `BTA6_QoL.asi` Native ViceHook Mod & Biza's Launcher v2.5.0
-- **Bundled `BTA6_QoL.asi` (`mods/BTA6_QoL/settings.ini`, ~500 ms hot-reload):** Automatic Phone Auto-Pilot when picking up the cellphone with a GPS waypoint set, manual Auto-Pilot (`B`, `Tap`/`Hold`/`Double-Tap`, Normal/Fast/Cautious, Wander fallback), Cruise Control (`K`), 1-tap Door Lock (`G`), 1-tap Windows (`N`), Keep Engine On Exit (`F` Tap vs Hold), Turn Signals/Hazards (`,` / `.` / `/`), Personal Vehicle Anti-Despawn, and optional Walk Toggle.
+### `BTA6_QoL.asi` Native ViceHook Mod, Clean Frame Generation & Biza's Launcher v2.5.0 (Waves 14.2–14.3)
+- **Bundled `BTA6_QoL.asi` (`mods/BTA6_QoL/settings.ini`, ~500 ms hot-reload):** Automatic Phone Auto-Pilot when picking up the cellphone with a GPS waypoint set (hardened with active voice-call `IS_SCRIPTED_CONVERSATION_PLAYING`, combat/wanted-level, and `400 ms` hands-off `WASD` guards so it never hijacks mission calls or chases), manual Auto-Pilot (`B`, `Tap`/`Hold`/`Double-Tap`, Normal/Fast/Cautious, Wander fallback), Cruise Control (`K`), 1-tap Door Lock (`G`), 1-tap Windows (`N`), Keep Engine On Exit (`F` Tap vs Hold), Turn Signals/Hazards (`,` / `.` / `/`), Personal Vehicle Anti-Despawn, and optional Walk Toggle.
+- **Clean Frame Generation, VSync Tearing Guard & F9 FG-Headline HUD (`host.rs`, `overlay/perf.rs`, `main.ts`, `runtimes.rs`):**
+  - Automatically disables `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` whenever `VSync = On` (`!vsync_requested()` in `host.rs`), guaranteeing clean `tearing=false vsync=true sync_interval=1` presentation.
+  - `Auto-Calibrar PC` now defaults `dark_edges`, `vignette`, and `aim_vignette` to `off`, eliminating the high-speed bottom-edge horizontal luminance seam under Frame Generation (`4.30 → 0.91` luma step, matching native `FG=off` `0.91`) with zero VRAM cost.
+  - Verified **Intel XeSS-FG 3.0.2 Neural (DP4a)** cross-vendor on AMD Radeon (`88–102 FPS` at `5.4–5.8 GB` VRAM, `-41 MB` vs FSR FG, cleanest vehicle silhouette anti-ghosting) and updated the Runtimes package hint accordingly.
+  - Updated the `F9` performance overlay so Frame Generation output FPS takes the primary headline with `native` in the sub-row when FG is active (and native headline with `frame gen · 0 fps` when FG is off).
 - **Biza's Launcher v2.5.0:** Live `BTA6 Quality of Life Pack` configuration card inside the `Mods` tab, uncollapsed Right Stick (`I/J/K/L`) keybind section with live `Tela:` preview, `HoldThresholdMs` slider, and `v2.5.0` SHA-256 updater metadata.
 
 ## 2026-12-21 — v2.4.0 (Waves 7C & 8A–8E): D3D12 Root-Signature Binding Promotion (`LARP_PROMOTE_BINDINGS`), Top-4 Compute Shaders `cs_6_6`, `ViewShadow`, `PLACED_SHARDS` 64-Way & `Pool::Bind` Spare Cap
