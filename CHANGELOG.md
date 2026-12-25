@@ -7,11 +7,11 @@ All notable engineering optimizations and stability changes introduced in this p
 ### Native FPS Records, Visual Fidelity & CPU Submit Optimization (Waves 9–12)
 - **Native Engine FidelityFX Masks (`fsr_native_masks`, opt-out `LARP_NATIVE_FSR_MASKS=0`):** Enables the title's built-in `reactive` and `transparency_and_composition` masks with FSR-only `pre_exposure` compensation (`9.6 / 1024.0`), restoring crisp native falling rain/screen effects while saving `-0.08 ms` GPU by skipping synthetic auto-reactive generation.
 - **4 KiB Write-in-Place Heap Feed & Zero-Alloc Submission (`direct.rs`, `host.rs`, `barriers.rs`):** Reduces `direct.rs` span from `16 KiB → 4 KiB` (`70–98.2%` write-in-place), converts `SUBMIT_BATCH` (`host.rs`) and `COMPUTE_SCRATCH` (`barriers.rs`) to zero-alloc `thread_local!` buffers with `FastMap` (`SplitMix64`) + MRU cache, cutting `prep_ms_max` by **`-27.4%`** (`13.5 → 9.8 ms`) and `display_latency_p99` (`65.71 → 61.44 ms`).
-- **6-Biome PGO (`x86-64-v3 + Fat LTO + CGU=1`) & 6-Core Guardrail:** New 6-biome PGO profile achieves all-time native (`FG=off`) records on RX 6600 8 GB (`45.93 FPS` Downtown Day, `57.23 FPS` Night Storm, `51.75 FPS` Bay Water, `43.58 FPS` Dense Rain with `35.43–36.33 FPS` 1% low, `36.30 FPS` Grassrivers Foliage, `99.97% Independent Flip`, `Errors=0`); `Auto-Calibrar PC` automatically disables blocking frame pacing on `<= 8` logical threads (`-54%` hitches on 6-core CPUs).
+- **6-Biome PGO (`x86-64-v3 + Fat LTO + CGU=1`) & 6-Core Guardrail:** New 6-biome PGO profile achieves all-time native (`FG=off`) records on RX 6600 8 GB (`45.93 FPS` Urban Day, `57.23 FPS` Night Storm, `51.75 FPS` Bay Water, `43.58 FPS` Dense Rain with `35.43–36.33 FPS` 1% low, `36.30 FPS` Dense Foliage, `99.97% Independent Flip`, `Errors=0`); `Auto-Calibrar PC` automatically disables blocking frame pacing on `<= 8` logical threads (`-54%` hitches on 6-core CPUs).
 
 ### Dota 2 Style PC Controls, Live Dynamic On-Screen Prompts & Vehicle Ergonomics (Waves 13–14.2)
 - **Live Dynamic Stacked Keycap Prompts (`prompts.rs`, `prompts/hook.rs`, `mnk.rs`):** Full key label coverage (`WheelUp/Down`, `Num0..9`, `M4/M5`, punctuation), stacked Primary + Alternate keycaps (`ShowAltPrompt=1`, e.g., `Shift / ↵`, `J / Q`), live `RwLock + AtomicU64` prompt redraw on rebind without restart, and live `PromptStyle` switching.
-- **Customizable Primary + Alternate Keys Including Right Stick (`I/J/K/L`):** Both `F10 -> Controles` and `Biza's Launcher -> Keybinds` expose Primary + Alternate slots across all actions — including `LookUp`/`LookDown`/`LookLeft`/`LookRight` (`I/K/J/L`) — with live on-screen prompt updates, category filters, 1-click presets (`BTA6 PC Padrao` / `GTA V PC Classico` / `FPS Tatico`), single-row reset (`Backspace`), conflict detection, scroll/M4/M5 navigation in `F10`, and discreet top-right Toast HUD (`Place::Toast`).
+- **Customizable Primary + Alternate Keys Including Right Stick (`I/J/K/L`):** Both `F10 -> Controles` and `Biza's Launcher -> Keybinds` expose Primary + Alternate slots across all actions — including `LookUp`/`LookDown`/`LookLeft`/`LookRight` (`I/K/J/L`) — with live on-screen prompt updates, category filters, 1-click presets (`BTA6 PC Padrao` / `PC Classico` / `FPS Tatico`), single-row reset (`Backspace`), conflict detection, scroll/M4/M5 navigation in `F10`, and discreet top-right Toast HUD (`Place::Toast`).
 - **Vehicle Controls & Conflict-Free `WASD` Navigation:** Fixed 4-wheel car horn (`Ctrl` lean restricted to 2-wheelers via `vehicle::is_two_wheeler()`), added dedicated left-hand native vehicle bindings (`VehicleHorn = E`, `Headlights = H`, `ConvertibleRoof = T`, `VehicleMenu = Z`, `VehicleDuck = X`), `VehicleShiftConfirm = auto`, `MenuSideButtons = confirm` (`M4=A` / `M5=B`), and strict `WASD -> D-Pad` gating to Pause/Menus (`UiMode::Menu`), `F10`, and physical cellphone-in-hand (`bta6_set_phone_active` PE bridge from `PED::IS_PED_RUNNING_MOBILE_PHONE_TASK`).
 
 ### `BTA6_QoL.asi` Native ViceHook Mod & Biza's Launcher v2.5.0
@@ -58,9 +58,9 @@ All notable engineering optimizations and stability changes introduced in this p
 
 ### Verified 5-Biome 6-Gate Benchmark (RX 6600 8 GB, `FG=off`, Zero Manual Overrides)
 - **Downtown Night Storm:** **`45.91 FPS`** (`1% low 38.06 FPS`, `0.1% 22.46 FPS`), VRAM **`6,245 MB`** (`-74 MB` vs 6A).
-- **Grassrivers Foliage:** **`29.41 FPS`** (`1% low 26.25 FPS`, `82 peds`), `+0.98 FPS` vs 6A.
+- **Dense Foliage Benchmark:** **`29.41 FPS`** (`1% low 26.25 FPS`, `82 peds`), `+0.98 FPS` vs 6A.
 - **Bay Water:** **`39.24 FPS`** (`+5.36 FPS`, `1% low 34.11 FPS` [`+15.78 FPS`!]), VRAM **`5,606 MB`** (`-224 MB` vs 6A).
-- **Port Gellhorn / Ocean Beach Hops:** **`34.05 FPS`** / **`34.93 FPS`** (`+3.46` / `+3.57 FPS` vs 6A).
+- **Coastal District / Beach Hops:** **`34.05 FPS`** / **`34.93 FPS`** (`+3.46` / `+3.57 FPS` vs 6A).
 - **Post-7-Hop Stress + 12-Vehicle Sweep (`412 peds / 620 vehs`):** **`34.86 FPS`** (`+13.3%`, `1% low 31.03 FPS`), **`PeakRSS = 9,538.8 MB`**, `Errors=0 | DevRemoved=0 | OverTarget=0`.
 
 ### Biza's Launcher v2.3.0

@@ -130,8 +130,8 @@ O **BTA6** e o **Biza's Launcher** são mantidos de forma independente, gratuita
 | Métrica (Estresse Multi-Bioma & Cidade, DXR ON, `FG=off`) | Baseline Inicial (`ad46860`) | Release `v2.4.0` (Wave 8) | **BTA6 `v2.5.0` (Waves 9–14 + PGO + QoL Pack)** | Ganho Verificado |
 | :--- | :---: | :---: | :---: | :---: |
 | **FPS Médio Nativo (`FG=off`, dia / noite tempestade / baía)** | `35.60 FPS` | `40.11` *(dia)* · `45.73` *(noite)* · `39.55` *(baía)* | **`45.93 FPS`** *(dia)* · **`57.23 FPS`** *(noite)* · **`51.75 FPS`** *(baía)* | **`+10,3` a `+16,1 FPS` nativos vs baseline (`+5,8` a `+12,2` vs v2.4)** |
-| **FPS Médio & 1% Low em Chuva Densa (`c6_vicecity_rain_dense`)** | `~28 FPS` | `36.67 FPS` *(1% `28.26`)* | **`43.58 FPS`** *(1% **`35.43–36.33 FPS`**)* | **`+6,91 FPS` médios e `+8,07 FPS` no 1% Low com chuva nativa nítida** |
-| **Folhagem Pesada (`c3_grassrivers_foliage`)** | `26.10 FPS` | `29.41 FPS` *(1% `26.25`)* | **`36.30 FPS`** *(1% **`32.34 FPS`**, VRAM `-207 MB`)* | **`+6,89 FPS` médios e `+6,09 FPS` no 1% Low** |
+| **FPS Médio & 1% Low em Chuva Densa (Cenário Urbano)** | `~28 FPS` | `36.67 FPS` *(1% `28.26`)* | **`43.58 FPS`** *(1% **`35.43–36.33 FPS`**)* | **`+6,91 FPS` médios e `+8,07 FPS` no 1% Low com chuva nativa nítida** |
+| **Folhagem Densa / Pântano (Estresse de Vegetação)** | `26.10 FPS` | `29.41 FPS` *(1% `26.25`)* | **`36.30 FPS`** *(1% **`32.34 FPS`**, VRAM `-207 MB`)* | **`+6,89 FPS` médios e `+6,09 FPS` no 1% Low** |
 | **Latência de Preparo CPU (`prep_ms_avg` / `prep_ms_max`)** | `>10 ms` | `6.17 ms` / `13.5 ms` | **`5.47–5.81 ms`** / **`9.8 ms`** (`-27,4%` pico) | **Submit zero-alloc (`SUBMIT_BATCH` + `FastMap` + `4 KiB` write-in-place)** |
 | **VRAM em Uso (`PeakVRAM` na RX 6600 8 GB)** | `6.265+ MB` *(estouro)* | `5.641 – 6.546 MB` | **`5.652 – 6.205 MB`** (`99,97% Hardware: Independent Flip`) | **Folga permanente em 8 GB VRAM + zero travamento em sessões longas** |
 | **Estabilidade em CPUs 6-Core / `<= 8` Threads** | `154` hitches | `154` hitches *(pacer ON)* | **`71` hitches (`-54%`)**, recorde `1% Low` / `0,1% Low` | **Guardrail automático no `Auto-Calibrar PC` (`frame_pacing=off` em `<= 8` threads)** |
@@ -194,6 +194,5 @@ O **BTA6 (Bizarelli Tunga Automóveis 6)** é fruto de estudo contínuo em engen
 - **PengVIn** — criado pela equipe e comunidade **PengVIn** (pesquisa de desempenho D3D12, VKD3D-Proton e otimizações multiplataforma).
 - **Kerosene** — criado por **ACDevkit** (base estrutural open-source sob licença MIT que inspirou o módulo integrado BTA6 Lab).
 - **ViceHook** — criado por **0x000NULL** (arquitetura MIT de hooks `.asi` e camada de overlay Direct2D/DirectWrite).
-- **FitGirl** — criado por **FitGirl** (referência da comunidade em compressão e empacotamento compacto de arquivos).
 - **Boxon** — criado por **CaullenOmdahl** (troca técnica, auditoria arquitetural de gargalos em D3D12.X / RDNA2 e sugestão de rastreamento estruturado por Issues).
-- **Outros projetos e criadores da comunidade** — **ApexVI** (**KevinPratap**), **MiniVI** (**Androtim**), **port-gellhorn** (**luannzin**) e todo o ecossistema gráfico e de sistemas open-source (**Rust**, **Tauri**, **SDL3**, **DirectX 12 Agility SDK**, **AMD FidelityFX FSR 3.1**, **Intel XeSS**, **NVIDIA Streamline/DLSS**, **SafetyHook** e **Zydis**).
+- **Ecossistema Open-Source** — agradecimentos à comunidade de engenharia gráfica e de sistemas open-source (**Rust**, **Tauri**, **SDL3**, **DirectX 12 Agility SDK**, **AMD FidelityFX FSR 3.1**, **Intel XeSS**, **NVIDIA Streamline/DLSS**, **SafetyHook** e **Zydis**).
