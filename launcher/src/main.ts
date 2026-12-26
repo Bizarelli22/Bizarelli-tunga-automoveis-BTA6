@@ -1245,6 +1245,28 @@ function renderMfgBannerOnPlay(): string {
     </div>`
 }
 
+let safeStartPending = false
+
+function renderSafeStartBannerOnPlay(): string {
+  if (!safeStartPending) return ''
+  const disabled = isBusyProcess() || updateInstalling
+  return `
+    <div class="mfg-inline-bar is-missing">
+      <div class="mfg-inline-info">
+        <span class="dot warn"></span>
+        <span>
+          <strong>Safe Start ativo (pós-reset de GPU)</strong>
+          <span class="mfg-inline-sub">A próxima abertura rodará 1× com Frame Generation e Anti-Lag desativados; suas configs salvas continuam intactas.</span>
+        </span>
+      </div>
+      <div class="mfg-inline-actions">
+        <button type="button" class="btn sm primary" data-action="clear-safe-start"${disabled ? ' disabled' : ''}>
+          <span>Usar minhas configs</span>
+        </button>
+      </div>
+    </div>`
+}
+
 function renderXessBannerOnPlay(): string {
   if (!runtimesChecked) return ''
   const up = settingValue('upscaler')
@@ -1417,6 +1439,7 @@ function renderQuickGraphicsInner(): string {
         </label>
       </div>
     </div>
+    ${renderSafeStartBannerOnPlay()}
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
 }
@@ -4453,6 +4476,17 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-rtx-fg-preset':
       applyBestPreset(true)
       break
+    case 'clear-safe-start': {
+      const res = await invoke<{ ok: boolean; value?: boolean; error?: string }>('clear_safe_start')
+      if (res.ok) {
+        safeStartPending = false
+        updateQuickGraphics()
+        setNotice('Safe Start limpo: a próxima abertura usará suas configurações salvas (incluindo Frame Generation).', false)
+      } else {
+        setNotice(res.error ?? 'Não foi possível limpar o Safe Start.', true)
+      }
+      break
+    }
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
@@ -5820,6 +5854,7 @@ function drawOptimizerModal(): void {
 async function main(): Promise<void> {
   mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
+  safeStartPending = !!boot.safeStartPending
   config = boot.config
   setSystemLanguage(boot.systemLanguage)
   setLanguage(config.language)
@@ -5843,6 +5878,10 @@ async function main(): Promise<void> {
         }
         if (process.kind === 'play') {
           void refreshSettings()
+          void invoke<boolean>('safe_start_status').then(pending => {
+            safeStartPending = !!pending
+            updateQuickGraphics()
+          }).catch(() => {})
           void invoke<number>('restore_pc_optimizer').catch(() => {})
         }
       }

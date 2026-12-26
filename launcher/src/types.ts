@@ -115,6 +115,7 @@ export interface Bootstrap {
   definitions: Definition[]
   presets: QualityPreset[]
   notice: string | null
+  safeStartPending: boolean
 }
 
 export type UpdateTarget = 'launcher' | 'engine' | 'both'

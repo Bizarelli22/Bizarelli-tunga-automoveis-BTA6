@@ -49,6 +49,7 @@ struct Bootstrap {
     definitions: Vec<settings::Definition>,
     presets: Vec<settings::PresetInfo>,
     notice: Option<String>,
+    safe_start_pending: bool,
 }
 
 #[tauri::command]
@@ -66,7 +67,18 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         definitions: settings::definitions(),
         presets: settings::presets(),
         notice,
+        safe_start_pending: process::safe_start_pending(&state.base),
     }
+}
+
+#[tauri::command]
+fn safe_start_status(state: State<'_, Launcher>) -> bool {
+    process::safe_start_pending(&state.base)
+}
+
+#[tauri::command]
+fn clear_safe_start(state: State<'_, Launcher>) -> Reply<bool> {
+    reply(process::clear_safe_start(&state.base).map_err(anyhow::Error::msg).map(|()| false))
 }
 
 #[tauri::command]
@@ -486,6 +498,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            safe_start_status,
+            clear_safe_start,
             hardware_info,
             check_path,
             save_config,

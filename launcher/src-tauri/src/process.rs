@@ -1033,6 +1033,21 @@ fn first_start_prepare(root: &Path, cache_dir: &Path) -> bool {
 /// the next clean exit; the saved settings are never changed.
 const SAFE_START_MARKER: &str = "logs/safe-next-start";
 
+/// Returns whether the next Play is armed for a one-shot Safe Start (FG + Anti-Lag off).
+pub fn safe_start_pending(base: &Path) -> bool {
+    base.join(SAFE_START_MARKER).is_file()
+}
+
+/// Clears any pending `safe-next-start` marker so the next Play uses saved settings.
+pub fn clear_safe_start(base: &Path) -> Result<(), String> {
+    let marker = base.join(SAFE_START_MARKER);
+    match fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("could not clear safe start marker: {err}")),
+    }
+}
+
 /// Written after the launcher pulls an update (or detects a version change on
 /// startup), so the next Play forces `prepare-shaders --pipelines` to finish
 /// before starting the game. Removed once shader preparation succeeds.
@@ -1686,5 +1701,19 @@ mod tests {
         assert!(!should_clear_safe_start(false, Some(1), false, false, Duration::from_secs(12)));
         assert!(!should_clear_safe_start(false, Some(1), true, false, Duration::from_secs(300)));
         assert!(!should_clear_safe_start(false, Some(0x887A_0006_u32 as i32), false, false, Duration::from_secs(7200)));
+    }
+
+    #[test]
+    fn safe_start_pending_and_clear_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!safe_start_pending(dir.path()));
+        let marker = dir.path().join(SAFE_START_MARKER);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"1").unwrap();
+        assert!(safe_start_pending(dir.path()));
+        clear_safe_start(dir.path()).unwrap();
+        assert!(!safe_start_pending(dir.path()));
+        // Idempotent when already absent.
+        clear_safe_start(dir.path()).unwrap();
     }
 }
