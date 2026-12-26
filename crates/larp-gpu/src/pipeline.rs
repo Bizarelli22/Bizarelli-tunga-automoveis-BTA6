@@ -381,6 +381,21 @@ impl Shader {
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
                 if let Ok(t) = &mut done {
+                    if !t.replaced
+                        && self.stage == "pixel"
+                        && matches!(
+                            self.hash.as_str(),
+                            "6590393ed93ff071"
+                                | "b5640b1075483a54"
+                                | "271a87c54ac648a5"
+                                | "a5650efaef2741c6"
+                        )
+                    {
+                        tracing::info!(
+                            hash = %self.hash,
+                            "Radeon shader guard: LOD dither disabled (by_hash/code.rs)"
+                        );
+                    }
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings

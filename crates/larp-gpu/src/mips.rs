@@ -2412,6 +2412,16 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
     Some(u32::from(desc.MipLevels) * slices)
 }
 
+/// Cooldown frames after a compaction pass hits `COMPACT_MOST_REFUSED` with
+/// zero textures moved (stops 25k+ `no_room` GPU thrashing loops under tight VRAM
+/// without blocking healthy sparse-heap reclamation).
+const COMPACT_NO_ROOM_COOLDOWN_FRAMES: u64 = 60;
+static COMPACT_NO_ROOM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn compaction_cooldown_active(frame: u64, last_no_room: u64) -> bool {
+    last_no_room != u64::MAX && frame.saturating_sub(last_no_room) < COMPACT_NO_ROOM_COOLDOWN_FRAMES
+}
+
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
@@ -2421,6 +2431,10 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
+    let frame = crate::frame::current();
+    if compaction_cooldown_active(frame, COMPACT_NO_ROOM_FRAME.load(Relaxed)) {
+        return;
+    }
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
@@ -2528,6 +2542,9 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         }
         moved += 1;
         bytes += size;
+    }
+    if moved == 0 && refused >= COMPACT_MOST_REFUSED {
+        COMPACT_NO_ROOM_FRAME.store(frame, Relaxed);
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
@@ -3779,5 +3796,14 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+
+    #[test]
+    fn compaction_backs_off_after_no_room_stall() {
+        use super::{COMPACT_NO_ROOM_COOLDOWN_FRAMES, compaction_cooldown_active};
+        assert!(!compaction_cooldown_active(100, u64::MAX));
+        assert!(compaction_cooldown_active(100, 100));
+        assert!(compaction_cooldown_active(100 + COMPACT_NO_ROOM_COOLDOWN_FRAMES - 1, 100));
+        assert!(!compaction_cooldown_active(100 + COMPACT_NO_ROOM_COOLDOWN_FRAMES, 100));
     }
 }

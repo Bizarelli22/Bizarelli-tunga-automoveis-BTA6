@@ -2906,17 +2906,32 @@ fn tiles_after_copies() -> bool {
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DRED")
-            .is_some_and(|v| !v.to_string_lossy().trim().eq_ignore_ascii_case("hw"))
+        std::env::var("LARP_D3D12_DRED").ok().is_some_and(|v| {
+            let s = v.trim();
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("0")
+                && !s.eq_ignore_ascii_case("off")
+                && !s.eq_ignore_ascii_case("false")
+                && !s.eq_ignore_ascii_case("hw")
+        })
     })
 }
 
-/// Hardware DRED (auto-breadcrumbs + page-fault allocation data + resource
-/// names) without disabling `fold_barriers` / `can_park` or emitting markers:
-/// enabled by either `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw`.
+/// Hardware DRED (page-fault allocation data + resource names) without
+/// auto-breadcrumbs, markers, or disabling `fold_barriers` / `can_park`:
+/// opt-in via `LARP_D3D12_DRED=1` or `LARP_D3D12_DRED=hw` (kept off by default
+/// because AMD Windows drivers incur ~3-4 FPS and resource-naming overhead).
 pub(crate) fn dred_hw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| {
+        std::env::var("LARP_D3D12_DRED").ok().is_some_and(|v| {
+            let s = v.trim();
+            !(s.is_empty()
+                || s.eq_ignore_ascii_case("0")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false"))
+        })
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group

@@ -1762,5 +1762,50 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // AMD Windows driver (`amdxc64.dll`) hangs (`0x887A0006` `DXGI_ERROR_DEVICE_HUNG`) on
+    // RDNA2/RDNA3/RDNA4 when indirect mesh draws hit the 5-instruction LOD crossfade dither
+    // sequence (`v_cmpx_gt_f32 (noise > fade)`, `s_andn2`, all-dead branch, `s_wqm`, `s_and`)
+    // in these four pixel programs. Neutralizing those 20 bytes to `s_nop` before shading
+    // preserves 100% of mesh geometry, all 18 MRT exports, alpha-clipping cutouts (including
+    // `0x188` in `a5650efaef2741c6`), and independent quad masks while keeping the rest of the
+    // on-disk shader cache intact (per-program `feed_code` key only). Adapted from community
+    // shader-rule research (DominickDuh, panvarg, Jaxe #419 / #698).
+    // 6590393ed93ff071 (WATER / mesh 9bfc2a16c35cb95b): LOD fade at 0xd4..0xe8.
+    Code {
+        len: 4800,
+        fnv: 0x2456_e1cd_e348_d8f1,
+        from: 0xd4,
+        to: 0xe8,
+        every_host: true,
+        words: &[], // replace_code pads 0xd4..0xe8 with s_nop
+    },
+    // b5640b1075483a54 (WORLD / mesh 7f7b42a21c8e68e3): LOD fade at 0xd4..0xe8.
+    Code {
+        len: 5824,
+        fnv: 0x11d6_3dd7_2ffa_835f,
+        from: 0xd4,
+        to: 0xe8,
+        every_host: true,
+        words: &[],
+    },
+    // 271a87c54ac648a5 (TREES / mesh 8f690b0f5dbbce02): LOD fade at 0xd4..0xe8.
+    Code {
+        len: 3712,
+        fnv: 0x1703_a0fd_01dc_2b91,
+        from: 0xd4,
+        to: 0xe8,
+        every_host: true,
+        words: &[],
+    },
+    // a5650efaef2741c6 (ROPE/CARPET / mesh 4e12d1e7c112dfc2): preserves alpha cutout at 0x188;
+    // only removes the LOD fade at 0x480..0x494.
+    Code {
+        len: 5632,
+        fnv: 0xe325_4e2b_1b42_fba0,
+        from: 0x480,
+        to: 0x494,
+        every_host: true,
+        words: &[],
+    },
 ]
 }
