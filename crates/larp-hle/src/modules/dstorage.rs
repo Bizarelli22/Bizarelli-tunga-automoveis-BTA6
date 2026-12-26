@@ -158,7 +158,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let label = name
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name.as_str())
+        .to_owned();
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id, label));
     put(out, file)
 }
 
@@ -301,15 +307,18 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Basename of the opened archive (e.g. `packs.rpf`) for diagnostics on read/zlib failure.
+    path: String,
 }
 
 impl File {
-    fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+    fn new(file: std::fs::File, id: Option<store::FileId>, path: String) -> Self {
         Self {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id,
+            path,
         }
     }
 
@@ -1294,6 +1303,7 @@ extern "system" fn close(this: QueueRef) {
 /// Says why a request failed; its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     tracing::warn!(
+        file = file_path(request),
         options = format_args!("{:#x}", request.options),
         offset = request.offset,
         source_size = request.source_size,
@@ -1430,7 +1440,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
 
 /// The store's name for a request's file (none for a memory source).
 fn file_id(request: &Request) -> Option<&store::FileId> {
-    if request.options & MEMORY_SOURCE != 0 {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
         return None;
     }
     // SAFETY: a file object we created; the title keeps it open until the
@@ -1439,6 +1449,19 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .state
         .id
         .as_ref()
+}
+
+/// The archive basename for a request's file (empty for memory sources).
+fn file_path(request: &Request) -> &str {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return "";
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .path
+        .as_str()
 }
 
 /// A compressed request's source as the last stage takes it: read, and

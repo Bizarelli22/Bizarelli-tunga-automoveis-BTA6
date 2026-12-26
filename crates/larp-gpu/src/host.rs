@@ -716,6 +716,12 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// Approximate count of submissions currently in flight (lock-free).
+#[inline]
+pub(crate) fn flights_in_air() -> u64 {
+    STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed))
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
@@ -13269,12 +13275,18 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
+        // Place long-lived per-list indirect scratch (typically 64 KiB) in
+        // `CardTilesFixed` (4 MiB) instead of `Kind::Card` (32/64 MiB) so a
+        // 64 KiB permanent buffer never pins a 32 MiB RT-scratch heap.
         let host = host()?;
+        let kind = if alloc <= (1 << 20) {
+            crate::heaps::Kind::CardTilesFixed
+        } else {
+            crate::heaps::Kind::Card
+        };
         let buffer = crate::heaps::buffer(
             &host.device,
-            crate::heaps::Kind::Card,
+            kind,
             Pool::Bind,
             alloc,
             D3D12_RESOURCE_STATE_COMMON,

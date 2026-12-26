@@ -444,14 +444,20 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
             )
         },
     );
+    let free_parts: Vec<String> = crate::heaps::card_free_breakdown()
+        .into_iter()
+        .filter(|&(_, n, _, _)| n > 0)
+        .map(|(k, n, tot, fr)| format!("{k} {fr}/{tot}({n}h)"))
+        .collect();
     let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}{}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
         mb(a.free[0]),
         mb(a.streamed_free),
+        if free_parts.is_empty() { String::new() } else { format!("; card heaps free/tot: {}", free_parts.join(", ")) },
         mb(a.total(Place::Pc)),
         list(Place::Pc),
         mb(a.free[1]),

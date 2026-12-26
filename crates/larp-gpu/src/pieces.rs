@@ -137,6 +137,14 @@ const OWN: u64 = LARGE / 2;
 /// overridable via `LARP_PIECES_CHUNK_MB` (1..=8).
 const CHUNK_DEFAULT: u64 = 4 << 20;
 const CHUNK_COMPACT: u64 = 2 << 20;
+const CHUNK_COMPACT_DEDICATED: u64 = 10 << 30;
+const CHUNK_COMPACT_BUDGET: u64 = 7500 << 20;
+
+fn piece_chunk_for(dedicated: u64, budget: Option<u64>) -> u64 {
+    let compact = (dedicated != 0 && dedicated < CHUNK_COMPACT_DEDICATED)
+        || budget.is_some_and(|b| b <= CHUNK_COMPACT_BUDGET);
+    if compact { CHUNK_COMPACT } else { CHUNK_DEFAULT }
+}
 
 fn piece_chunk() -> u64 {
     static CHUNK_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -149,9 +157,17 @@ fn piece_chunk() -> u64 {
             tracing::info!(chunk_mb = mb, "pieces: reserved geometry chunk size from LARP_PIECES_CHUNK_MB");
             return mb << 20;
         }
-        let compact = crate::cardmem::figures().is_some_and(|f| f.budget <= (6500 << 20));
-        let bytes = if compact { CHUNK_COMPACT } else { CHUNK_DEFAULT };
-        tracing::info!(chunk_mb = bytes >> 20, compact, "pieces: reserved geometry chunk size selected");
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let budget = crate::cardmem::figures().map(|f| f.budget);
+        let bytes = piece_chunk_for(dedicated, budget);
+        let compact = bytes == CHUNK_COMPACT;
+        tracing::info!(
+            chunk_mb = bytes >> 20,
+            compact,
+            dedicated_mb = dedicated >> 20,
+            budget_mb = budget.map_or(0, |b| b >> 20),
+            "pieces: reserved geometry chunk size selected"
+        );
         bytes
     })
 }
@@ -1534,5 +1550,22 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn tight_vram_gpus_select_compact_2mib_geometry_chunks() {
+        // 8 GB dedicated GPU whose WDDM boot budget reports 6640 MiB (> 6500 MiB) must use 2 MiB chunks.
+        assert_eq!(piece_chunk_for(8 << 30, Some(6640 << 20)), CHUNK_COMPACT);
+        assert_eq!(piece_chunk_for(8 << 30, None), CHUNK_COMPACT);
+        // Unknown dedicated VRAM falls back to budget <= 7500 MiB.
+        assert_eq!(piece_chunk_for(0, Some(6640 << 20)), CHUNK_COMPACT);
+        // 12+ GB dedicated GPUs keep 4 MiB chunks.
+        assert_eq!(piece_chunk_for(12 << 30, Some(10_500 << 20)), CHUNK_DEFAULT);
+        assert_eq!(piece_chunk_for(0, Some(10_500 << 20)), CHUNK_DEFAULT);
     }
 }

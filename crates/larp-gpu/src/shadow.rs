@@ -271,8 +271,48 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
+/// counted: a copy shaders write takes its size twice). On `< 10 GiB` GPUs
+/// defaults to [`CARD_MOST_COMPACT`] (512 MiB, covering the ~494 MiB hot
+/// gameplay working set while preventing 700+ MiB `Pool::Copies` bloat);
+/// overridable via `LARP_SHADOW_CARD_MOST_MB` (128..=4096).
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_COMPACT: u64 = 512 << 20;
+const CARD_MOST_TIGHT_DEDICATED: u64 = 10 << 30;
+
+fn card_most_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < CARD_MOST_TIGHT_DEDICATED {
+        CARD_MOST_COMPACT
+    } else {
+        CARD_MOST
+    }
+}
+
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&bytes) = MOST.get() {
+        return bytes;
+    }
+    if let Ok(raw) = std::env::var("LARP_SHADOW_CARD_MOST_MB")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (128..=4096).contains(&mb)
+    {
+        return *MOST.get_or_init(|| {
+            tracing::info!(card_most_mb = mb, "shadow: Pool::Copies card cap from LARP_SHADOW_CARD_MOST_MB");
+            mb << 20
+        });
+    }
+    let Some(host) = host() else { return CARD_MOST };
+    *MOST.get_or_init(|| {
+        let dedicated = host.adapter_memory();
+        let bytes = card_most_for(dedicated);
+        tracing::info!(
+            card_most_mb = bytes >> 20,
+            dedicated_mb = dedicated >> 20,
+            "shadow: Pool::Copies card cap selected"
+        );
+        bytes
+    })
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -321,7 +361,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -2288,7 +2328,8 @@ fn evict_cold_card_copies(vram_over: bool) {
 
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let vram_over = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    let vram_over = crate::cardmem::is_draining()
+        || crate::cardmem::figures().is_some_and(|f| f.used > f.target());
     let lru_on = copies_lru_evict_enabled();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -6123,7 +6164,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -7186,5 +7227,14 @@ mod wide_chunk_tests {
         assert!(!super::card_evict_accepts(1, 32 * MIB, 33 * MIB));
         assert!(super::card_evict_accepts(3, 48 * MIB, 16 * MIB));
         assert!(!super::card_evict_accepts(super::COLD_CARD_MAX_PER_TICK, 16 * MIB, 1 * MIB));
+    }
+
+    #[test]
+    fn card_most_scales_down_on_8gb_gpus_keeping_hot_working_set() {
+        assert_eq!(super::card_most_for(8 << 30), super::CARD_MOST_COMPACT);
+        assert_eq!(super::card_most_for(6 << 30), super::CARD_MOST_COMPACT);
+        assert_eq!(super::card_most_for(12 << 30), super::CARD_MOST);
+        assert_eq!(super::card_most_for(0), super::CARD_MOST);
+        assert!(super::CARD_MOST_COMPACT >= 494 << 20);
     }
 }

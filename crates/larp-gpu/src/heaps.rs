@@ -115,10 +115,17 @@ pub(crate) enum Kind {
     /// (`crate::pieces`), isolated from short-lived per-frame buffers in
     /// [`GEOM_TILE_HEAP`] heaps. Chosen by [`tiles`] only.
     CardGeometryTiles = 5,
+    /// The card's memory for transient uncompacted ray-tracing BLAS slabs
+    /// (`crate::rt` `SLABS`). Sized 1:1 with the regular RT slab size (2 MiB on
+    /// `< 10 GiB` GPUs, 4 MiB on `>= 10 GiB`) so compacting and freeing a
+    /// transient slab releases its entire D3D12 heap back to DXGI immediately,
+    /// never pinned by permanent `COMPACTED_SLABS` or 64 KiB `BLOCK_CHUNK`s in
+    /// [`Kind::CardTilesFixed`].
+    CardRtTransient = 6,
 }
 
 /// How many [`Kind`]s there are.
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -126,6 +133,11 @@ const KINDS: usize = 6;
 /// heap empty sooner, and the spare kept empty is half as large.
 /// (Upstream PR #5691.)
 const SMALL_CARD_HEAP: u64 = 64 << 20;
+/// `Kind::Card` (DEFAULT VRAM) heap size on `< 10 GiB` GPUs: 32 MiB still
+/// fits every placed buffer up to `MOST` (32 MiB) while halving stranded
+/// `free_in_layer_heaps_mb` tail waste compared to 64 MiB slabs.
+/// Overridable via `LARP_CARD_HEAP_MB` (16..=128, power of two).
+const SMALL_CARD_DEFAULT_HEAP: u64 = 32 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
@@ -133,6 +145,12 @@ const SMALL_CARD: u64 = 10 << 30;
 /// (Upstream PR #5691.)
 fn heap_size_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+}
+
+/// The `Kind::Card` (DEFAULT VRAM) heap size for a card of `dedicated` bytes
+/// of its own memory (0: unknown).
+fn card_heap_size_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_DEFAULT_HEAP } else { HEAP }
 }
 
 /// The heaps' size for the run, by the adapter's memory at the first heap.
@@ -147,12 +165,61 @@ fn heap_size() -> u64 {
     *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
 }
 
+/// The `Kind::Card` (DEFAULT VRAM) heap size for the run.
+fn card_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    if let Ok(raw) = std::env::var("LARP_CARD_HEAP_MB")
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (16..=128).contains(&mb)
+        && mb.is_power_of_two()
+    {
+        return *SIZE.get_or_init(|| {
+            tracing::info!(heap_mb = mb, "heaps: Kind::Card heap size from LARP_CARD_HEAP_MB");
+            mb << 20
+        });
+    }
+    let Some(host) = crate::host::host() else { return HEAP };
+    *SIZE.get_or_init(|| {
+        let dedicated = host.adapter_memory();
+        let bytes = card_heap_size_for(dedicated);
+        tracing::info!(
+            heap_mb = bytes >> 20,
+            dedicated_mb = dedicated >> 20,
+            "heaps: Kind::Card heap size selected"
+        );
+        bytes
+    })
+}
+
+/// The `Kind::CardRtTransient` heap size for a card of `dedicated` bytes
+/// (2 MiB on `< 10 GiB` GPUs matching `rt::TIGHT_SLAB`, else 4 MiB matching
+/// `rt::SLAB`).
+fn rt_transient_heap_size_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { 2 << 20 } else { FIXED_TILE_HEAP }
+}
+
+fn rt_transient_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&size) = SIZE.get() {
+        return size;
+    }
+    let Some(host) = crate::host::host() else { return FIXED_TILE_HEAP };
+    *SIZE.get_or_init(|| rt_transient_heap_size_for(host.adapter_memory()))
+}
+
 /// The size of a new heap of `kind`: [`FIXED_TILE_HEAP`] for tiles that
-/// never move, else [`heap_size`] (smaller on a card under [`SMALL_CARD`]).
+/// never move, [`rt_transient_heap_size`] for transient RT BLAS slabs (1:1),
+/// [`card_heap_size`] for `Kind::Card` (32 MiB on `< 10 GiB` GPUs), else
+/// [`heap_size`] (64 MiB upload/readback on `< 10 GiB` GPUs).
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
         Kind::CardGeometryTiles => GEOM_TILE_HEAP,
+        Kind::CardRtTransient => rt_transient_heap_size(),
+        Kind::Card => card_heap_size(),
         _ => heap_size(),
     }
 }
@@ -165,7 +232,10 @@ impl Kind {
 
     /// Whether its heaps are in the card's own memory.
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles)
+        matches!(
+            self,
+            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles | Kind::CardRtTransient
+        )
     }
 }
 
@@ -399,7 +469,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles => {
+            Kind::Card | Kind::CardTilesFixed | Kind::CardGeometryTiles | Kind::CardRtTransient => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -544,7 +614,7 @@ pub(crate) fn trim_idle_card_spare() {
     let mut released: Vec<(Kind, Heap)> = Vec::new();
     {
         let mut pools = pools();
-        for kind in [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles] {
+        for kind in [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles, Kind::CardRtTransient] {
             for slot in &mut pools[kind as usize].heaps {
                 if slot.as_ref().is_some_and(|h| h.empty() && spare_idle_for(h.empty_since, now, idle_ms)) {
                     if let Some(h) = slot.take() {
@@ -563,6 +633,29 @@ pub(crate) fn trim_idle_card_spare() {
     if severe {
         crate::ownedslab::drop_current_under_pressure();
     }
+}
+
+/// Diagnostic breakdown of card-side layer heaps: `(label, live_heaps, total_mb, free_mb)`
+/// for each on-card heap kind (read only on the 10-30 s `hostmem` telemetry line).
+pub(crate) fn card_free_breakdown() -> [(&'static str, usize, u64, u64); 4] {
+    let pools = pools();
+    let stat = |label: &'static str, kind: Kind| {
+        let mut count = 0usize;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        for h in pools[kind as usize].heaps.iter().flatten() {
+            count += 1;
+            total += h.size;
+            free += h.free_bytes;
+        }
+        (label, count, total >> 20, free >> 20)
+    };
+    [
+        stat("Card", Kind::Card),
+        stat("Fixed", Kind::CardTilesFixed),
+        stat("Geom", Kind::CardGeometryTiles),
+        stat("RtTrans", Kind::CardRtTransient),
+    ]
 }
 
 #[cfg(test)]
@@ -599,16 +692,27 @@ mod tests {
 
     #[test]
     fn fixed_chunks_have_small_card_heaps_of_their_own() {
-        assert!(Kind::CardTilesFixed.on_card() && Kind::CardGeometryTiles.on_card() && Kind::Card.on_card());
+        assert!(
+            Kind::CardTilesFixed.on_card()
+                && Kind::CardGeometryTiles.on_card()
+                && Kind::CardRtTransient.on_card()
+                && Kind::Card.on_card()
+        );
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert!(matches!(Kind::CardGeometryTiles.place(), crate::hostmem::Place::Card));
-        assert_eq!(Kind::CardGeometryTiles as usize, KINDS - 1);
+        assert!(matches!(Kind::CardRtTransient.place(), crate::hostmem::Place::Card));
+        assert_eq!(Kind::CardRtTransient as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
         assert_eq!(heap_size_of(Kind::CardGeometryTiles), GEOM_TILE_HEAP);
-        assert_eq!(heap_size_of(Kind::Card), heap_size());
+        assert_eq!(heap_size_of(Kind::CardRtTransient), rt_transient_heap_size());
+        assert_eq!(rt_transient_heap_size_for(8 << 30), 2 << 20);
+        assert_eq!(rt_transient_heap_size_for(12 << 30), FIXED_TILE_HEAP);
+        assert_eq!(heap_size_of(Kind::Card), card_heap_size());
+        assert_eq!(heap_size_of(Kind::Upload), heap_size());
         // (Upstream PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
+        assert!(card_heap_size() == HEAP || card_heap_size() == SMALL_CARD_DEFAULT_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
         // several of the largest to a heap.
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
@@ -634,6 +738,12 @@ mod tests {
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+        // Tight-VRAM Kind::Card heaps use 32 MiB slabs (still >= MOST) to halve tail waste.
+        assert_eq!(card_heap_size_for(8 << 30), SMALL_CARD_DEFAULT_HEAP);
+        assert_eq!(card_heap_size_for(12 << 30), HEAP);
+        assert_eq!(card_heap_size_for(0), HEAP);
+        assert!(SMALL_CARD_DEFAULT_HEAP >= MOST);
+        assert_eq!(SMALL_CARD_DEFAULT_HEAP % STEP, 0);
     }
 
     #[test]

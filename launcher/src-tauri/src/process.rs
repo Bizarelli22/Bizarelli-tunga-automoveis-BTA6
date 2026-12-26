@@ -576,6 +576,8 @@ struct RunReport {
     /// VODKA's own crash report lines (`larp: unhandled exception …` and the
     /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
+    /// Most recent DirectStorage read/decompression failure line (`dstorage: request failed:`), if any.
+    dstorage_err: Option<String>,
 }
 
 struct Output {
@@ -923,6 +925,7 @@ impl Runner {
         let mut unknown_prepare = false;
         let mut panic: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
+        let mut dstorage_err: Option<String> = None;
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -955,6 +958,9 @@ impl Runner {
                     || (!fault.is_empty() && fault.len() < 4 && lower.trim_start().starts_with("title said:"))
                 {
                     fault.push(line.text.trim().trim_start_matches("larp: ").to_owned());
+                }
+                if lower.contains("dstorage: request failed:") {
+                    dstorage_err = Some(line.text.trim().to_owned());
                 }
                 unknown_prepare |= lower.contains("prepare-shaders")
                     && (lower.contains("unrecognized subcommand")
@@ -1004,6 +1010,7 @@ impl Runner {
             compatibility_mode: false,
             panic,
             fault,
+            dstorage_err,
         })
     }
 }
@@ -1170,6 +1177,10 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
+    if let Some(ds) = &report.dstorage_err {
+        tail.push('\n');
+        tail.push_str(ds);
+    }
     diagnose_exit_code(kind, report.exit.code(), &tail)
 }
 
@@ -1224,14 +1235,16 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set bta6.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
         }
         0x8000_0003 => {
-            if lower.contains("+0x3e42541") {
+            if let Some(msg) = diagnose_dstorage_corruption(crash_tail) {
+                msg
+            } else if lower.contains("+0x3e42541") {
                 "Game Assertion (0x80000003): Missing data\\ttdb\\graphics\\ttdb_graphics.ttpf in your game folder. Re-verify your game dump.".into()
             } else if lower.contains("+0x2237178") || lower.contains("+0x2237320") {
                 "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
             } else if lower.contains("+0x2219650") {
                 "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
-            } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
-                "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
+            } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") || lower.contains("+0x4da6315") {
+                "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder (failed decompression). Verify MD5 / re-copy your game .rpf files.".into()
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
             } else {
@@ -1244,6 +1257,37 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
         }
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
+}
+
+/// Extracts a pinpoint corrupted-archive message when a DirectStorage zlib/BCPack
+/// decompression failure (`0x8007000d` / `ERROR_INVALID_DATA`) immediately preceded
+/// a `0x80000003` game assertion.
+fn diagnose_dstorage_corruption(crash_tail: &str) -> Option<String> {
+    let line = crash_tail
+        .lines()
+        .rev()
+        .find(|l| l.to_ascii_lowercase().contains("dstorage: request failed:"))?;
+    let lower = line.to_ascii_lowercase();
+    if !(lower.contains("0x8007000d") || lower.contains("zlib") || lower.contains("bcpack")) {
+        return None;
+    }
+    let field = |key: &str| -> Option<&str> {
+        let pat = format!("{key}=");
+        let rest = line.split(&pat).nth(1)?;
+        let val = rest.split_whitespace().next()?.trim_matches('"');
+        (!val.is_empty()).then_some(val)
+    };
+    let file = field("file");
+    let offset = field("offset");
+    Some(match (file, offset) {
+        (Some(f), Some(off)) => format!(
+            "Corrupted Game Archive (0x80000003 / DirectStorage 0x8007000d): '{f}' failed decompression at offset {off}. Verify MD5 checksums and re-copy '{f}' into your game folder."
+        ),
+        (Some(f), None) => format!(
+            "Corrupted Game Archive (0x80000003 / DirectStorage 0x8007000d): '{f}' failed decompression. Verify MD5 checksums and re-copy '{f}' into your game folder."
+        ),
+        _ => "Corrupted Game Archive (0x80000003 / DirectStorage 0x8007000d): A game .rpf file failed zlib/BCPack decompression. Verify MD5 checksums and re-copy the corrupted .rpf file.".into(),
+    })
 }
 
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
@@ -1331,6 +1375,22 @@ mod tests {
         assert!(text.contains("internal BTA6 error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
         assert!(!text.contains("VRAM"));
+    }
+
+    #[test]
+    fn dstorage_corruption_names_exact_rpf_file_and_offset() {
+        let tail = "0x80000003 at game_scarlett_master.exe+0x4da6315\n\
+            WARN larp_hle::modules::dstorage: dstorage: request failed: zlib file=\"packs.rpf\" options=0x1 offset=3888820240 source_size=15176 destination_size=29760 hr=0x8007000d";
+        let message = diagnose_exit_code(Kind::Play, Some(0x8000_0003_u32 as i32), tail);
+        assert!(message.contains("packs.rpf"), "{message}");
+        assert!(message.contains("3888820240"), "{message}");
+        assert!(message.contains("0x8007000d"), "{message}");
+        let fallback = diagnose_exit_code(
+            Kind::Play,
+            Some(0x8000_0003_u32 as i32),
+            "0x80000003 at game_scarlett_master.exe+0x4da6315",
+        );
+        assert!(fallback.contains("Corrupted or truncated .rpf"), "{fallback}");
     }
 
     #[test]

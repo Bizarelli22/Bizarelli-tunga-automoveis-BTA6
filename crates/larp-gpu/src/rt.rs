@@ -695,12 +695,12 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// caller is.
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
-    buffer_in_kind(crate::heaps::Kind::Card, size, state, what)
+    buffer_in_kind(Some(crate::heaps::Kind::Card), size, state, what)
 }
 
 #[track_caller]
 fn buffer_in_kind(
-    kind: crate::heaps::Kind,
+    kind: Option<crate::heaps::Kind>,
     size: u64,
     state: D3D12_RESOURCE_STATES,
     what: &'static str,
@@ -708,15 +708,19 @@ fn buffer_in_kind(
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
-    // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
-        &host.device,
-        kind,
-        crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
-        state,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    ) {
+    // instance arrays are written before the build reads them. `kind == None`
+    // intentionally commits large own-BLAS structures 1:1 so they never pin
+    // 32/64 MiB `Kind::Card` RT-scratch heaps.
+    if let Some(kind) = kind
+        && let Some(made) = crate::heaps::buffer(
+            &host.device,
+            kind,
+            crate::hostmem::Pool::RayTracing,
+            size.max(256).next_multiple_of(256),
+            state,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+    {
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
@@ -1929,11 +1933,26 @@ fn rt_slab_4m_enabled() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_RT_SLAB_4M", "dedicated 4 MiB heaps for RT BLAS slabs")
 }
 
-fn slab_heap_kind(size: u64, enabled: bool) -> crate::heaps::Kind {
-    if enabled && matches!(size, SLAB | TIGHT_SLAB | 0x10_0000) {
-        crate::heaps::Kind::CardTilesFixed
+fn slab_heap_kind(size: u64, enabled: bool, transient: bool) -> Option<crate::heaps::Kind> {
+    if !enabled {
+        return Some(crate::heaps::Kind::Card);
+    }
+    if transient {
+        // Transient uncompacted BLAS slabs (<= 2 MiB on < 10 GiB GPUs, or 4 MiB on >= 10 GiB)
+        // go into 1:1 CardRtTransient heaps; larger transient own-BLASes commit 1:1 (`None`)
+        // so neither ever mixes with or pins 32 MiB `Kind::Card` RT-scratch heaps.
+        if size <= TIGHT_SLAB || size == SLAB {
+            Some(crate::heaps::Kind::CardRtTransient)
+        } else {
+            None
+        }
+    } else if size <= SLAB {
+        // Permanent compacted slabs (shared 2/4 MiB or own 1..=4 MiB) pack cleanly in 4 MiB
+        // `CardTilesFixed` heaps, never pinning 32 MiB `Kind::Card` RT-scratch heaps.
+        Some(crate::heaps::Kind::CardTilesFixed)
     } else {
-        crate::heaps::Kind::Card
+        // Large permanent own-BLAS (> 4 MiB): commit 1:1 with zero heap tail waste.
+        None
     }
 }
 
@@ -1945,14 +1964,30 @@ fn static_compact_enabled() -> bool {
 }
 
 /// Budgeted per-TLAS compaction limits (avoids frame-time spikes during world load;
-/// scales up 3x under VRAM pressure to drain stale cross-zone BLAS slabs quickly).
+/// increases modestly under VRAM pressure without saturating the graphics queue,
+/// and throttles when the GPU already has >= 4 flights backed up to prevent
+/// AMD RDNA2 2s TDR resets during heavy cutscene/Bink transitions).
 const STATIC_COMPACT_MAX_COPIES: usize = 16;
 const STATIC_COMPACT_MAX_BYTES: u64 = 8 << 20;
 const STATIC_COMPACT_MAX_SCAN: usize = 64;
-const STATIC_COMPACT_PRESSURE_COPIES: usize = 48;
-const STATIC_COMPACT_PRESSURE_BYTES: u64 = 24 << 20;
-const STATIC_COMPACT_PRESSURE_SCAN: usize = 160;
+const STATIC_COMPACT_PRESSURE_COPIES: usize = 32;
+const STATIC_COMPACT_PRESSURE_BYTES: u64 = 16 << 20;
+const STATIC_COMPACT_PRESSURE_SCAN: usize = 128;
+const STATIC_COMPACT_BACKLOG_FLIGHTS: u64 = 4;
+const STATIC_COMPACT_BACKLOG_COPIES: usize = 4;
+const STATIC_COMPACT_BACKLOG_BYTES: u64 = 2 << 20;
+const STATIC_COMPACT_BACKLOG_SCAN: usize = 24;
 const STATIC_COMPACT_QUEUE_CAP: usize = 16_384;
+
+fn static_compact_budget(under_pressure: bool, flights_in_air: u64) -> (usize, u64, usize) {
+    if flights_in_air >= STATIC_COMPACT_BACKLOG_FLIGHTS {
+        (STATIC_COMPACT_BACKLOG_COPIES, STATIC_COMPACT_BACKLOG_BYTES, STATIC_COMPACT_BACKLOG_SCAN)
+    } else if under_pressure {
+        (STATIC_COMPACT_PRESSURE_COPIES, STATIC_COMPACT_PRESSURE_BYTES, STATIC_COMPACT_PRESSURE_SCAN)
+    } else {
+        (STATIC_COMPACT_MAX_COPIES, STATIC_COMPACT_MAX_BYTES, STATIC_COMPACT_MAX_SCAN)
+    }
+}
 
 fn static_compact_pressure_boost() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2009,10 +2044,10 @@ fn drain_static_compactions(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         return;
     }
     let under_pressure = static_compact_pressure_boost()
-        && crate::cardmem::figures().is_some_and(|f| f.used > f.target());
-    let max_copies = if under_pressure { STATIC_COMPACT_PRESSURE_COPIES } else { STATIC_COMPACT_MAX_COPIES };
-    let max_bytes = if under_pressure { STATIC_COMPACT_PRESSURE_BYTES } else { STATIC_COMPACT_MAX_BYTES };
-    let max_scan = if under_pressure { STATIC_COMPACT_PRESSURE_SCAN } else { STATIC_COMPACT_MAX_SCAN };
+        && (crate::cardmem::is_draining()
+            || crate::cardmem::figures().is_some_and(|f| f.used > f.target()));
+    let (max_copies, max_bytes, max_scan) =
+        static_compact_budget(under_pressure, crate::host::flights_in_air());
 
     let mut batch: Vec<u64> = Vec::new();
     {
@@ -2217,7 +2252,7 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let (resource, _) = structure_buffer(whole, label, false)?;
+                let (resource, _) = structure_buffer(whole, label, false, !compacted_pool)?;
                 crate::host::name(&resource, || format!("host {label}"));
                 // SAFETY: a live buffer.
                 let gpu = unsafe { resource.GetGPUVirtualAddress() };
@@ -2337,7 +2372,12 @@ const ASIDE_MOST: usize = 16;
 /// [`BLOCK_CHUNK`]; its card range is its whole size, and one set aside costs no memory) where
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
-fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
+fn structure_buffer(
+    size: u64,
+    what: &'static str,
+    reserved: bool,
+    transient: bool,
+) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
     loop {
@@ -2351,7 +2391,11 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                let kind = if !reserved { slab_heap_kind(size, rt_slab_4m_enabled()) } else { crate::heaps::Kind::Card };
+                let kind = if !reserved {
+                    slab_heap_kind(size, rt_slab_4m_enabled(), transient)
+                } else {
+                    Some(crate::heaps::Kind::Card)
+                };
                 (buffer_in_kind(kind, size, STATE, what)?, None)
             }
         };
@@ -2383,7 +2427,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     if ready().is_none() {
         return title(size);
     }
-    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true) else {
+    let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true, false) else {
         C[C_BLOCKS_TITLE].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -7506,12 +7550,22 @@ mod triangles_shader_tests {
     #[test]
     fn rt_slab_heap_kind_isolates_shared_slabs_only() {
         use super::{SLAB, TIGHT_SLAB, slab_heap_kind};
-        assert_eq!(slab_heap_kind(SLAB, true), crate::heaps::Kind::CardTilesFixed);
-        assert_eq!(slab_heap_kind(TIGHT_SLAB, true), crate::heaps::Kind::CardTilesFixed);
-        assert_eq!(slab_heap_kind(1 << 20, true), crate::heaps::Kind::CardTilesFixed);
-        assert_eq!(slab_heap_kind(SLAB, false), crate::heaps::Kind::Card);
-        assert_eq!(slab_heap_kind(SLAB + 256, true), crate::heaps::Kind::Card);
-        assert_eq!(slab_heap_kind(3 << 20, true), crate::heaps::Kind::Card);
+        // Permanent compacted slabs (<= 4 MiB) pack cleanly in 4 MiB CardTilesFixed heaps.
+        assert_eq!(slab_heap_kind(SLAB, true, false), Some(crate::heaps::Kind::CardTilesFixed));
+        assert_eq!(slab_heap_kind(TIGHT_SLAB, true, false), Some(crate::heaps::Kind::CardTilesFixed));
+        assert_eq!(slab_heap_kind(1 << 20, true, false), Some(crate::heaps::Kind::CardTilesFixed));
+        assert_eq!(slab_heap_kind(3 << 20, true, false), Some(crate::heaps::Kind::CardTilesFixed));
+        // Transient uncompacted slabs isolate into 1:1 CardRtTransient heaps so compaction frees DXGI VRAM immediately.
+        assert_eq!(slab_heap_kind(SLAB, true, true), Some(crate::heaps::Kind::CardRtTransient));
+        assert_eq!(slab_heap_kind(TIGHT_SLAB, true, true), Some(crate::heaps::Kind::CardRtTransient));
+        assert_eq!(slab_heap_kind(1 << 20, true, true), Some(crate::heaps::Kind::CardRtTransient));
+        // Large own-BLASes commit 1:1 (`None`) instead of pinning 32 MiB Kind::Card RT-scratch heaps.
+        assert_eq!(slab_heap_kind(SLAB + 256, true, false), None);
+        assert_eq!(slab_heap_kind(SLAB + 256, true, true), None);
+        assert_eq!(slab_heap_kind(3 << 20, true, true), None);
+        // Opt-out falls back to Kind::Card.
+        assert_eq!(slab_heap_kind(SLAB, false, false), Some(crate::heaps::Kind::Card));
+        assert_eq!(slab_heap_kind(SLAB, false, true), Some(crate::heaps::Kind::Card));
     }
 
     #[test]
@@ -7546,5 +7600,31 @@ mod triangles_shader_tests {
         assert!(full_tlas_for(false, Some("1")));
         assert_eq!(update_scratch(true, 4096, 1024), 4096);
         assert_eq!(update_scratch(false, 4096, 1024), 1024);
+    }
+
+    #[test]
+    fn static_compaction_throttles_under_heavy_gpu_flight_backlog() {
+        use super::{
+            STATIC_COMPACT_BACKLOG_BYTES, STATIC_COMPACT_BACKLOG_COPIES, STATIC_COMPACT_BACKLOG_FLIGHTS,
+            STATIC_COMPACT_BACKLOG_SCAN, STATIC_COMPACT_MAX_BYTES, STATIC_COMPACT_MAX_COPIES, STATIC_COMPACT_MAX_SCAN,
+            STATIC_COMPACT_PRESSURE_BYTES, STATIC_COMPACT_PRESSURE_COPIES, STATIC_COMPACT_PRESSURE_SCAN,
+            static_compact_budget,
+        };
+        assert_eq!(
+            static_compact_budget(false, 1),
+            (STATIC_COMPACT_MAX_COPIES, STATIC_COMPACT_MAX_BYTES, STATIC_COMPACT_MAX_SCAN)
+        );
+        assert_eq!(
+            static_compact_budget(true, 2),
+            (STATIC_COMPACT_PRESSURE_COPIES, STATIC_COMPACT_PRESSURE_BYTES, STATIC_COMPACT_PRESSURE_SCAN)
+        );
+        assert_eq!(
+            static_compact_budget(true, STATIC_COMPACT_BACKLOG_FLIGHTS),
+            (STATIC_COMPACT_BACKLOG_COPIES, STATIC_COMPACT_BACKLOG_BYTES, STATIC_COMPACT_BACKLOG_SCAN)
+        );
+        assert_eq!(
+            static_compact_budget(false, 7),
+            (STATIC_COMPACT_BACKLOG_COPIES, STATIC_COMPACT_BACKLOG_BYTES, STATIC_COMPACT_BACKLOG_SCAN)
+        );
     }
 }
