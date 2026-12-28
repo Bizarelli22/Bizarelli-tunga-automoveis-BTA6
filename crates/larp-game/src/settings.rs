@@ -241,6 +241,16 @@ pub enum When {
     Start(&'static str),
 }
 
+impl When {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Now => "now",
+            Self::Reset => "reset",
+            Self::Start(_) => "start",
+        }
+    }
+}
+
 /// The page of the menu and the section of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -367,10 +377,10 @@ impl PresetId {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Low => "Maximum native FPS: trims CPU draw distance/crowds/BVH and GPU shadows, GI, reflections, water and volumetrics.",
-            Self::Medium => "Balanced 8 GB VRAM sweet-spot: crisp lighting, shadows and water with smooth 6-core and RDNA2/RTX pacing.",
-            Self::High => "High PC fidelity: high shadows, GI, reflections, water, RT and 100% draw distance and population.",
-            Self::Ultra => "Maximum safe fidelity (12+ GB VRAM recommended; GI capped at high to prevent Series S blue light-bleed).",
+            Self::Low => "Maximum native FPS (+25-45% vs High): aggressively cuts shadows, GI, reflections, SSRO (1), volumetrics, water, grass (0.25), draw scale (60%) and crowds.",
+            Self::Medium => "Balanced 8 GB VRAM sweet-spot: full near-block detail (100% draw, crisp wires & rain) with trimmed far LOD/grass (0.5) and medium RT/volumetrics.",
+            Self::High => "High PC fidelity (10-12 GB VRAM): high shadows, GI, reflections, SSRO (4), water and full 100% world detail (RT local shadows safely capped at medium).",
+            Self::Ultra => "Maximum safe fidelity (16+ GB VRAM): 125% draw/crowds and ultra lighting/water/reflections (keeps known crash/bleed fields safely capped).",
         }
     }
 
@@ -398,16 +408,23 @@ impl PresetId {
 /// Resetting a preset to `default` restores all of these keys to `default`
 /// without altering resolution, upscaler, frame generation, or controls.
 pub const PRESET_LOW: &[(&str, &str)] = &[
-    // CPU + Draw / Population levers
+    // CPU + Draw / Asymmetric LOD / Population levers
     ("draw_scale", "60%"),
+    ("lod_scale", "0.5"),
+    ("grass_lod", "0.25"),
+    ("small_cull_threshold", "1"),
     ("crowd_density", "40%"),
     ("traffic_density", "50%"),
     ("bvh_quality", "low"),
     ("tree_quality", "low"),
     ("tree_tessellation_enabled", "off"),
     ("imposter_quality", "low"),
+    ("tex_lod_scale_slod2", "4"),
+    ("tex_lod_scale_slod3", "8"),
+    ("tex_lod_scale_slod4", "16"),
     ("vehicle_hd_count", "1"),
     ("vehicle_lod_bias", "-0.5"),
+    ("hair_quality", "low"),
     ("hair_simulation_quality", "low"),
     ("hair_gpu_memory_budget", "low"),
     ("max_tex_upgrades_per_frame", "5"),
@@ -417,6 +434,7 @@ pub const PRESET_LOW: &[(&str, &str)] = &[
     ("shadow_soft_shadows", "low"),
     ("shadow_grass_shadows", "low"),
     ("shadow_alpha_shadow_quality", "low"),
+    ("shadow_alpha_tinted_shadows", "off"),
     ("shadow_long_shadows", "off"),
     ("shadow_particle_shadows", "off"),
     ("directional_screen_space_shadow_quality", "0"),
@@ -447,6 +465,7 @@ pub const PRESET_LOW: &[(&str, &str)] = &[
     ("water_tessellation_quality", "low"),
     // Geometry, Materials & Effects
     ("particle_quality", "low"),
+    ("particle_lighting_quality", "low"),
     ("decal_quality", "low"),
     ("pom_quality", "low"),
     ("tessellation", "low"),
@@ -457,35 +476,46 @@ pub const PRESET_LOW: &[(&str, &str)] = &[
 ];
 
 pub const PRESET_MEDIUM: &[(&str, &str)] = &[
-    ("draw_scale", "80%"),
+    // Asymmetric "Whole Block + Sharp Horizon" profile: full near-block detail
+    // (100% draw, zero small-object culling so wires & rain stay intact) while
+    // trimming far SLOD2-4, grass distance (0.5) and distant RT shadow lights.
+    ("draw_scale", "100%"),
+    ("lod_scale", "1"),
+    ("grass_lod", "0.5"),
+    ("small_cull_threshold", "0.5"),
     ("crowd_density", "75%"),
     ("traffic_density", "85%"),
     ("bvh_quality", "medium"),
     ("tree_quality", "medium"),
     ("tree_tessellation_enabled", "off"),
     ("imposter_quality", "high"),
-    ("vehicle_hd_count", "3"),
+    ("tex_lod_scale_slod2", "8"),
+    ("tex_lod_scale_slod3", "16"),
+    ("tex_lod_scale_slod4", "32"),
+    ("vehicle_hd_count", "2"),
     ("vehicle_lod_bias", "0"),
+    ("hair_quality", "high"),
     ("hair_simulation_quality", "medium"),
-    ("hair_gpu_memory_budget", "medium"),
-    ("max_tex_upgrades_per_frame", "10"),
+    ("hair_gpu_memory_budget", "high"),
+    ("max_tex_upgrades_per_frame", "5"),
     ("directional_shadow_quality", "medium"),
     ("local_shadow_quality", "low"),
     ("shadow_soft_shadows", "medium"),
     ("shadow_grass_shadows", "medium"),
-    ("shadow_alpha_shadow_quality", "medium"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "off"),
     ("shadow_long_shadows", "off"),
     ("shadow_particle_shadows", "off"),
     ("directional_screen_space_shadow_quality", "1"),
     ("world_height_shadow_quality", "1"),
-    ("rt_directional_shadows", "medium"),
+    ("rt_directional_shadows", "low"),
     ("rt_local_shadows", "low"),
     ("rt_lod_light_shadows", "off"),
     ("rt_dynamic_shadows", "on"),
     ("global_illumination_quality", "medium"),
     ("lighting_quality", "medium"),
     ("reflection_quality", "medium"),
-    ("mirror_quality", "medium"),
+    ("mirror_quality", "low"),
     ("ssro_sample_count", "2"),
     ("subsurface_scatter_quality", "high"),
     ("alpha_transmission", "high"),
@@ -495,31 +525,39 @@ pub const PRESET_MEDIUM: &[(&str, &str)] = &[
     ("water_quality", "medium"),
     ("water_lighting_quality", "medium"),
     ("water_reflection_res_x", "512"),
-    ("water_reflection_res_y", "256"),
+    ("water_reflection_res_y", "512"),
     ("water_reflection_ssr", "on"),
-    ("water_simulation_quality", "medium"),
+    ("water_simulation_quality", "low"),
     ("water_surface_wave_sim_quality", "medium"),
     ("water_tessellation_quality", "medium"),
     ("particle_quality", "high"),
-    ("decal_quality", "medium"),
+    ("particle_lighting_quality", "medium"),
+    ("decal_quality", "low"),
     ("pom_quality", "medium"),
-    ("tessellation", "medium"),
+    ("tessellation", "low"),
     ("deepsurface_quality", "medium"),
-    ("fur_display_quality", "medium"),
+    ("fur_display_quality", "low"),
     ("timecycle_quality", "medium"),
     ("lens_flares_screen_res_div_exponent", "2"),
 ];
 
 pub const PRESET_HIGH: &[(&str, &str)] = &[
     ("draw_scale", "100%"),
+    ("lod_scale", "1"),
+    ("grass_lod", "1"),
+    ("small_cull_threshold", "0"),
     ("crowd_density", "100%"),
     ("traffic_density", "100%"),
     ("bvh_quality", "high"),
     ("tree_quality", "high"),
     ("tree_tessellation_enabled", "on"),
     ("imposter_quality", "high"),
+    ("tex_lod_scale_slod2", "12"),
+    ("tex_lod_scale_slod3", "24"),
+    ("tex_lod_scale_slod4", "48"),
     ("vehicle_hd_count", "4"),
     ("vehicle_lod_bias", "0"),
+    ("hair_quality", "high"),
     ("hair_simulation_quality", "high"),
     ("hair_gpu_memory_budget", "high"),
     ("max_tex_upgrades_per_frame", "20"),
@@ -528,12 +566,14 @@ pub const PRESET_HIGH: &[(&str, &str)] = &[
     ("shadow_soft_shadows", "high"),
     ("shadow_grass_shadows", "high"),
     ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
     ("shadow_long_shadows", "on"),
     ("shadow_particle_shadows", "on"),
     ("directional_screen_space_shadow_quality", "2"),
     ("world_height_shadow_quality", "2"),
     ("rt_directional_shadows", "high"),
-    ("rt_local_shadows", "high"),
+    // Safely capped at `medium`: `high`/`ultra` causes known title crashes.
+    ("rt_local_shadows", "medium"),
     ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     ("global_illumination_quality", "high"),
@@ -555,6 +595,7 @@ pub const PRESET_HIGH: &[(&str, &str)] = &[
     ("water_surface_wave_sim_quality", "high"),
     ("water_tessellation_quality", "high"),
     ("particle_quality", "high"),
+    ("particle_lighting_quality", "high"),
     ("decal_quality", "high"),
     ("pom_quality", "high"),
     ("tessellation", "high"),
@@ -566,28 +607,39 @@ pub const PRESET_HIGH: &[(&str, &str)] = &[
 
 pub const PRESET_ULTRA: &[(&str, &str)] = &[
     ("draw_scale", "125%"),
+    ("lod_scale", "1.5"),
+    ("grass_lod", "1.5"),
+    ("small_cull_threshold", "0"),
     ("crowd_density", "125%"),
     ("traffic_density", "125%"),
     ("bvh_quality", "ultra"),
     ("tree_quality", "ultra"),
     ("tree_tessellation_enabled", "on"),
     ("imposter_quality", "ultra"),
+    ("tex_lod_scale_slod2", "16"),
+    ("tex_lod_scale_slod3", "32"),
+    ("tex_lod_scale_slod4", "64"),
     ("vehicle_hd_count", "6"),
     ("vehicle_lod_bias", "0.5"),
+    ("hair_quality", "ultra"),
     ("hair_simulation_quality", "ultra"),
     ("hair_gpu_memory_budget", "ultra"),
     ("max_tex_upgrades_per_frame", "40"),
     ("directional_shadow_quality", "ultra"),
-    ("local_shadow_quality", "ultra"),
+    // Safely capped at `high`: `ultra` crashes at 4K output.
+    ("local_shadow_quality", "high"),
     ("shadow_soft_shadows", "ultra"),
     ("shadow_grass_shadows", "ultra"),
-    ("shadow_alpha_shadow_quality", "ultra"),
+    // See-through shadows (foliage/hair/wires) are empirically sharpest at `high`, not `ultra`.
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
     ("shadow_long_shadows", "on"),
     ("shadow_particle_shadows", "on"),
     ("directional_screen_space_shadow_quality", "3"),
     ("world_height_shadow_quality", "3"),
     ("rt_directional_shadows", "ultra"),
-    ("rt_local_shadows", "ultra"),
+    // Safely capped at `medium`: `high`/`ultra` causes known title crashes.
+    ("rt_local_shadows", "medium"),
     ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     // Kept at `high` even in Ultra to prevent the known Series S blue light-bleed artifact;
@@ -611,6 +663,7 @@ pub const PRESET_ULTRA: &[(&str, &str)] = &[
     ("water_surface_wave_sim_quality", "ultra"),
     ("water_tessellation_quality", "ultra"),
     ("particle_quality", "ultra"),
+    ("particle_lighting_quality", "ultra"),
     ("decal_quality", "ultra"),
     ("pom_quality", "ultra"),
     ("tessellation", "ultra"),
@@ -874,13 +927,21 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "frame_rate",
         page: Page::Picture,
-        label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        label: "FPS cap (display)",
+        about: "Target display frame-rate cap (60 locks displayed FPS to 60 even with 2x Frame Generation, keeping menus at 60 FPS; raise to 120/144 for high-refresh monitors).",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("90", 90.0),
+            c("120", 120.0),
+            c("144", 144.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -915,7 +976,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening strength for the upscaled picture (off to 1.0): runs AMD RCAS or CAS under DLSS, FSR's own RCAS under FSR, none with the title's own upscaler.",
+        about: "Sharpening strength for the upscaled picture (off to 1.0): runs HDR-safe AMD RCAS or CAS on DLSS and XeSS, FSR's own RCAS on FSR.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -936,8 +997,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "upscaler_sharpener",
         page: Page::Picture,
-        label: "DLSS sharpener",
-        about: "Sharpening filter used with DLSS: AMD RCAS (anti-ringing + denoise, default) or AMD CAS (contrast-adaptive micro-contrast). Switches live.",
+        label: "RCAS / CAS filter",
+        about: "Post-upscale sharpening filter used with DLSS and XeSS: AMD RCAS (anti-ringing + denoise, default) or AMD CAS (micro-contrast). Switches live.",
         target: Target::Sharpener,
         choices: &[c("rcas", 0.0), c("cas", 1.0)],
         when: When::Now,
@@ -1087,7 +1148,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "draw_scale",
         page: Page::Picture,
         label: "Draw distance scale",
-        about: "Scales object and grass detail distances and raises small-object culling below 100% to cut CPU draw calls live.",
+        about: "Scales object and grass detail distances live. Small-object culling only activates below 70% so nearby wires and rain stay intact.",
         target: Target::DrawScale,
         choices: DRAW_SCALE,
         when: When::Now,
@@ -1216,7 +1277,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("hair_quality", "Hair quality", "Quality of character hair rendering.", 0x4b0, Kind::I32, QUALITY, When::Reset),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
-    untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
+    untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights (avoid ultra at 4K — known title crash).", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
     untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
@@ -1260,7 +1321,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights (keep at low or medium; high/ultra crashes the title).", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -1421,7 +1482,8 @@ mod tests {
         }
 
         // Verify strict quality monotonicity across Low <= Medium <= High <= Ultra.
-        // (`lens_flares_screen_res_div_exponent` is an inverse divisor: lower value = higher res.)
+        // (`lens_flares_screen_res_div_exponent` and `small_cull_threshold` are inverse:
+        // lower value = higher resolution / keeps smaller nearby objects like wires and rain.)
         for i in 0..base_keys.len() {
             let key = base_keys[i];
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
@@ -1432,16 +1494,35 @@ mod tests {
                     def.choices.iter().find(|c| c.text == txt).unwrap().value
                 })
                 .collect();
-            if key == "lens_flares_screen_res_div_exponent" {
+            if matches!(key, "lens_flares_screen_res_div_exponent" | "small_cull_threshold") {
                 assert!(
                     vals.windows(2).all(|w| w[0] >= w[1]),
-                    "{key} must decrease divisor from Low to Ultra: {vals:?}"
+                    "{key} must decrease from Low to Ultra: {vals:?}"
                 );
             } else {
                 assert!(
                     vals.windows(2).all(|w| w[0] <= w[1]),
                     "{key} must be monotonically non-decreasing from Low to Ultra: {vals:?}"
                 );
+            }
+        }
+        // Crash-risk safety guards: no canonical preset may ship known title crash values.
+        for preset in PresetId::ALL {
+            for &(key, val) in preset.entries() {
+                if key == "rt_local_shadows" {
+                    assert!(
+                        matches!(val, "low" | "medium"),
+                        "preset {:?} must cap rt_local_shadows at medium (got {val})",
+                        preset
+                    );
+                }
+                if key == "local_shadow_quality" {
+                    assert_ne!(
+                        val, "ultra",
+                        "preset {:?} must not set local_shadow_quality = ultra (4K crash)",
+                        preset
+                    );
+                }
             }
         }
         assert_eq!(PresetId::parse("low"), Some(PresetId::Low));

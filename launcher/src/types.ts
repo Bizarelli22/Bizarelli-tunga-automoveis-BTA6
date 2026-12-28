@@ -55,6 +55,8 @@ export interface LaunchOptions {
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
+  graphicsBackend: 'd3d12' | 'vulkan'
+  hostWaveMode: 'auto' | '32'
   weatherFix: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
@@ -103,7 +105,20 @@ export interface Definition {
   defaultDetail: string | null
   advanced: boolean
   launchOnly: boolean
+  when: 'now' | 'reset' | 'start'
   impact: SettingImpact
+}
+
+export interface LauncherSyncPayload {
+  resolution: string | null
+  restartRequired: boolean
+  restartKeys: string[]
+}
+
+export interface SettingsAuditReport {
+  duplicateKeys: string[]
+  riskyIssues: string[]
+  fixable: boolean
 }
 
 export interface Bootstrap {

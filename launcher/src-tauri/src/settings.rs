@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
@@ -43,6 +43,7 @@ pub struct Definition {
     default_detail: Option<&'static str>,
     advanced: bool,
     launch_only: bool,
+    when: &'static str,
     impact: ImpactInfo,
 }
 
@@ -60,6 +61,7 @@ pub fn definitions() -> Vec<Definition> {
                 default_detail: def.target.layer_default(),
                 advanced: def.page == Page::Untested,
                 launch_only: def.at_launch(),
+                when: def.when.as_str(),
                 impact: ImpactInfo {
                     cpu: imp.cpu.as_str(),
                     gpu: imp.gpu.as_str(),
@@ -325,9 +327,196 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
     Ok(parse(&after))
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherSyncPayload {
+    pub resolution: Option<String>,
+    pub restart_required: bool,
+    pub restart_keys: Vec<String>,
+}
+
+/// Consumes `7952987A/launcher-sync.json` written by the in-game F10 menu on
+/// Apply, returning its payload and removing the sidecar atomically.
+pub fn consume_launcher_sync(data_dir: &Path) -> Result<Option<LauncherSyncPayload>> {
+    let sync_path = data_dir.join("7952987A").join("launcher-sync.json");
+    let text = match fs::read_to_string(&sync_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("Reading {}", sync_path.display())),
+    };
+    let parsed: LauncherSyncPayload = serde_json::from_str(&text)
+        .with_context(|| format!("Parsing {}", sync_path.display()))?;
+    let _ = fs::remove_file(&sync_path);
+    Ok(Some(parsed))
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsAuditReport {
+    pub duplicate_keys: Vec<String>,
+    pub risky_issues: Vec<String>,
+    pub fixable: bool,
+}
+
+fn is_4k_resolution(resolution: &str) -> bool {
+    resolution
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+        .is_some_and(|(w, h)| w >= 3840 || h >= 2160)
+}
+
+/// Read-only audit of `settings.ini` against duplicate keys and known crash/bleed
+/// traps for the active console profile and resolution (e.g. 4K + Series S,
+/// `rt_local_shadows >= high`, `local_shadow_quality = ultra` in 4K).
+pub fn audit_settings_ini(
+    data_dir: &Path,
+    console: &str,
+    resolution: &str,
+) -> Result<SettingsAuditReport> {
+    let text = read_optional(&path(data_dir))?;
+    let mut seen = HashSet::new();
+    let mut duplicate_keys = Vec::new();
+    for (key, _) in text.trim_start_matches('\u{feff}').lines().filter_map(entry) {
+        let low = key.to_ascii_lowercase();
+        if !seen.insert(low.clone()) && !duplicate_keys.contains(&low) {
+            duplicate_keys.push(low);
+        }
+    }
+    let vals = parse(&text);
+    let mut risky_issues = Vec::new();
+    let is_4k = is_4k_resolution(resolution);
+    if is_4k && console == "series-s" {
+        risky_issues.push(
+            "4K com perfil Series S pode crashar nativamente — troque o Console para Series X (12+ GB VRAM)."
+                .to_owned(),
+        );
+    }
+    if matches!(
+        vals.get("rt_local_shadows").map(String::as_str),
+        Some("high" | "ultra")
+    ) {
+        risky_issues.push(
+            "rt_local_shadows = high/ultra causa crash nativo conhecido — reduza para medium ou low."
+                .to_owned(),
+        );
+    }
+    if is_4k && vals.get("local_shadow_quality").map(String::as_str) == Some("ultra") {
+        risky_issues.push(
+            "local_shadow_quality = ultra em 4K causa crash nativo — reduza para high.".to_owned(),
+        );
+    }
+    if console == "series-s"
+        && vals.get("global_illumination_quality").map(String::as_str) == Some("ultra")
+    {
+        risky_issues.push(
+            "global_illumination_quality = ultra no Series S causa vazamento de luz azul — reduza para high."
+                .to_owned(),
+        );
+    }
+    if vals
+        .get("manual_mip_bias")
+        .and_then(|v| v.parse::<f32>().ok())
+        .is_some_and(|v| v < 0.0)
+    {
+        risky_issues.push(
+            "manual_mip_bias negativo gera double-bias com FSR/XeSS/DLSS (fios desfiando/cintilação) — deixe em Auto."
+                .to_owned(),
+        );
+    }
+    let fixable = !duplicate_keys.is_empty() || !risky_issues.is_empty();
+    Ok(SettingsAuditReport {
+        duplicate_keys,
+        risky_issues,
+        fixable,
+    })
+}
+
+/// Backs up `settings.ini` to `settings.ini.bak`, deduplicates all keys, and caps
+/// known crash/double-bias overrides safely in one atomic write.
+pub fn sanitize_settings_ini(
+    data_dir: &Path,
+    console: &str,
+    resolution: &str,
+) -> Result<Values> {
+    let ini = path(data_dir);
+    let before = read_optional(&ini)?;
+    if !before.is_empty() {
+        atomic_write(&ini.with_extension("ini.bak"), before.as_bytes())?;
+    }
+    let vals = parse(&before);
+    let mut fixes = Values::new();
+    let is_4k = is_4k_resolution(resolution);
+    if matches!(
+        vals.get("rt_local_shadows").map(String::as_str),
+        Some("high" | "ultra")
+    ) {
+        fixes.insert("rt_local_shadows".into(), "medium".into());
+    }
+    if is_4k && vals.get("local_shadow_quality").map(String::as_str) == Some("ultra") {
+        fixes.insert("local_shadow_quality".into(), "high".into());
+    }
+    if console == "series-s"
+        && vals.get("global_illumination_quality").map(String::as_str) == Some("ultra")
+    {
+        fixes.insert("global_illumination_quality".into(), "high".into());
+    }
+    if vals
+        .get("manual_mip_bias")
+        .and_then(|v| v.parse::<f32>().ok())
+        .is_some_and(|v| v < 0.0)
+    {
+        fixes.insert("manual_mip_bias".into(), DEFAULT.into());
+    }
+    // Rewriting deduplicates every key present in `fixes` plus all duplicate lines
+    // via a canonical pass over parsed keys.
+    for (k, v) in &vals {
+        fixes.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    save(data_dir, &fixes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_and_sanitize_remove_duplicates_and_crash_traps_and_consume_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let ini = path(temp.path());
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        fs::write(
+            &ini,
+            "[picture]\nframe_rate = 30\nframe_rate = 60\n[untested]\nrt_local_shadows = ultra\nlocal_shadow_quality = ultra\nmanual_mip_bias = -0.5\n",
+        )
+        .unwrap();
+
+        let report = audit_settings_ini(temp.path(), "series-s", "3840x2160").unwrap();
+        assert_eq!(report.duplicate_keys, vec!["frame_rate".to_owned()]);
+        assert!(report.risky_issues.len() >= 4, "{:?}", report.risky_issues);
+        assert!(report.fixable);
+
+        let cleaned = sanitize_settings_ini(temp.path(), "series-s", "3840x2160").unwrap();
+        assert_eq!(cleaned.get("rt_local_shadows").map(String::as_str), Some("medium"));
+        assert_eq!(cleaned.get("local_shadow_quality").map(String::as_str), Some("high"));
+        assert!(!cleaned.contains_key("manual_mip_bias"));
+        assert!(ini.with_extension("ini.bak").is_file());
+        let after = audit_settings_ini(temp.path(), "series-x", "3840x2160").unwrap();
+        assert!(after.duplicate_keys.is_empty());
+        assert!(after.risky_issues.is_empty());
+
+        // launcher-sync.json roundtrip & atomic consume.
+        let sync_file = temp.path().join("7952987A").join("launcher-sync.json");
+        fs::write(
+            &sync_file,
+            r#"{"resolution":"2560x1440","restartRequired":true,"restartKeys":["resolution","vignette"]}"#,
+        )
+        .unwrap();
+        let payload = consume_launcher_sync(temp.path()).unwrap().unwrap();
+        assert_eq!(payload.resolution.as_deref(), Some("2560x1440"));
+        assert!(payload.restart_required);
+        assert_eq!(payload.restart_keys.len(), 2);
+        assert!(!sync_file.exists());
+    }
 
     #[test]
     fn noops_are_excluded_from_launcher_definitions_and_presets_round_trip() {

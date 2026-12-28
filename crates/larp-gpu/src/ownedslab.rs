@@ -232,14 +232,19 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     }
     let tight = crate::cardmem::tight_budget();
     let figures = if tight { crate::cardmem::figures() } else { None };
-    // Only tighten slab size/slack when card VRAM is actively above target so
-    // world-load and normal gameplay keep full 16 MiB batching with zero extra
-    // kernel CreateHeap/CreateCommittedResource calls on the render thread.
-    let under_pressure = figures.is_some_and(|f| f.used > f.target());
+    let vstate = crate::cardmem::vram_state();
+    // Tighten slab size/slack whenever card VRAM enters Tight/Drain (any VRAM tier,
+    // including 12 GB in 1440p/4K) or exceeds target on <= 8 GB cards, so normal
+    // gameplay keeps 16 MiB batching while pressure halves slab pinning.
+    let under_pressure = matches!(
+        vstate,
+        crate::cardmem::VramState::Tight | crate::cardmem::VramState::Drain
+    ) || figures.is_some_and(|f| f.used > f.target());
     let heap_bytes = if under_pressure { HEAP_PRESSURE } else { HEAP };
-    // Under severe VRAM oversubscription (> target + 256 MiB), stop creating new
-    // multi-MiB bump slabs so surviving small copies never pin extra VRAM.
-    let allow_new_heap = !figures.is_some_and(|f| f.used > f.target().saturating_add(256 << 20));
+    // Under active WDDM Drain or severe VRAM oversubscription (> target + 256 MiB),
+    // stop creating new multi-MiB bump slabs so surviving copies never pin idle VRAM.
+    let allow_new_heap = vstate != crate::cardmem::VramState::Drain
+        && !figures.is_some_and(|f| f.used > f.target().saturating_add(256 << 20));
     let out = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())

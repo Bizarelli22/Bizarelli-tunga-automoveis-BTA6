@@ -172,9 +172,9 @@ fn easing() -> Easing {
     })
 }
 
-/// Minimum automatic easing (Quality's): ensures Native AA and Ultra Quality
-/// sample crisp (~-0.42 relative to output) without oversharpening/moire.
-const QUALITY_EASING: f32 = 0.58;
+/// Minimum automatic easing (Quality/UQ): keeps faces, skin pores, hair and wires
+/// crisp (~-1.00 host bias under Quality/UQ) without -1.58/-2.0 oversharpening moire.
+const QUALITY_EASING: f32 = 0.35;
 
 fn auto_easing(secondary: f32) -> f32 {
     let x = (-(secondary + 1.0)).max(0.0);

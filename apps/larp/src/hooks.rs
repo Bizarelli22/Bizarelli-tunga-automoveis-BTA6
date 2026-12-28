@@ -3093,7 +3093,9 @@ static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
 
 static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD_SCENARIO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC_PARKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
 
 macro_rules! pop_density_hook {
     ($name:ident, $orig:ident, $scale:ident) => {
@@ -3116,9 +3118,9 @@ macro_rules! pop_density_hook {
 
 pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
 pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
-pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD_SCENARIO);
 pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
-pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC_PARKED);
 
 fn install_population_group(
     specs: &[(&str, &larp_game::hooks::Function, usize, &AtomicUsize)],
@@ -3176,7 +3178,13 @@ pub fn population(blake3_hex: &str, base: usize) {
         );
     }
     larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
-    larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+    larp_hle::population::set_hook_targets(
+        &HOOK_CROWD_CAP,
+        &HOOK_CROWD,
+        &HOOK_CROWD_SCENARIO,
+        &HOOK_TRAFFIC,
+        &HOOK_TRAFFIC_PARKED,
+    );
 }
 
 #[cfg(test)]

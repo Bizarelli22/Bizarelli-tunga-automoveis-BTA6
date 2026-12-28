@@ -115,11 +115,11 @@ fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context) {
         Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
     );
     const SPECS: &[(&str, u64, f32, f32, Option<f32>)] = &[
-        ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0, Some(0.50)),
+        ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0, Some(0.25)),
         ("LARP_FSR_REACTIVE_SCALE", KEY_REACTIVENESS_SCALE, 0.0, 4.0, Some(1.00)),
         ("LARP_FSR_SHADING_CHANGE_SCALE", KEY_SHADING_CHANGE_SCALE, 0.0, 4.0, None),
         ("LARP_FSR_ACCUMULATION_PER_FRAME", KEY_ACCUMULATION_ADDED_PER_FRAME, 0.05, 1.0, None),
-        ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0, Some(-0.04)),
+        ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0, None),
     ];
     for &(env_name, key, min_v, max_v, default_val) in SPECS {
         let (mut val, source) = match std::env::var(env_name) {
@@ -296,6 +296,49 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// place of its console's, and a message callback of ours (the title gives
 /// none). Returns the context and the runtime's result; a refused context
 /// has no runtime, and its dispatches record nothing.
+/// Resolves the FidelityFX upscaler provider override:
+/// - Explicit `LARP_FSR_VERSION` (`"3.1"`, `"4.1"`, `"2.3"`, etc.) wins.
+/// - `"auto"` / `"default"` lets the loader pick its newest version (e.g. FSR 4.1.2).
+/// - When unset on non-RDNA4 GPUs (RDNA2/RDNA3/NVIDIA/Intel), automatically picks
+///   native `3.1.x` (FSR 3.1.6) so non-RDNA4 cards avoid the slow emulated FSR 4.1
+///   fallback (~+6 to +9 native FPS, -174 MB VRAM, -18 ms max frame time on RX 6600).
+/// - On RDNA4 (`RX 90xx`), leaves the loader's default (hardware FSR 4.1.2).
+fn select_version_override(
+    offered: &[(u64, String)],
+    env_raw: Option<&str>,
+    is_rdna4: bool,
+) -> Option<(u64, String, &'static str)> {
+    if let Some(raw) = env_raw {
+        let prefix = raw.trim();
+        if prefix.is_empty() || prefix.eq_ignore_ascii_case("auto") || prefix.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        return pick_version_by_prefix(offered, prefix).map(|(id, name)| (id, name, "LARP_FSR_VERSION"));
+    }
+    if !is_rdna4 {
+        return pick_version_by_prefix(offered, "3.1")
+            .map(|(id, name)| (id, name, "auto non-RDNA4 native FSR 3.1 (set LARP_FSR_VERSION=auto for 4.x)"));
+    }
+    None
+}
+
+fn requested_version_override() -> Option<(u64, String, &'static str)> {
+    let env_val = std::env::var("LARP_FSR_VERSION").ok();
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    select_version_override(&offered, env_val.as_deref(), larp_shader::emit::host_is_rdna4())
+}
+
+fn pick_version_by_prefix(offered: &[(u64, String)], prefix: &str) -> Option<(u64, String)> {
+    let p = prefix.trim();
+    offered
+        .iter()
+        .find(|(_, name)| {
+            name.eq_ignore_ascii_case(p)
+                || name.strip_prefix(p).is_some_and(|rest| rest.starts_with('.'))
+        })
+        .cloned()
+}
+
 pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let _zone = larp_tracy::zone!("upscaler: FSR context");
     // SAFETY: the title's description of this type.
@@ -313,8 +356,23 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
+    let version_override = requested_version_override();
+    let mut override_desc = version_override.as_ref().map(|(id, _, _)| ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version_id: *id,
+    });
+    if let Some(ov) = override_desc.as_mut() {
+        if version.is_some() {
+            version_desc.header.next = &mut ov.header;
+            backend.header.next = &mut version_desc.header;
+        } else {
+            backend.header.next = &mut ov.header;
+        }
+    } else if version.is_some() {
         backend.header.next = &mut version_desc.header;
+    }
+    if let Some((_, ref chosen, reason)) = version_override {
+        tracing::info!(version = %chosen, reason, "FSR: selecting FidelityFX upscaler provider version");
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -777,5 +835,31 @@ mod tests {
         let prev = total;
         total += 4_500;
         assert!(!check_draw_menu_exit(prev, total, &mut streak));
+    }
+
+    #[test]
+    fn fsr_version_prefix_matching_is_exact_on_dot_boundaries() {
+        let offered = vec![
+            (401, "4.1.2".to_owned()),
+            (316, "3.1.6".to_owned()),
+            (234, "2.3.4".to_owned()),
+        ];
+        assert_eq!(pick_version_by_prefix(&offered, "3"), Some((316, "3.1.6".to_owned())));
+        assert_eq!(pick_version_by_prefix(&offered, "3.1"), Some((316, "3.1.6".to_owned())));
+        assert_eq!(pick_version_by_prefix(&offered, "3.1.6"), Some((316, "3.1.6".to_owned())));
+        assert_eq!(pick_version_by_prefix(&offered, "4"), Some((401, "4.1.2".to_owned())));
+        assert_eq!(pick_version_by_prefix(&offered, "3.10"), None);
+        assert_eq!(pick_version_by_prefix(&offered, "5"), None);
+        // Non-RDNA4 automatically picks native 3.1.6; RDNA4 keeps loader default (4.1.2).
+        assert_eq!(
+            select_version_override(&offered, None, false).map(|(id, n, _)| (id, n)),
+            Some((316, "3.1.6".to_owned()))
+        );
+        assert_eq!(select_version_override(&offered, None, true), None);
+        assert_eq!(select_version_override(&offered, Some("auto"), false), None);
+        assert_eq!(
+            select_version_override(&offered, Some("4.1"), false).map(|(id, n, _)| (id, n)),
+            Some((401, "4.1.2".to_owned()))
+        );
     }
 }

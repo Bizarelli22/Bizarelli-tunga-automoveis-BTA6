@@ -216,6 +216,15 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
+    /// Staged multi-setting batch edits (`opt_index -> Pick`) for `When::Reset`
+    /// and `When::Start` options so multiple changes commit in 1 atomic write
+    /// and 1 frame reset via the Apply action.
+    staged: std::collections::BTreeMap<usize, Pick>,
+    /// Staged next-launch resolution choice (`None` = unchanged, `Some(None)` = default,
+    /// `Some(Some("2560x1440"))` = explicit resolution synced to Launcher).
+    staged_resolution: Option<Option<String>>,
+    /// Persisted next-launch resolution synced to Launcher during this session.
+    synced_resolution: Option<String>,
     /// While listening for a key or Mouse1..Mouse5 click to rebind.
     rebind: Option<Rebind>,
     /// Swallow keys until all keys are released after a rebind finishes.
@@ -230,20 +239,35 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
+impl Menu {
+    fn pending_count(&self) -> usize {
+        self.staged.len() + usize::from(self.staged_resolution.is_some())
+    }
+}
+
 /// Row items on the Picture / Untested pages.
 #[derive(Clone, Copy, Debug)]
 enum SettingsRow {
+    Apply,
     Preset,
+    Resolution(usize),
     Opt(usize),
 }
 
-/// The rows of settings page `page`: page 0 (Graphics) leads with the
-/// canonical Quality Preset switcher, followed by non-launch, non-ini-only
-/// options on that page.
+/// The rows of settings page `page`: when staged batch edits exist, leads with
+/// the atomic `Apply` row; page 0 (Graphics) includes the canonical Quality
+/// Preset switcher and next-start Resolution selector (synced to Launcher),
+/// followed by non-launch, non-ini-only options on that page.
 fn settings_rows(s: &State, page: usize) -> Vec<SettingsRow> {
     let mut rows = Vec::new();
+    if s.menu.pending_count() > 0 {
+        rows.push(SettingsRow::Apply);
+    }
     if page == 0 {
         rows.push(SettingsRow::Preset);
+        if let Some(res_idx) = s.opts.iter().position(|o| o.def.key == "resolution") {
+            rows.push(SettingsRow::Resolution(res_idx));
+        }
     }
     for i in 0..s.opts.len() {
         if s.opts[i].def.page == PAGES[page]
@@ -982,6 +1006,9 @@ fn act_on(s: &mut State, act: u32) {
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         match row_item {
+            SettingsRow::Apply => {
+                s.menu.edit = None;
+            }
             SettingsRow::Preset => {
                 let n = PresetId::ALL.len() + 1;
                 if act & (UP | LEFT) != 0 {
@@ -990,7 +1017,36 @@ fn act_on(s: &mut State, act: u32) {
                     s.menu.edit = Some((e + 1) % n);
                 } else if act & CONFIRM != 0 {
                     s.menu.edit = None;
+                    s.menu.staged.clear();
                     apply_preset_batch(s, preset_from_choice(e));
+                } else if act & BACK != 0 {
+                    s.menu.edit = None;
+                }
+            }
+            SettingsRow::Resolution(res_idx) => {
+                let def = s.opts[res_idx].def;
+                let n = def.choices.len() + 1;
+                if act & (UP | LEFT) != 0 {
+                    s.menu.edit = Some((e + n - 1) % n);
+                } else if act & (DOWN | RIGHT) != 0 {
+                    s.menu.edit = Some((e + 1) % n);
+                } else if act & CONFIRM != 0 {
+                    s.menu.edit = None;
+                    let chosen = pick(e).map(|i| def.choices[i].text.to_owned());
+                    let current = s
+                        .menu
+                        .synced_resolution
+                        .as_deref()
+                        .or_else(|| s.opts[res_idx].env.as_ref().map(|(t, _)| t.as_str()));
+                    if chosen.as_deref() == current {
+                        s.menu.staged_resolution = None;
+                    } else {
+                        s.menu.staged_resolution = Some(chosen);
+                        s.menu.note = Some(format!(
+                            "Resolucao na fila ({} pendente(s)). Selecione 'Aplicar' no topo para salvar no Launcher.",
+                            s.menu.pending_count()
+                        ));
+                    }
                 } else if act & BACK != 0 {
                     s.menu.edit = None;
                 }
@@ -1005,7 +1061,21 @@ fn act_on(s: &mut State, act: u32) {
                 } else if act & CONFIRM != 0 {
                     s.menu.edit = None;
                     if !hidden(def, e) {
-                        change(s, o, pick(e));
+                        let to = pick(e);
+                        let when = s.opts[o].when(s.live);
+                        if matches!(when, When::Now) && s.menu.pending_count() == 0 {
+                            change(s, o, to);
+                        } else if s.opts[o].wanted == to {
+                            s.menu.staged.remove(&o);
+                            s.menu.note = Some(format!("{} voltou ao valor salvo.", def.label));
+                        } else {
+                            s.menu.staged.insert(o, to);
+                            s.menu.note = Some(format!(
+                                "{} na fila ({} pendente(s)). Selecione 'Aplicar' no topo para gravar tudo em 1 lote.",
+                                def.label,
+                                s.menu.pending_count()
+                            ));
+                        }
                     }
                 } else if act & BACK != 0 {
                     s.menu.edit = None;
@@ -1022,11 +1092,38 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
+    } else if act & RESET_ROW != 0 && s.menu.pending_count() > 0 {
+        let n = s.menu.pending_count();
+        s.menu.staged.clear();
+        s.menu.staged_resolution = None;
+        s.menu.note = Some(format!("{n} alteracao(oes) pendente(s) descartada(s)."));
+        if s.menu.cursor[page] > 0 {
+            s.menu.cursor[page] -= 1;
+        }
     } else if act & CONFIRM != 0 {
         match row_item {
+            SettingsRow::Apply => {
+                commit_staged_batch(s);
+                s.menu.cursor[page] = 0;
+                s.menu.top[page] = 0;
+            }
             SettingsRow::Preset => {
                 let (active_idx, _) = detect_active_preset(s);
                 s.menu.edit = Some(active_idx.unwrap_or(2));
+            }
+            SettingsRow::Resolution(res_idx) => {
+                let def = s.opts[res_idx].def;
+                let cur_text = s
+                    .menu
+                    .staged_resolution
+                    .as_ref()
+                    .and_then(|o| o.as_deref())
+                    .or(s.menu.synced_resolution.as_deref())
+                    .or_else(|| s.opts[res_idx].env.as_ref().map(|(t, _)| t.as_str()));
+                let cur_idx = cur_text
+                    .and_then(|txt| def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(txt)))
+                    .map_or(0, |i| i + 1);
+                s.menu.edit = Some(cur_idx);
             }
             SettingsRow::Opt(o) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => {
@@ -1034,7 +1131,10 @@ fn act_on(s: &mut State, act: u32) {
                         "Fixed by {var} in the environment: not changed here."
                     ))
                 }
-                None => s.menu.edit = Some(index(s.opts[o].wanted)),
+                None => {
+                    let cur = s.menu.staged.get(&o).copied().unwrap_or(s.opts[o].wanted);
+                    s.menu.edit = Some(index(cur));
+                }
             },
         }
     } else if act & BACK != 0 {
@@ -1048,6 +1148,85 @@ fn act_on(s: &mut State, act: u32) {
         *top = at;
     } else if at >= *top + VISIBLE {
         *top = at + 1 - VISIBLE;
+    }
+}
+
+/// Commits all staged batch edits in one deduplicated atomic `settings.ini` write,
+/// at most one frame reset, and writes `launcher-sync.json` whenever any option
+/// requires a restart (including `resolution`) so the external Launcher updates
+/// automatically and the player only needs to press Play.
+fn commit_staged_batch(s: &mut State) {
+    let staged = std::mem::take(&mut s.menu.staged);
+    let staged_res = s.menu.staged_resolution.take();
+    let mut changed_count = 0usize;
+    let mut queued_block = false;
+    let mut restart_keys: Vec<String> = Vec::new();
+
+    for (o, to) in staged {
+        let def = s.opts[o].def;
+        if s.opts[o].wanted == to {
+            continue;
+        }
+        s.opts[o].wanted = to;
+        let text = to.map_or("default", |i| def.choices[i].text);
+        s.file.set(def.key, text, def.page);
+        let when = s.opts[o].when(s.live);
+        match when {
+            When::Now | When::Reset if !def.target.in_block() => {
+                s.opts[o].running = to;
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+            }
+            When::Now | When::Reset => {
+                s.opts[o].queued = Some(to);
+                queued_block = true;
+            }
+            When::Start(_) => {
+                restart_keys.push(def.key.to_owned());
+            }
+        }
+        changed_count += 1;
+    }
+    if queued_block {
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    let mut res_sync: Option<String> = None;
+    if let Some(chosen) = staged_res {
+        let next = chosen.unwrap_or_else(|| "default".to_owned());
+        s.menu.synced_resolution = Some(next.clone());
+        res_sync = Some(next);
+        restart_keys.push("resolution".to_owned());
+        changed_count += 1;
+    }
+
+    if changed_count == 0 {
+        s.menu.note = Some("Nenhuma alteracao pendente para aplicar.".to_owned());
+        return;
+    }
+
+    let ini_status = if !s.writable {
+        format!("nao salvo ({} ilegivel)", s.path.display())
+    } else {
+        match save(&s.path, &s.file.text()) {
+            Ok(()) => "settings.ini salvo sem duplicatas".to_owned(),
+            Err(e) => format!("falha ao salvar ({e})"),
+        }
+    };
+    let _ = super::write_launcher_sync(&s.path, res_sync.as_deref(), &restart_keys);
+    println!(
+        "settings       menu: batch apply ({changed_count} opcoes, restart_keys={restart_keys:?}); {ini_status}"
+    );
+
+    if !restart_keys.is_empty() {
+        s.menu.note = Some(format!(
+            "SALVO & SINCRONIZADO! {} opcao(oes) exigem reiniciar ({}) — feche e clique em Jogar no Launcher.",
+            restart_keys.len(),
+            restart_keys.join(", ")
+        ));
+    } else {
+        s.menu.note = Some(format!(
+            "Aplicado em 1 lote ({changed_count} opcoes, 1 reset) — {ini_status}."
+        ));
     }
 }
 
@@ -1530,6 +1709,12 @@ fn show(s: &State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = Vec::new();
         match item {
+            SettingsRow::Apply => {
+                let n = s.menu.pending_count();
+                spans.push(span(LABEL_AT, format!(">>> APLICAR {n} ALTERACAO(OES) <<<"), Tone::Now));
+                spans.push(span(VALUE_AT, "[Enter] Salvar & Aplicar".to_owned(), Tone::Now));
+                spans.push(span(WHEN_AT, "1 lote", Tone::Now));
+            }
             SettingsRow::Preset => {
                 spans.push(span(LABEL_AT, "Quality preset", label_tone));
                 let val = if let Some(e) = s.menu.edit.filter(|_| selected) {
@@ -1541,9 +1726,34 @@ fn show(s: &State) {
                 spans.push(span(VALUE_AT, val, Tone::Value));
                 spans.push(span(WHEN_AT, "1 batch", Tone::Now));
             }
+            SettingsRow::Resolution(res_idx) => {
+                let def = s.opts[res_idx].def;
+                let staged_mark = if s.menu.staged_resolution.is_some() { "* " } else { "" };
+                spans.push(span(LABEL_AT, format!("{staged_mark}Resolution (1080p/1440p/4K)"), label_tone));
+                let val = if let Some(e) = s.menu.edit.filter(|_| selected) {
+                    let txt = pick(e).map_or("default", |i| def.choices[i].text);
+                    format!("< {txt} >")
+                } else {
+                    s.menu
+                        .staged_resolution
+                        .as_ref()
+                        .map(|o| o.as_deref().unwrap_or("default").to_owned())
+                        .or_else(|| s.menu.synced_resolution.clone())
+                        .or_else(|| s.opts[res_idx].env.as_ref().map(|(t, _)| t.clone()))
+                        .unwrap_or_else(|| "default".to_owned())
+                };
+                spans.push(span(VALUE_AT, val, if s.menu.staged_resolution.is_some() { Tone::Later } else { Tone::Value }));
+                spans.push(span(WHEN_AT, "next start", Tone::Later));
+            }
             SettingsRow::Opt(o) => {
                 let opt = &s.opts[o];
-                spans.push(span(LABEL_AT, opt.def.label, label_tone));
+                let staged = s.menu.staged.get(&o).copied();
+                let label = if staged.is_some() {
+                    format!("* {}", opt.def.label)
+                } else {
+                    opt.def.label.to_owned()
+                };
+                spans.push(span(LABEL_AT, label, label_tone));
                 match (&opt.env, s.menu.edit.filter(|_| selected)) {
                     (Some((text, _)), _) => {
                         spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
@@ -1559,9 +1769,14 @@ fn show(s: &State) {
                         spans.push(span(WHEN_AT, w, t));
                     }
                     (None, None) => {
-                        spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
+                        let shown = staged.unwrap_or(opt.wanted);
+                        spans.push(span(
+                            VALUE_AT,
+                            opt.text(shown),
+                            if staged.is_some() { Tone::Later } else { Tone::Value },
+                        ));
                         let (w, t) = when_text(opt.when(s.live));
-                        spans.push(span(WHEN_AT, w, t));
+                        spans.push(span(WHEN_AT, if staged.is_some() { "pendente" } else { w }, if staged.is_some() { Tone::Later } else { t }));
                     }
                 }
             }
@@ -1578,6 +1793,22 @@ fn show(s: &State) {
     rows.push(rule());
     let selected_item = list.get(at).copied();
     let (about_str, impact_line, effect, effect_tone, state_line, selected_in_block) = match selected_item {
+        Some(SettingsRow::Apply) => (
+            "Grava todas as alteracoes pendentes em 1 unica escrita atomica sem duplicatas e aplica em 1 unico reset de frame.",
+            format!("Pendencias na fila: {} | Backspace descarta tudo sem alterar o disco.", s.menu.pending_count()),
+            "Opcoes que exigem reinicio sao sincronizadas automaticamente com o Launcher (basta fechar e clicar em Jogar).".to_owned(),
+            Tone::Now,
+            String::new(),
+            false,
+        ),
+        Some(SettingsRow::Resolution(_)) => (
+            "Escolhe a resolucao de saida (1080p, 1440p, 4K ou Ultrawide) para a proxima abertura; sincroniza direto com o Launcher.",
+            "Impact: CPU [L]  GPU [VH]  VRAM [VH]  RAM [L]   (4K requer Series X >= 12 GB + Balanced/Perf)".to_owned(),
+            "Exige reiniciar o jogo: clique em Aplicar para sincronizar com o Launcher, depois feche e clique em Jogar.".to_owned(),
+            Tone::Later,
+            String::new(),
+            false,
+        ),
         Some(SettingsRow::Preset) => {
             let preview = s
                 .menu
@@ -1659,6 +1890,8 @@ fn show(s: &State) {
     rows.push(rule());
     let hints = if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
+    } else if s.menu.pending_count() > 0 {
+        "Up/Down move  Enter edit/Aplicar  Backspace discard batch  Esc close  F10 hide"
     } else {
         "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
     };

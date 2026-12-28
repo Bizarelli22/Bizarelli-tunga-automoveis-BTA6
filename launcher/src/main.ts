@@ -24,6 +24,7 @@ import {
   menuSideButtonsOptions,
   pathFields,
   postfxFields,
+  qualityManualFields,
   worldFields,
   promptStyleOptions,
   qolDriveStyleOptions,
@@ -64,6 +65,7 @@ import type {
   HoldToggleMode,
   Language,
   LaunchOptions,
+  LauncherSyncPayload,
   LiveTelemetry,
   LogFilter,
   LogLine,
@@ -86,6 +88,7 @@ import type {
   QualityPreset,
   RuntimeProgress,
   SaveSource,
+  SettingsAuditReport,
   SetupCheck,
   SettingsTab,
   ShaderStats,
@@ -435,8 +438,8 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
   }
   if (key === 'upscaler_sharpener') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto (FSR/XeSS handle sharpening).' }
+    if (up === 'off' || up === 'fsr') {
+      return { disabled: true, offHint: 'Ativo com DLSS ou XeSS (FSR usa seu próprio RCAS interno).' }
     }
     const sharp = settingValue('upscaler_sharpening')
     if (sharp === 'off') {
@@ -971,7 +974,7 @@ function formatSliderReadout(
 ): { text: string; isDefault: boolean; index: number; min: number; max: number; pct: number } {
   if (key === 'upscaler_sharpening') {
     const steps = ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1']
-    if (val === 'default') return { text: 'Auto (0.2)', isDefault: true, index: 2, min: 0, max: 10, pct: 20 }
+    if (val === 'default') return { text: 'Auto (0.1)', isDefault: true, index: 1, min: 0, max: 10, pct: 10 }
     if (val === 'off') return { text: 'Off', isDefault: false, index: 0, min: 0, max: 10, pct: 0 }
     const idx = Math.max(0, steps.indexOf(val))
     const numeric = Number.parseFloat(val)
@@ -1246,6 +1249,114 @@ function renderMfgBannerOnPlay(): string {
 }
 
 let safeStartPending = false
+let settingsAudit: SettingsAuditReport | null = null
+let f10SyncBanner: { text: string; restartRequired: boolean } | null = null
+
+function parseResolutionDims(res: string): [number, number] | null {
+  const m = /^(\d+)\s*[xX]\s*(\d+)$/.exec(res.trim())
+  if (!m) return null
+  return [Number(m[1]), Number(m[2])]
+}
+
+function effectiveResolutionTier(): '1080p' | '1440p' | '4k' {
+  const dims = parseResolutionDims(config?.launch?.resolution ?? '')
+  if (!dims) return '1080p'
+  const [w, h] = dims
+  if (w >= 3840 || h >= 2160) return '4k'
+  if (w >= 2560 || h >= 1440) return '1440p'
+  return '1080p'
+}
+
+async function refreshSettingsAudit(): Promise<void> {
+  if (!config?.paths?.dataDir) return
+  try {
+    settingsAudit = await invoke<SettingsAuditReport>('audit_settings_ini', {
+      dataDir: config.paths.dataDir,
+      console: config.launch.console,
+      resolution: config.launch.resolution,
+    })
+    if (tab === 'Settings' && settingsTab === 'graphics') {
+      refreshSettingsViewPreservingFocus()
+    }
+  } catch {
+    settingsAudit = null
+  }
+}
+
+async function syncFromInGameF10(): Promise<void> {
+  if (!config?.paths?.dataDir) return
+  try {
+    const payload = await invoke<LauncherSyncPayload | null>('consume_launcher_sync', {
+      dataDir: config.paths.dataDir,
+    })
+    if (payload) {
+      let cfgChanged = false
+      if (payload.resolution && payload.resolution !== config.launch.resolution) {
+        config.launch.resolution = payload.resolution
+        const dims = parseResolutionDims(payload.resolution)
+        if (dims && (dims[0] >= 3840 || dims[1] >= 2160) && config.launch.console === 'series-s') {
+          config.launch.console = 'series-x'
+        }
+        cfgChanged = true
+      }
+      if (cfgChanged) {
+        await saveConfig('Sincronizado do F10')
+      }
+      const keysTxt = payload.restartKeys.length ? ` (${payload.restartKeys.join(', ')})` : ''
+      f10SyncBanner = {
+        text: payload.restartRequired
+          ? `Alterações salvas pelo F10${keysTxt} sincronizadas com o Launcher — basta clicar em Jogar.`
+          : 'Configurações atualizadas pelo menu F10 sincronizadas com o Launcher.',
+        restartRequired: payload.restartRequired,
+      }
+    }
+  } catch {
+    // ignore optional sidecar read errors
+  }
+  await refreshSettings()
+  await refreshSettingsAudit()
+  if (tab === 'Play') updateQuickGraphics()
+}
+
+function renderF10SyncBannerOnPlay(): string {
+  if (!f10SyncBanner) return ''
+  return `
+    <div class="mfg-inline-bar">
+      <div class="mfg-inline-info">
+        <span class="dot ok"></span>
+        <span>
+          <strong>Sincronizado com o F10 (Em Jogo)</strong>
+          <span class="mfg-inline-sub">${esc(f10SyncBanner.text)}</span>
+        </span>
+      </div>
+      <div class="mfg-inline-actions">
+        <button type="button" class="btn sm ghost" data-action="dismiss-f10-sync">
+          <span>OK</span>
+        </button>
+      </div>
+    </div>`
+}
+
+function renderSettingsAuditBanner(): string {
+  if (!settingsAudit || !settingsAudit.fixable) return ''
+  const parts: string[] = []
+  if (settingsAudit.duplicateKeys.length > 0) {
+    parts.push(`Chaves duplicadas em settings.ini: ${settingsAudit.duplicateKeys.join(', ')}`)
+  }
+  parts.push(...settingsAudit.riskyIssues)
+  return `
+    <div class="callout" role="alert">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.info}</span>
+        <p class="callout-text">
+          <strong>Guardião de Configurações (Zero Duplicação / Anti-Crash):</strong> ${esc(parts.join(' · '))}
+        </p>
+      </div>
+      <div class="callout-actions">
+        <button type="button" class="btn sm primary" data-action="sanitize-settings">Limpar &amp; Blindar (1 clique)</button>
+      </div>
+    </div>`
+}
 
 function renderSafeStartBannerOnPlay(): string {
   if (!safeStartPending) return ''
@@ -1309,19 +1420,31 @@ function detectQualityPresetId(): string {
   return allDefault ? 'default' : 'custom'
 }
 
+function renderWhenBadge(def: Definition): string {
+  if (!def.when) return ''
+  const [label, tip] =
+    def.when === 'now'
+      ? ['Ao vivo', 'Aplica imediatamente em jogo (F10) ou ao abrir']
+      : def.when === 'reset'
+        ? ['Reset frame', 'Reconstrói alvos do renderizador ao aplicar em jogo']
+        : ['Próx. abertura', 'Requer abrir o jogo novamente para ter efeito']
+  return `<span class="when-badge when-${esc(def.when)}" title="${esc(tip)}">${esc(label)}</span>`
+}
+
 function renderImpactBadges(def: Definition): string {
   const imp = def.impact
-  if (!imp) return ''
+  const whenHtml = renderWhenBadge(def)
+  if (!imp) return whenHtml ? `<span class="impact-badges">${whenHtml}</span>` : ''
   const items: [string, string][] = [
     ['CPU', imp.cpu],
     ['GPU', imp.gpu],
     ['VRAM', imp.vram],
     ['RAM', imp.ram],
   ].filter(([, lvl]) => lvl && lvl !== 'none') as [string, string][]
-  if (!items.length) return ''
+  if (!items.length && !whenHtml) return ''
   const label = (lvl: string) =>
     lvl === 'very_high' ? 'VH' : lvl === 'high' ? 'H' : lvl === 'medium' ? 'M' : 'L'
-  return `<span class="impact-badges" aria-label="Resource impact">${items
+  return `<span class="impact-badges" aria-label="Resource impact">${whenHtml}${items
     .map(
       ([res, lvl]) =>
         `<span class="impact-badge lvl-${esc(lvl)}" title="${esc(res)} impact: ${esc(lvl.replace('_', ' '))}">${esc(res)} ${label(lvl)}</span>`,
@@ -1383,7 +1506,24 @@ function renderQuickGraphicsInner(): string {
       ? 'Nativo (Off)'
       : `${displayToken(up === 'default' ? hardware?.recommendedUpscaler ?? 'fsr' : up)} · ${displayToken(upMode === 'default' ? 'performance' : upMode)}`
 
+  const fgMult = safeStartPending ? 1 : fg === '2x' ? 2 : fg === '3x' ? 3 : fg === '4x' ? 4 : 1
+  const nativeCapNum = fpsCap === 'default' ? 30 : Number(fpsCap)
+  const capSummary =
+    fpsCap === 'default'
+      ? 'Auto'
+      : fgMult > 1 && Number.isFinite(nativeCapNum)
+        ? `${nativeCapNum} Nativo (até ${nativeCapNum * fgMult})`
+        : `${fpsCap} Nativo`
+  const fgEffectiveText = safeStartPending
+    ? 'FG Off (Safe Start 1×)'
+    : `FG ${fg === 'default' ? 'Off' : displayToken(fg)}`
+  const fgPillTitle = safeStartPending
+    ? `Safe Start ativo pós-reset de GPU: esta abertura rodará sem Frame Generation (sua config salva continua ${fg === 'default' ? 'Off' : displayToken(fg)}). Clique em "Usar minhas configs" acima para reativar agora.`
+    : ''
+
   return `
+    ${renderSafeStartBannerOnPlay()}
+    ${renderF10SyncBannerOnPlay()}
     <div class="play-summary-grid">
       <div class="play-summary-pill">
         <span class="play-pill-label">Console</span>
@@ -1401,9 +1541,9 @@ function renderQuickGraphicsInner(): string {
         <span class="play-pill-label">Upscaler</span>
         <strong class="play-pill-val">${esc(upscalerText)}</strong>
       </div>
-      <div class="play-summary-pill">
-        <span class="play-pill-label">FPS / FG</span>
-        <strong class="play-pill-val">${esc(fpsCap === 'default' ? 'Auto' : `${fpsCap} FPS`)} · FG ${esc(fg === 'default' ? 'Off' : displayToken(fg))}</strong>
+      <div class="play-summary-pill"${fgPillTitle ? ` title="${esc(fgPillTitle)}"` : ''}>
+        <span class="play-pill-label">Teto Nativo / FG</span>
+        <strong class="play-pill-val"${safeStartPending ? ' style="color:#f59e0b;"' : ''}>${esc(capSummary)} · ${esc(fgEffectiveText)}</strong>
       </div>
     </div>
     <div class="play-quick-actions">
@@ -1439,7 +1579,6 @@ function renderQuickGraphicsInner(): string {
         </label>
       </div>
     </div>
-    ${renderSafeStartBannerOnPlay()}
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`
 }
@@ -1802,11 +1941,11 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.info}</span>
           <p class="callout-text">
-            <strong>Recommended for AMD:</strong> <strong>FSR Ultra Quality</strong> with sharpening 0.3, a <strong>60 fps</strong> cap (the game's own is 30), frame generation off. FSR 2× frame generation can be turned on afterwards; on some cards it costs more than it gives.
+            <strong>Recomendado para AMD / Intel:</strong> <strong>XeSS ou FSR Ultra Quality</strong> com nitidez 0.1, limite de <strong>60 FPS</strong> e perfil assimétrico de quarteirão inteiro (100% draw + grama 0.5). Frame Generation 2× (XeSS ou FSR) pode ser ativado após validar o FPS nativo.
           </p>
         </div>
         <div class="callout-actions">
-          <button type="button" class="btn sm primary" data-action="apply-best-preset">Apply Recommended</button>
+          <button type="button" class="btn sm primary" data-action="apply-best-preset">Auto-Calibrar PC</button>
         </div>
       </div>`
   }
@@ -2659,15 +2798,20 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     host.innerHTML = `
+      ${renderSettingsAuditBanner()}
       ${renderQualityPresetBar()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
-        <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
-        <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
+        <h3 class="adv-section-title">${esc(t('Qualidade Visual (Alto Impacto GPU / VRAM)'))}</h3>
+        <div class="flat-rows">${qualityManualFields.map(renderFieldByKey).join('')}</div>
       </div>
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('World & Performance'))}</h3>
         <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
+        <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>`
     return
   }
@@ -2743,7 +2887,8 @@ function drawSettingsTabContent(): void {
     filterKeys(advancedOverrideFields, 'overrides entitlements mfg unlocker') +
     (matches('shader replacements folder override', 'shaderReplace') ? renderPathSettingRow('shaderReplace') : '')
 
-  const advancedDefs = [...definitions.values()].filter(def => def.advanced)
+  const promotedManualSet = new Set(qualityManualFields)
+  const advancedDefs = [...definitions.values()].filter(def => def.advanced && !promotedManualSet.has(def.key))
   let untestedCount = 0
   const untestedGroupsHtml = advancedGroups
     .map(group => {
@@ -2822,6 +2967,9 @@ function renderSettings(): string {
             .join('')}
         </div>
         <div class="settings-header-right">
+          <button type="button" class="btn sm primary" data-action="apply-all-settings" title="Grava todas as alterações em 1 lote dedupicado, audita travas 1440p/4K e volta pronto para Jogar">
+            ${icons.check}<span>Aplicar &amp; Pronto</span>
+          </button>
           <button type="button" class="btn sm ${advancedSettingsMode ? 'primary' : 'ghost'}" data-action="toggle-advanced-mode" aria-pressed="${advancedSettingsMode}" title="Alternar entre Modo Simples (recomendado) e Modo Avançado (+70 opções brutas do motor)">
             <span>${advancedSettingsMode ? 'Modo: Avançado (Ativo)' : 'Modo: Simples (+70 opções)'}</span>
           </button>
@@ -3914,10 +4062,29 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | string[] | null): void {
   Object.assign(config.launch, { [key]: value })
   if (key === 'console') dropNativeOnSeriesS()
+  if (key === 'resolution' && typeof value === 'string') {
+    const dims = parseResolutionDims(value)
+    if (dims && (dims[0] >= 3840 || dims[1] >= 2160)) {
+      if (config.launch.console === 'series-s') {
+        config.launch.console = 'series-x'
+        setNotice('4K selecionado: Console ajustado automaticamente para Series X (Series S crasha em 4K nativo). Use Auto-Calibrar PC para otimizar upscaler e sombras 4K.', false)
+      }
+      if (values.local_shadow_quality === 'ultra') {
+        saveTitleSetting('local_shadow_quality', 'high', 'Local shadow quality')
+      }
+      if (values.rt_local_shadows === 'high' || values.rt_local_shadows === 'ultra') {
+        saveTitleSetting('rt_local_shadows', 'medium', 'Ray-traced local shadows')
+      }
+      if (values.volumetrics_raymarch_resolution_unclamped === 'on') {
+        saveTitleSetting('volumetrics_raymarch_resolution_unclamped', 'off', 'Volumetric full resolution')
+      }
+    }
+  }
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
   const valStr = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : Array.isArray(value) ? `${value.length} items` : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
+  void refreshSettingsAudit()
   if (tab === 'Play') updateQuickGraphics()
   else refreshSettingsViewPreservingFocus()
 }
@@ -3946,59 +4113,106 @@ function applyBestPreset(enableDlssFg = false): void {
   const nvidia = isNvidiaGpu()
   const intel = isIntelGpu()
   const vram = vramGiB()
-  const recConsole = vram >= 11.0 ? 'series-x' : 'series-s'
-  const recTexture = vram > 0 && vram < 7.0 ? '2 levels down' : 'default'
-  const profileLabel = recConsole === 'series-x' ? 'Series X · High' : 'Series S · Stock 8 GB'
+  const resTier = effectiveResolutionTier()
+  const xessReady = packages.some(pkg => pkg.id === 'xess' && pkg.status !== 'Missing')
+  const smoothPacing = (hardware?.logicalCores ?? 12) >= 12 ? 'on' : 'off'
+
+  // 4-Tier Hardware × Resolution Aware Calibration (1080p / 1440p / 4K):
+  // - 4K ALWAYS enforces Series X (Series S crashes at native 4K) + safe shadow/volumetrics caps
+  //   and picks Performance (1080p internal) on <15.5 GB or Balanced (1252p internal) on >=15.5 GB.
+  // - 1440p keeps Whole-Block sharpness (100% draw, small_cull_threshold=0, grass_lod=0.5)
+  //   with Quality upscaling (960p internal) on >=8 GB and Balanced on <=6 GB.
+  // - 1080p keeps the proven 4-tier VRAM ladder.
+  const tierPreset: 'low' | 'medium' | 'high' | 'ultra' =
+    vram > 0 && vram < 7.0
+      ? 'low'
+      : resTier === '4k'
+        ? vram >= 15.5
+          ? 'high'
+          : 'medium'
+        : vram >= 15.5
+          ? 'ultra'
+          : vram >= 11.0
+            ? 'high'
+            : 'medium'
+  const recConsole = resTier === '4k' || vram >= 11.0 ? 'series-x' : 'series-s'
+  const recTexture =
+    vram > 0 && vram < 5.5
+      ? '2 levels down'
+      : vram > 0 && vram < 7.0
+        ? '1 level down'
+        : 'default'
+  const resTag = resTier === '4k' ? ' · 4K Fluido' : resTier === '1440p' ? ' · 1440p Fluido' : ''
+  const profileLabel =
+    (tierPreset === 'ultra'
+      ? 'Series X · Ultra Seguro'
+      : tierPreset === 'high'
+        ? 'Series X · High'
+        : tierPreset === 'low'
+          ? 'Series S · Low (<=6 GB)'
+          : recConsole === 'series-x'
+            ? 'Series X · Quarteirão Inteiro'
+            : 'Series S · Quarteirão Inteiro 8 GB') + resTag
 
   config.launch.console = recConsole
+  // Prevent VI-Ultrawide from silently downgrading standard 16:9 monitors (like 1366x768)
+  // below 1080p, which drops internal upscaler resolution to ~592p and makes wires/hair blocky.
+  const screenRatio = window.screen.width > 0 && window.screen.height > 0
+    ? window.screen.width / window.screen.height
+    : 16 / 9
+  const isRealUltrawide = screenRatio >= 2.0
+  if (!isRealUltrawide && config.launch.ultrawide) {
+    config.launch.ultrawide = false
+  }
+  if (!isRealUltrawide && config.launch.resolution === 'default' && window.screen.height > 0 && window.screen.height < 1080) {
+    // Supersample 1080p -> 768p display so wires, hair strands and horizon get ~2x real pixels.
+    config.launch.resolution = '1920x1080'
+  }
+  if (vram >= 15.5) {
+    config.launch.keptMipsMb = 1024
+  } else if (vram >= 11.0) {
+    config.launch.keptMipsMb = 512
+  } else if (vram >= 7.0) {
+    // 8 GB cards: keep 64 MiB resident + 1350 MiB stream budget so card_mb stays below
+    // target_mb (cardmem level=0, zero -2 mip horizon blur, minimal PCIe shared spillover).
+    config.launch.keptMipsMb = 64
+    config.launch.streamBudget = 1350
+  } else {
+    config.launch.keptMipsMb = null
+  }
   if (nvidia && enableDlssFg) {
     config.launch.useMfgUnlocker = true
   }
   dropNativeOnSeriesS()
-  void saveConfig(`Auto-Calibrado (${recConsole === 'series-x' ? 'Series X' : 'Series S'})`).catch(() => undefined)
+  void saveConfig(`Auto-Calibrado (${profileLabel})`).catch(() => undefined)
 
-  const commitUpscaler = (clearStaleUntested: boolean): void => {
-    // Single Source of Truth on Series S (<= 8 GB): clear any stale manual
-    // advanced overrides (e.g. GI=high / reflection=high / SSRO=4 from older
-    // tests) back to the title's tuned Series S baseline, then apply the
-    // empirically proven "Series S+ Studio" Zero-VRAM package (+66 MB real
-    // VRAM, lowest hitch count = 14, flat frametime graph, Series X hair &
-    // dynamic rain/particle/volumetric lighting, anti-shimmer -0.5 mip bias).
-    if (clearStaleUntested) {
-      for (const [key, def] of definitions) {
-        if (def.advanced && !def.launchOnly && values[key] !== undefined) {
-          delete values[key]
-          pendingSettingWrites[key] = 'default'
-        }
-      }
-      // Wave 11 "Series S+ Studio" Zero-VRAM package:
-      // - Clears stale advanced overrides (resets vrs_enabled -> off for crisp
-      //   screen effects/rain and volumetrics_lighting_quality -> Series S low
-      //   to avoid volumetric froxel trails behind vehicles in sea mist/fog).
-      // - Smooth adaptive frame pacing (0.3 ms median frame-to-frame jitter) on
-      //   >= 12 logical-thread CPUs (off on <= 8T to avoid the 50 ms pacer floor,
-      //   cutting 6-core hitches by -54%) + draw_scale 80% + crowd 75% + traffic 85%.
-      const smoothPacing = (hardware?.logicalCores ?? 12) >= 12 ? 'on' : 'off'
-      const studioSeriesS: Record<string, string> = {
-        draw_scale: '80%',
-        crowd_density: '75%',
-        traffic_density: '85%',
-        frame_pacing: smoothPacing,
-        shadow_particle_shadows: 'off',
-        particle_lighting_quality: 'high',
-        hair_quality: 'high',
-        timecycle_quality: 'medium',
-        shadow_alpha_tinted_shadows: 'on',
-        manual_mip_bias: '-0.5',
-        dark_edges: 'off',
-        vignette: 'off',
-        aim_vignette: 'off',
-      }
-      for (const [k, v] of Object.entries(studioSeriesS)) {
-        pendingSettingWrites[k] = v
-        values[k] = v
-      }
+  const commitUpscaler = (): void => {
+    // Clear any stale manual mip bias so the upscaler's own mip bias runs cleanly
+    // without double-bias shimmer or frayed wires.
+    pendingSettingWrites.manual_mip_bias = 'default'
+    delete values.manual_mip_bias
+
+    // Clean visual presentation & CPU-aware frame pacing + disable blurry DoF & stock VRS.
+    const cleanVisuals: Record<string, string> = {
+      frame_pacing: smoothPacing,
+      depth_of_field: 'off',
+      vrs_enabled: 'off',
+      dark_edges: 'off',
+      vignette: 'off',
+      aim_vignette: 'off',
     }
+    if (resTier === '4k') {
+      cleanVisuals.volumetrics_raymarch_resolution_unclamped = 'off'
+      cleanVisuals.volumetrics_quality = 'medium'
+      cleanVisuals.volumetrics_lighting_quality = 'medium'
+      cleanVisuals.rt_lod_light_shadows = 'off'
+      cleanVisuals.grass_lod = '0.5'
+    }
+    for (const [k, v] of Object.entries(cleanVisuals)) {
+      pendingSettingWrites[k] = v
+      values[k] = v
+    }
+
     pendingSettingWrites.texture_detail = recTexture
     if (recTexture === 'default') delete values.texture_detail
     else values.texture_detail = recTexture
@@ -4012,87 +4226,105 @@ function applyBestPreset(enableDlssFg = false): void {
       void saveConfig('Auto-Calibrado (DWM sem tearing para FG)').catch(() => undefined)
     }
 
+    const lowTier = tierPreset === 'low'
+    const pickMode = (defaultHigh: string): string => {
+      if (resTier === '4k') return vram >= 15.5 ? 'balanced' : 'performance'
+      if (resTier === '1440p') return lowTier ? 'balanced' : 'quality'
+      return lowTier ? 'balanced' : defaultHigh
+    }
     if (nvidia) {
       const keepGen = prevGen === 'xess' || prevGen === 'fsr' ? prevGen : 'dlss'
       const nextFg = hadFg ? (keepGen === 'dlss' ? prevFg : '2x') : (enableDlssFg ? '2x' : 'off')
+      const mode = pickMode('quality')
       pendingSettingWrites.upscaler = 'dlss'
-      pendingSettingWrites.upscaler_mode = 'quality'
+      pendingSettingWrites.upscaler_mode = mode
+      pendingSettingWrites.upscaler_sharpening = '0.1'
       pendingSettingWrites.frame_generation = nextFg
       pendingSettingWrites.frame_generator = keepGen
       pendingSettingWrites.reflex = 'on'
       pendingSettingWrites.frame_rate = '60'
       values.upscaler = 'dlss'
-      values.upscaler_mode = 'quality'
+      values.upscaler_mode = mode
+      values.upscaler_sharpening = '0.1'
       values.frame_generation = nextFg
       values.frame_generator = keepGen
       values.reflex = 'on'
       values.frame_rate = '60'
       void flushSettingWrites(
         nextFg !== 'off'
-          ? `RTX Auto-Calibrado (${profileLabel} · DLSS Quality + FG ${nextFg} ${keepGen.toUpperCase()} + Reflex)`
-          : `RTX Auto-Calibrado (${profileLabel} · DLSS Quality · FPS Nativo · Reflex On)`,
+          ? `RTX Auto-Calibrado (${profileLabel} · DLSS ${displayToken(mode)} + FG ${nextFg} ${keepGen.toUpperCase()} + Reflex)`
+          : `RTX Auto-Calibrado (${profileLabel} · DLSS ${displayToken(mode)} · FPS Nativo · Reflex On)`,
       )
     } else if (intel) {
       const nextFg = hadFg ? prevFg : 'off'
+      const mode = pickMode('quality')
       pendingSettingWrites.upscaler = 'xess'
-      pendingSettingWrites.upscaler_mode = 'quality'
+      pendingSettingWrites.upscaler_mode = mode
+      pendingSettingWrites.upscaler_sharpening = '0.1'
       pendingSettingWrites.frame_generation = nextFg
       pendingSettingWrites.frame_generator = 'xess'
       pendingSettingWrites.frame_rate = '60'
       values.upscaler = 'xess'
-      values.upscaler_mode = 'quality'
+      values.upscaler_mode = mode
+      values.upscaler_sharpening = '0.1'
       values.frame_generation = nextFg
       values.frame_generator = 'xess'
       values.frame_rate = '60'
       void flushSettingWrites(
         nextFg !== 'off'
-          ? `Intel Arc Auto-Calibrado (${profileLabel} · XeSS Quality + FG ${nextFg} · 60 FPS cap)`
-          : `Intel Arc Auto-Calibrado (${profileLabel} · XeSS Quality · FPS Nativo · 60 FPS cap)`,
+          ? `Intel Arc Auto-Calibrado (${profileLabel} · XeSS ${displayToken(mode)} + FG ${nextFg} · 60 FPS cap)`
+          : `Intel Arc Auto-Calibrado (${profileLabel} · XeSS ${displayToken(mode)} · FPS Nativo · 60 FPS cap)`,
       )
     } else {
-      const keepGen = prevGen === 'xess' ? 'xess' : 'fsr'
+      // AMD RDNA2/3/4: native FSR (auto-routes to fast FSR 3.1.6 on RDNA2/3 and hardware
+      // FSR 4.1.2 on RDNA4) consumes the title's native reactive + transparency masks and
+      // built-in RCAS (-8 MB VRAM, +5–9 native FPS over DP4a XeSS), paired with XeSS-FG 2x.
+      const recUp = 'fsr'
+      const keepGen = prevGen === 'xess' || xessReady ? 'xess' : 'fsr'
       const nextFg = hadFg ? '2x' : 'off'
-      pendingSettingWrites.upscaler = 'fsr'
-      pendingSettingWrites.upscaler_mode = 'ultra quality'
+      const mode = pickMode('ultra quality')
+      pendingSettingWrites.upscaler = recUp
+      pendingSettingWrites.upscaler_mode = mode
       pendingSettingWrites.upscaler_sharpening = '0.1'
       pendingSettingWrites.frame_generation = nextFg
       pendingSettingWrites.frame_generator = keepGen
       pendingSettingWrites.frame_rate = '60'
-      values.upscaler = 'fsr'
-      values.upscaler_mode = 'ultra quality'
+      values.upscaler = recUp
+      values.upscaler_mode = mode
       values.upscaler_sharpening = '0.1'
       values.frame_generation = nextFg
       values.frame_generator = keepGen
       values.frame_rate = '60'
       void flushSettingWrites(
         nextFg !== 'off'
-          ? `AMD Auto-Calibrado (${profileLabel} · FSR Ultra Quality · FG 2× ${keepGen.toUpperCase()} preservado)`
-          : `AMD Auto-Calibrado (${profileLabel} · FSR Ultra Quality · FPS Nativo · 60 FPS cap)`,
+          ? `AMD Auto-Calibrado (${profileLabel} · ${recUp.toUpperCase()} ${displayToken(mode)} · FG 2× ${keepGen.toUpperCase()} preservado)`
+          : `AMD Auto-Calibrado (${profileLabel} · ${recUp.toUpperCase()} ${displayToken(mode)} · FPS Nativo · 60 FPS cap)`,
       )
     }
+    void refreshSettingsAudit()
     refreshSettingsViewPreservingFocus()
   }
 
-  if (recConsole === 'series-x' && config.paths.dataDir) {
+  if (config.paths.dataDir) {
     savingCount++
     updateSyncPill()
     void invoke<Values>('apply_quality_preset', {
       dataDir: config.paths.dataDir,
-      preset: 'high',
+      preset: tierPreset,
     })
       .then(nextValues => {
         values = nextValues
-        commitUpscaler(false)
+        commitUpscaler()
       })
       .catch(() => {
-        commitUpscaler(false)
+        commitUpscaler()
       })
       .finally(() => {
         savingCount--
         updateSyncPill()
       })
   } else {
-    commitUpscaler(true)
+    commitUpscaler()
   }
 }
 
@@ -4149,7 +4381,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   let tabLabel = ''
   if (settingsTab === 'graphics') {
     tabLabel = 'Graphics'
-    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+    launchChanged = resetKeys([...graphicsTabFields, ...qualityManualFields, ...postfxFields, ...worldFields])
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
@@ -4476,6 +4708,42 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'apply-rtx-fg-preset':
       applyBestPreset(true)
       break
+    case 'dismiss-f10-sync':
+      f10SyncBanner = null
+      updateQuickGraphics()
+      break
+    case 'sanitize-settings': {
+      if (!config.paths.dataDir) break
+      try {
+        if (effectiveResolutionTier() === '4k' && config.launch.console === 'series-s') {
+          config.launch.console = 'series-x'
+          await saveConfig('Console ajustado para Series X (4K seguro)')
+        }
+        values = await invoke<Values>('sanitize_settings_ini', {
+          dataDir: config.paths.dataDir,
+          console: config.launch.console,
+          resolution: config.launch.resolution,
+        })
+        await refreshSettingsAudit()
+        refreshSettingsViewPreservingFocus()
+        setNotice('settings.ini limpo sem duplicatas e blindado (backup salvo em settings.ini.bak).', false)
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
+    }
+    case 'apply-all-settings': {
+      await flushSettingWrites('Alterações aplicadas')
+      await saveConfig('Configurações sincronizadas')
+      await refreshSettingsAudit()
+      if (process?.active && process.kind === 'play') {
+        setNotice('Alterações salvas sem duplicatas. Opções marcadas como "Próx. abertura" entram em vigor ao reiniciar o jogo e clicar em Jogar.', false)
+      } else {
+        selectTab('Play')
+        setNotice('Todas as configurações aplicadas e sincronizadas sem duplicatas — pronto para Jogar.', false)
+      }
+      break
+    }
     case 'clear-safe-start': {
       const res = await invoke<{ ok: boolean; value?: boolean; error?: string }>('clear_safe_start')
       if (res.ok) {
@@ -4856,21 +5124,29 @@ function drawUpdateUi(): void {
     return
   }
 
+  const launcherHashVerified = Boolean(updateInfo.launcherRemoteSha256)
+  const engineHashVerified = Boolean(updateInfo.engineRemoteSha256)
   const launcherStatusHtml = updateInfo.launcherOutdated
     ? `<span class="upd-pill warn">Desatualizado (v${esc(updateInfo.currentVersion)} [${esc(shortHash(updateInfo.launcherLocalSha256))}] → v${esc(updateInfo.latestVersion)}${updateInfo.launcherRemoteSha256 ? ` [${esc(shortHash(updateInfo.launcherRemoteSha256))}]` : ''})</span>`
-    : `<span class="upd-pill ok">Atualizado (v${esc(updateInfo.currentVersion)} [${esc(shortHash(updateInfo.launcherLocalSha256))}])</span>`
+    : launcherHashVerified
+      ? `<span class="upd-pill ok">Atualizado (v${esc(updateInfo.currentVersion)} [${esc(shortHash(updateInfo.launcherLocalSha256))}])</span>`
+      : `<span class="upd-pill ok">Build Local (v${esc(updateInfo.currentVersion)} [${esc(shortHash(updateInfo.launcherLocalSha256))}] · sem hash remoto)</span>`
 
   const engineStatusHtml = !updateInfo.engineExists
     ? `<span class="upd-pill warn">bta6.exe ausente localmente</span>`
     : updateInfo.engineOutdated
       ? `<span class="upd-pill warn">Desatualizado ([${esc(shortHash(updateInfo.engineLocalSha256))}] → v${esc(updateInfo.latestVersion)}${updateInfo.engineRemoteSha256 ? ` [${esc(shortHash(updateInfo.engineRemoteSha256))}]` : ''})</span>`
-      : `<span class="upd-pill ok">Atualizado ([${esc(shortHash(updateInfo.engineLocalSha256))}])</span>`
+      : engineHashVerified
+        ? `<span class="upd-pill ok">Atualizado ([${esc(shortHash(updateInfo.engineLocalSha256))}])</span>`
+        : `<span class="upd-pill ok">Build Local ([${esc(shortHash(updateInfo.engineLocalSha256))}] · sem hash remoto)</span>`
 
   const headerTitle = updateInfo.noReleaseYet
     ? `Conectado ao GitHub — nenhuma release publicada ainda (build local v${esc(updateInfo.currentVersion)})`
     : updateInfo.updateAvailable
       ? `Atualização opcional disponível no GitHub (v${esc(updateInfo.latestVersion)}${esc(sizeText)})`
-      : `Tudo atualizado com o GitHub (v${esc(updateInfo.latestVersion)})`
+      : launcherHashVerified && engineHashVerified
+        ? `Tudo atualizado com o GitHub (v${esc(updateInfo.latestVersion)})`
+        : `Release GitHub v${esc(updateInfo.latestVersion)} verificada · Build Local (sincronização manual)`
 
   banner.innerHTML = `
     <div class="update-banner-head">
@@ -5877,7 +6153,7 @@ async function main(): Promise<void> {
           setNotice(process.message, process.failed)
         }
         if (process.kind === 'play') {
-          void refreshSettings()
+          void syncFromInGameF10()
           void invoke<boolean>('safe_start_status').then(pending => {
             safeStartPending = !!pending
             updateQuickGraphics()
@@ -5928,13 +6204,16 @@ async function main(): Promise<void> {
     void syncWindowMaxState()
     void applyUiScale()
   })
+  window.addEventListener('focus', () => {
+    void syncFromInGameF10()
+  })
 
   if (boot.notice) {
     setNotice(boot.notice + '\n' + boot.configPath, true)
   }
 
   void refreshReady()
-  void refreshSettings()
+  void syncFromInGameF10()
   void refreshBindings()
   if (config.paths.larpExe) {
     void refreshRuntimes(false)

@@ -177,6 +177,23 @@ fn resolve_mfg_unlocker(
     .find(|file| file.is_file()))
 }
 
+/// Caps `logs/launcher.log` at 10 MiB per rotation (keeping one `launcher.prev.log`
+/// backup) so diagnostic logs never grow unboundedly across long play sessions.
+const LAUNCHER_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+fn rotate_launcher_log(logs: &Path, max_bytes: u64) {
+    let active = logs.join("launcher.log");
+    let Ok(meta) = fs::metadata(&active) else {
+        return;
+    };
+    if meta.len() < max_bytes {
+        return;
+    }
+    let prev = logs.join("launcher.prev.log");
+    let _ = fs::remove_file(&prev);
+    let _ = fs::rename(&active, &prev);
+}
+
 /// The MFG Unlocker's overlay settings, beside the working directory.
 const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
 
@@ -259,6 +276,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
+    "LARP_HOST_WAVE",
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -279,6 +297,57 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .iter()
             .filter_map(|def| def.env)
             .any(|key| key.eq_ignore_ascii_case(upper_name))
+}
+
+const VULKAN_STAGED_MARKER: &str = ".bta6-vulkan-staged";
+const VULKAN_SHIM_DLLS: &[&str] = &["d3d12.dll", "d3d12core.dll", "dxgi.dll"];
+
+/// Removes any Vulkan (`vkd3d-proton` + DXVK) shim DLLs previously staged by
+/// the launcher into `root/`, restoring the stock Windows D3D12 path cleanly.
+/// Never deletes files that were not recorded in `.bta6-vulkan-staged`.
+pub(crate) fn cleanup_vulkan_staging(root: &Path) {
+    let marker = root.join(VULKAN_STAGED_MARKER);
+    let Ok(text) = fs::read_to_string(&marker) else {
+        return;
+    };
+    for line in text.lines() {
+        let name = line.trim();
+        if VULKAN_SHIM_DLLS.iter().any(|allowed| allowed.eq_ignore_ascii_case(name)) {
+            let _ = fs::remove_file(root.join(name));
+        }
+    }
+    let _ = fs::remove_file(&marker);
+}
+
+/// Prepares the requested graphics backend (`"d3d12"` default or `"vulkan"`
+/// opt-in via `root/vulkan/{d3d12.dll, d3d12core.dll, dxgi.dll}`).
+fn sync_vulkan_backend(root: &Path, backend: &str) -> Result<bool> {
+    if backend != "vulkan" {
+        cleanup_vulkan_staging(root);
+        return Ok(false);
+    }
+    let src_dir = root.join("vulkan");
+    let missing: Vec<&str> = VULKAN_SHIM_DLLS
+        .iter()
+        .copied()
+        .filter(|name| !src_dir.join(name).is_file())
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "Vulkan (vkd3d-proton) selecionado, mas faltam DLL(s) em {}: {}. Copie d3d12.dll e d3d12core.dll (vkd3d-proton x64) + dxgi.dll (DXVK x64) para essa pasta ou volte o Backend Gráfico para Direct3D 12 (Padrão).",
+            src_dir.display(),
+            missing.join(", ")
+        );
+    }
+    let mut staged = Vec::with_capacity(VULKAN_SHIM_DLLS.len());
+    for &dll in VULKAN_SHIM_DLLS {
+        fs::copy(src_dir.join(dll), root.join(dll))
+            .with_context(|| format!("Staging Vulkan shim {dll} into {}", root.display()))?;
+        staged.push(dll);
+    }
+    fs::write(root.join(VULKAN_STAGED_MARKER), staged.join("\n") + "\n")
+        .context("Recording Vulkan staging marker")?;
+    Ok(true)
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -473,6 +542,24 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
+    if launch.host_wave_mode == "32" {
+        child.env("LARP_HOST_WAVE", "32");
+    }
+    if sync_vulkan_backend(root, &launch.graphics_backend)? {
+        // Keep vkd3d-proton pipeline cache inside BTA6's isolated blobs-<host> directory.
+        let vkd3d_cfg = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+        if !vkd3d_cfg
+            .split([',', ';'])
+            .any(|tok| tok.trim() == "pipeline_library_app_cache")
+        {
+            let next_cfg = if vkd3d_cfg.trim().is_empty() {
+                "pipeline_library_app_cache".to_owned()
+            } else {
+                format!("{vkd3d_cfg},pipeline_library_app_cache")
+            };
+            child.env("VKD3D_CONFIG", next_cfg);
+        }
+    }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }
@@ -663,6 +750,7 @@ impl Runner {
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;
+        rotate_launcher_log(&logs, LAUNCHER_LOG_MAX_BYTES);
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -698,6 +786,9 @@ impl Runner {
             }
             let started_at = Instant::now();
             let result = runner.run(first, &config, &root, &recompile_marker, &mut output);
+            if kind == Kind::Play && config.launch.graphics_backend == "vulkan" {
+                cleanup_vulkan_staging(&root);
+            }
             let elapsed = started_at.elapsed();
             let cancelled = runner.active.lock().unwrap().cancelled;
             let mut safe_next = false;
@@ -1627,6 +1718,39 @@ mod tests {
         // (a managed key matches whatever case the variable was set in)
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+        assert!(is_managed_larp_env("LARP_HOST_WAVE"));
+    }
+
+    #[test]
+    fn vulkan_backend_stages_and_cleans_up_safely_without_touching_user_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let user_file = root.join("keep_me.dll");
+        fs::write(&user_file, b"user").unwrap();
+
+        // Missing DLLs -> clear actionable error.
+        let err = sync_vulkan_backend(root, "vulkan").unwrap_err().to_string();
+        assert!(err.contains("d3d12.dll") && err.contains("dxgi.dll"), "{err}");
+
+        // Populate root/vulkan with all 3 required shims -> stages cleanly.
+        let vk_dir = root.join("vulkan");
+        fs::create_dir_all(&vk_dir).unwrap();
+        for dll in VULKAN_SHIM_DLLS {
+            fs::write(vk_dir.join(dll), format!("shim:{dll}")).unwrap();
+        }
+        assert!(sync_vulkan_backend(root, "vulkan").unwrap());
+        for dll in VULKAN_SHIM_DLLS {
+            assert!(root.join(dll).is_file(), "{dll} must be staged");
+        }
+        assert!(root.join(VULKAN_STAGED_MARKER).is_file());
+
+        // Switching back to d3d12 cleans up staged shims and preserves user files.
+        assert!(!sync_vulkan_backend(root, "d3d12").unwrap());
+        for dll in VULKAN_SHIM_DLLS {
+            assert!(!root.join(dll).exists(), "{dll} must be removed on d3d12");
+        }
+        assert!(!root.join(VULKAN_STAGED_MARKER).exists());
+        assert!(user_file.is_file(), "unrelated files must never be removed");
     }
 
     #[test]
@@ -1715,5 +1839,20 @@ mod tests {
         assert!(!safe_start_pending(dir.path()));
         // Idempotent when already absent.
         clear_safe_start(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn launcher_log_rotates_when_over_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("launcher.log");
+        let prev = dir.path().join("launcher.prev.log");
+        fs::write(&active, vec![b'a'; 64]).unwrap();
+        rotate_launcher_log(dir.path(), 128);
+        assert!(active.is_file());
+        assert!(!prev.exists());
+
+        rotate_launcher_log(dir.path(), 32);
+        assert!(!active.exists());
+        assert_eq!(fs::metadata(&prev).unwrap().len(), 64);
     }
 }

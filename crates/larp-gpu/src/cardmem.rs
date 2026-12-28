@@ -222,15 +222,60 @@ static DRAIN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static DRAIN_EVENTS: AtomicU64 = AtomicU64::new(0);
 static LAST_DRAIN_FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// 4-state VRAM pressure machine translated from PengVIn's `pager_vram.rs`
+/// (`Open / OnDemand / Tight / Drain` + `Growth` 1s pause / 3s slow ramp) to
+/// Windows DXGI WDDM (`LOCAL` + `NON_LOCAL` segments).
+///
+/// Prevents the binary drain-lock hysteresis where WDDM demotes hot surfaces
+/// to PCIe shared memory and elastic growth immediately re-consumes freed
+/// headroom before demoted pages can re-promote back into local VRAM.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VramState {
+    Open = 0,
+    OnDemand = 1,
+    Tight = 2,
+    Drain = 3,
+}
+
+impl VramState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Open,
+            1 => Self::OnDemand,
+            2 => Self::Tight,
+            _ => Self::Drain,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "Open",
+            Self::OnDemand => "OnDemand",
+            Self::Tight => "Tight",
+            Self::Drain => "Drain",
+        }
+    }
+}
+
+static VRAM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(VramState::Open as u8);
+static LAST_SHARED_MB: AtomicU64 = AtomicU64::new(0);
+static GROWTH_UNLOCK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Cooldown (ms) after leaving `Drain` before elastic streaming growth may
+/// resume (PengVIn `Growth::paused` 1s recovery floor, adapted for WDDM
+/// re-promotion stability).
+const POST_DRAIN_GROWTH_HOLD_MS: u64 = 1_500;
+
 /// Pure decision function for WDDM drain/recovery mode (inspired by PengVIn's
-/// `Pressure::Drain` state machine): triggers when local VRAM crosses 95% of
+/// `Pressure::Drain` state machine): triggers when local VRAM crosses 94% of
 /// effective budget, or when shared (non-local PCIe) usage surges by >= 384 MiB
 /// above steady baseline while local VRAM is above 82% of budget.
 fn should_drain_vram(local_used: u64, budget: u64, shared_used: u64, shared_baseline: u64) -> bool {
     if budget == 0 {
         return false;
     }
-    if local_used >= (budget / 100) * 95 {
+    if local_used >= (budget / 100) * 94 {
         return true;
     }
     const SHARED_SURGE: u64 = 384 << 20;
@@ -239,10 +284,76 @@ fn should_drain_vram(local_used: u64, budget: u64, shared_used: u64, shared_base
         && local_used >= (budget / 100) * 82
 }
 
+/// Pure 4-state hysteresis transition for Windows WDDM VRAM pressure.
+/// - Enters `Drain` immediately on local cliff (>=94%) or PCIe shared surge.
+/// - Exits `Drain` -> `Tight` only once local drops <= 86% AND shared surge
+///   cools below +192 MiB (leaving genuine room for WDDM re-promotion).
+/// - Holds `Tight` above 86% local or +192 MiB shared; `OnDemand` at 78..86%;
+///   `Open` below 78% with calm shared usage.
+fn next_vram_state(
+    prev: VramState,
+    local_used: u64,
+    budget: u64,
+    shared_used: u64,
+    shared_baseline: u64,
+) -> VramState {
+    if budget == 0 {
+        return VramState::Open;
+    }
+    if should_drain_vram(local_used, budget, shared_used, shared_baseline) {
+        return VramState::Drain;
+    }
+    const SHARED_COOL: u64 = 192 << 20;
+    let shared_elevated =
+        shared_baseline != u64::MAX && shared_used > shared_baseline.saturating_add(SHARED_COOL);
+    let local_pct = ((u128::from(local_used) * 100) / u128::from(budget)) as u64;
+    if prev == VramState::Drain {
+        // Hysteresis floor: stay in Drain until real headroom exists for WDDM page-in.
+        if local_pct > 86 || shared_elevated {
+            return VramState::Drain;
+        }
+        return VramState::Tight;
+    }
+    if local_pct >= 86 || shared_elevated {
+        VramState::Tight
+    } else if local_pct >= 78 {
+        VramState::OnDemand
+    } else {
+        VramState::Open
+    }
+}
+
+/// Current 4-state WDDM VRAM pressure state.
+pub(crate) fn vram_state() -> VramState {
+    VramState::from_u8(VRAM_STATE.load(Relaxed))
+}
+
 /// True when the card is in active WDDM drain recovery mode (empty layer heaps
 /// and cold caches should be released immediately back to the OS).
 pub(crate) fn is_draining() -> bool {
     DRAIN_ACTIVE.load(Relaxed)
+}
+
+/// Public lock-free VRAM pressure tier (`0=Open, 1=OnDemand, 2=Tight, 3=Drain`)
+/// for HLE adaptive frame hydration.
+pub fn vram_pressure_tier() -> u8 {
+    vram_state() as u8
+}
+
+/// True when elastic streaming budget expansion is allowed: blocked during
+/// `Drain` and `Tight`, and held for `POST_DRAIN_GROWTH_HOLD_MS` after leaving
+/// `Drain` so freed VRAM is not immediately re-consumed before WDDM page-in.
+pub(crate) fn allows_elastic_growth() -> bool {
+    if !vram_drain_recover_enabled() {
+        return true;
+    }
+    match vram_state() {
+        VramState::Drain | VramState::Tight => false,
+        VramState::Open | VramState::OnDemand => {
+            let unlock_ms = GROWTH_UNLOCK_MS.load(Relaxed);
+            unlock_ms == 0 || crate::host::now_ms() >= unlock_ms
+        }
+    }
 }
 
 fn refresh_look(l: &mut Look) {
@@ -263,14 +374,19 @@ fn refresh_look(l: &mut Look) {
     if vram_drain_recover_enabled()
         && let Some(f) = l.figures
     {
+        LAST_SHARED_MB.store(shared_used >> 20, Relaxed);
         if frame >= 180 && shared_used > 0 {
             let _ = SHARED_BASELINE.fetch_min(shared_used, Relaxed);
         }
         let baseline = SHARED_BASELINE.load(Relaxed);
-        let draining = should_drain_vram(f.used, f.budget, shared_used, baseline);
+        let prev = vram_state();
+        let next = next_vram_state(prev, f.used, f.budget, shared_used, baseline);
+        VRAM_STATE.store(next as u8, Relaxed);
+        let draining = next == VramState::Drain;
         let was = DRAIN_ACTIVE.swap(draining, Relaxed);
         if draining && !was {
             DRAIN_EVENTS.fetch_add(1, Relaxed);
+            crate::ownedslab::drop_current_under_pressure();
             tracing::info!(
                 local_mb = f.used >> 20,
                 budget_mb = f.budget >> 20,
@@ -279,6 +395,16 @@ fn refresh_look(l: &mut Look) {
                 shared_base_mb = if baseline == u64::MAX { 0 } else { baseline >> 20 },
                 high_prio = crate::residency::high_priority_count(),
                 "card memory: WDDM drain recovery entered (evacuating idle layer heaps to prevent PCIe 8-FPS lock)"
+            );
+        } else if !draining && was {
+            GROWTH_UNLOCK_MS.store(crate::host::now_ms().saturating_add(POST_DRAIN_GROWTH_HOLD_MS), Relaxed);
+            tracing::info!(
+                state = next.as_str(),
+                local_mb = f.used >> 20,
+                budget_mb = f.budget >> 20,
+                shared_mb = shared_used >> 20,
+                shared_base_mb = if baseline == u64::MAX { 0 } else { baseline >> 20 },
+                "card memory: WDDM drain recovery exited (headroom restored; holding elastic growth briefly for page-in)"
             );
         }
     }
@@ -558,9 +684,13 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
     let [placed, placed_hosted, placed_bytes] = crate::resource::placed_census();
+    let [ev_ok, ev_mb, sk_flags, sk_age, sk_refs, sk_busy] = crate::shadow::copies_lru_diag();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        vram_state = vram_state().as_str(),
+        shared_mb = LAST_SHARED_MB.load(Relaxed),
+        copies_lru = %format_args!("ev={ev_ok}({ev_mb}MB) skip[flg={sk_flags},age={sk_age},ref={sk_refs},bsy={sk_busy}]"),
         placed_textures = placed,
         placed_hosted,
         placed_hosted_mb = mb(placed_bytes),
@@ -990,7 +1120,30 @@ mod tests {
         assert!(should_drain_vram(4700 * MIB, budget, 950 * MIB, 500 * MIB));
         // Shared surge while local VRAM is low (<82%): does not false-trigger.
         assert!(!should_drain_vram(3500 * MIB, budget, 950 * MIB, 500 * MIB));
-        // Uninitialized baseline: does not false-trigger below 95% local.
+        // Uninitialized baseline: does not false-trigger below 94% local.
         assert!(!should_drain_vram(4700 * MIB, budget, 2000 * MIB, u64::MAX));
+    }
+
+    #[test]
+    fn vram_four_state_machine_enforces_drain_hysteresis_for_wddm_page_in() {
+        const MIB: u64 = 1 << 20;
+        let budget = 6400 * MIB;
+        let base = 360 * MIB;
+        // Calm VRAM below 78% -> Open.
+        assert_eq!(next_vram_state(VramState::Open, 4500 * MIB, budget, 400 * MIB, base), VramState::Open);
+        // 80% local -> OnDemand.
+        assert_eq!(next_vram_state(VramState::Open, 5120 * MIB, budget, 400 * MIB, base), VramState::OnDemand);
+        // 88% local -> Tight.
+        assert_eq!(next_vram_state(VramState::OnDemand, 5632 * MIB, budget, 400 * MIB, base), VramState::Tight);
+        // 94% local -> Drain.
+        assert_eq!(next_vram_state(VramState::Tight, 6020 * MIB, budget, 400 * MIB, base), VramState::Drain);
+        // Hysteresis: still 90% local after Drain -> MUST stay Drain (do not bounce early!).
+        assert_eq!(next_vram_state(VramState::Drain, 5760 * MIB, budget, 400 * MIB, base), VramState::Drain);
+        // Hysteresis: local cooled to 84%, but shared PCIe still +250 MiB above base -> MUST stay Drain.
+        assert_eq!(next_vram_state(VramState::Drain, 5376 * MIB, budget, 610 * MIB, base), VramState::Drain);
+        // Both local <= 86% AND shared cooled <= +192 MiB -> exits Drain into Tight (never jumps straight to Open).
+        assert_eq!(next_vram_state(VramState::Drain, 5376 * MIB, budget, 500 * MIB, base), VramState::Tight);
+        // Further drop below 78% -> Open.
+        assert_eq!(next_vram_state(VramState::Tight, 4800 * MIB, budget, 450 * MIB, base), VramState::Open);
     }
 }

@@ -749,26 +749,71 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
-    let inputs = Inputs {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    let mut inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
-        vectors_scale: d.vectors_scale,
-        jitter: d.jitter,
+        vectors_scale: sanitize_fg_scale(d.vectors_scale),
+        jitter: sanitize_fg_jitter(d.jitter),
         reset: d.reset,
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
         consumed: crate::framewarp::snapshot_consumed(),
     };
+    let pose = inputs
+        .camera
+        .as_ref()
+        .and_then(|c| View::of(c, &inputs))
+        .map(|v| (v.axes(), v.fov));
+    let frame = crate::frame::current();
+    let before = held(&LAST_DISPATCH).replace((frame, pose));
+    inputs.reset = kept_reset(d.reset, before, frame, pose);
     if crate::framewarp::active() {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
         crate::framewarp::publish_view(view, inputs.consumed);
     }
     pending_input(title_list, Some(inputs));
+}
+
+/// Replaces non-finite jitter components with `0.0` before passing inputs to
+/// Frame Generation backends (prevents NaN/Inf from destabilizing optical flow
+/// during cutscenes or camera transitions).
+fn sanitize_fg_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Replaces non-finite or zero motion-vector scales with `1.0` before passing
+/// inputs to Frame Generation backends.
+fn sanitize_fg_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if !v.is_finite() || v == 0.0 { 1.0 } else { v })
+}
+
+/// Camera pose snapshot (`axes`, vertical `fov` in radians) at the previous
+/// upscaler dispatch, used by [`kept_reset`] to filter spurious FG resets.
+type DispatchPose = ([[f32; 3]; 4], f32);
+
+static LAST_DISPATCH: Mutex<Option<(u64, Option<DispatchPose>)>> = Mutex::new(None);
+
+/// Whether Frame Generation keeps the reset flag the title sent on this
+/// upscaler dispatch. The title sets reset on many consecutive frames without
+/// a real cut; keeping FG resets only when a discontinuity is not ruled out
+/// (first frame, skipped frame, missing camera, or camera cut) prevents
+/// optical-flow thrashing and stalls while preserving upscaler resets intact.
+fn kept_reset(
+    asked: bool,
+    before: Option<(u64, Option<DispatchPose>)>,
+    frame: u64,
+    now: Option<DispatchPose>,
+) -> bool {
+    let (Some((then, Some((prev_axes, prev_fov)))), Some((cur_axes, cur_fov))) = (before, now) else {
+        return asked;
+    };
+    asked && (frame > then.saturating_add(1) || camera_cut(cur_axes, cur_fov, prev_axes, prev_fov))
 }
 
 fn pending_input(title_list: This, inputs: Option<Inputs>) {
@@ -2880,7 +2925,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, camera_cut, copy_slot};
+    use super::{Arc, COPY_SLOTS, CopySlot, camera_cut, copy_slot, kept_reset, sanitize_fg_jitter, sanitize_fg_scale};
 
     #[test]
     fn highres_pacer_splits_coarse_and_fine_windows() {
@@ -2919,5 +2964,31 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn fg_input_sanitization_neutralizes_nan_inf_and_zero_scale() {
+        assert_eq!(sanitize_fg_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_fg_jitter([-0.25, f32::NEG_INFINITY]), [-0.25, 0.0]);
+        assert_eq!(sanitize_fg_scale([0.0, f32::NAN]), [1.0, 1.0]);
+        assert_eq!(sanitize_fg_scale([f32::INFINITY, -2.0]), [1.0, -2.0]);
+    }
+
+    #[test]
+    fn kept_reset_filters_spurious_consecutive_resets_but_keeps_cuts_and_gaps() {
+        let fov = 60f32.to_radians();
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]];
+        let slight = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.2, 0.0, 0.0]];
+        let jumped = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [30.0, 0.0, 0.0]];
+        // First dispatch (no prior pose) honors title reset.
+        assert!(kept_reset(true, None, 10, Some((axes, fov))));
+        // Consecutive frame with smooth camera motion filters out spurious title reset.
+        assert!(!kept_reset(true, Some((10, Some((axes, fov)))), 11, Some((slight, fov))));
+        // Frame gap (skipped frame / pause / loading) preserves reset.
+        assert!(kept_reset(true, Some((10, Some((axes, fov)))), 13, Some((slight, fov))));
+        // True camera cut (>5 units jump) preserves reset.
+        assert!(kept_reset(true, Some((10, Some((axes, fov)))), 11, Some((jumped, fov))));
+        // Title did not ask for reset -> never injects one here.
+        assert!(!kept_reset(false, Some((10, Some((axes, fov)))), 11, Some((jumped, fov))));
     }
 }

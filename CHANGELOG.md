@@ -2,6 +2,22 @@
 
 All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
 
+## 2026-12-28 — v2.6.0 (Waves 15–16.9): Auto Native FSR 3.1 on Non-RDNA4, Locked Post-FG Display Cap, Zero-Rainbow Re-Armable RT Veil, AMD TDR Hardening & Adaptive FPS Hydration
+
+### Rendering Fidelity, Smart Upscaling & Locked Post-FG Frame Pacing
+- **Auto-Select Native `FSR 3.1.6` on Non-RDNA4 GPUs (`fsr.rs`, `LARP_FSR_VERSION`):** Prevents FidelityFX from loading slow emulated `FSR 4.1.2` on RDNA2/RDNA3/NVIDIA/Intel cards while keeping hardware `FSR 4.1.2` on RDNA4 (`RX 90xx`) — delivering **`+6` to `+9` native FPS (`+12` to `+18` FG 2×)**, **`-174 MB` VRAM**, **`-18 ms` max frame-time spikes**, built-in RCAS (`-8 MB` scratch VRAM), and full native reactive + transparency masks (`39.5–39.7 FPS` native / `78.9 FPS` FG in Quality; `34.9–35.8 FPS` native / `69.7–71.2 FPS` FG in Ultra Quality `1472×832`).
+- **Locked Post-FG Display FPS Cap (`frame.rs`, `xefg.rs`, `population.rs`, `LARP_FG_DISPLAY_CAP`):** Automatically paces native frames by the active Frame Generation multiplier when FG is generating so `frame_rate = 60` locks **displayed** FPS at `60.0 FPS` (`30.0 native × 2`) without 40 FPS VBlank quantization — keeping menus at `60 FPS`, cutting open-world GPU load/heat/VRAM (`-107 MB` VRAM), and seamlessly supporting `120`/`144 Hz` display caps.
+- **Native Title Reactive Mask Forwarding for Intel XeSS & HDR-Safe RCAS/CAS (`dlss.rs`, `xess.rs`, `sharpen.rs`):** Forwards the title's own `R8_UNORM` reactive mask (`0xD8`) to XeSS at `0 ms` GPU / `0 B` VRAM (`LARP_XESS_NATIVE_REACTIVE=0` opts out), restores XeSS's native ML temporal denoiser by making synthetic masks opt-in (`LARP_XESS_AUTO_RESPONSIVE=1`), and wires HDR-safe AMD RCAS/CAS (`upscaler_sharpening = 0.1`).
+- **Re-Armable Zero-VRAM RT Convergence Veil (`planes.rs`):** Raises `WORLD_DRAW_THRESHOLD` (`50 → 250`) and extends post-`LARP_RT_HOLD_FRAMES` convergence by `36` frames on both initial world entry and subsequent save/world reloads (`0 B` VRAM in gameplay), eliminating colored RTGI denoiser blotches when characters first appear.
+
+### Crash Hardening, VRAM Stability & Vice City Driving Optimization
+- **AMD Windows TDR Fix (`code.rs`, `mips.rs`):** Neutralizes the 20-byte LOD crossfade dither sequence in 4 pixel shaders causing `0x887A0006` device resets on AMD Windows without discarding geometry or alpha cutouts, and adds `COMPACT_NO_ROOM_COOLDOWN_FRAMES = 60`.
+- **DirectStorage `libdeflate → zlib-rs` Fallback (`dstorage.rs`):** Eliminates `54×` silent `core_bvh4.rpf` decompression failures where `libdeflate 1.27` rejected valid RFC 1950 streams with trailing bytes.
+- **4-State WDDM VRAM Hysteresis & 5-Channel Adaptive FPS Hydration (`cardmem.rs`, `population.rs`, `settings.rs`):** Adds 4-state VRAM pressure hysteresis + empty-pages RAM trimmer, native 3-tier crowd/traffic hydration shedding parked curbside vehicles first under load, facial rig & `PedSkinning` exact F16 precision, monotonic `Low → Ultra` presets with fixed `SLOD2..4` distances (`8/16/32`), Vice City Medium draw/VRAM tuning (`small_cull_threshold=0.5`, `max_tex_upgrades_per_frame=5`, `water_reflection_res=512×512`, `vrs_enabled=off`), and `BTA6_Lab` auto-outfit-guard disabled (`repair_auto=0`, `lucia_guard=0`) to preserve mission outfits.
+
+### Biza's Launcher v2.6.0
+- **F10 ↔ Launcher Deduplicated Sync & Batch Apply:** Full bidirectional sync with `settings.ini`, 4-tier `1080p / 1440p / 4K` `Auto-Calibrate PC` (`FSR 3.1` + `Ultra Quality` + `XeSS-FG 2×` on AMD), explicit **Safe Start** banner on Play screen with one-click dismiss, automatic `10 MiB` `launcher.log` rotation, and transparent local-build vs GitHub SHA-256 updater status with anti-downgrade guard.
+
 ## 2026-12-25 — v2.5.0 (Waves 9–14.3): Native FidelityFX Masks, 6-Biome PGO + Zero-Alloc Submit, Dota 2 PC Controls & Live Prompts, Clean Frame Generation & `BTA6_QoL.asi` Pack
 
 ### Native FPS Records, Visual Fidelity & CPU Submit Optimization (Waves 9–12)

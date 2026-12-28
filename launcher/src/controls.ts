@@ -203,6 +203,26 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'graphicsBackend',
+    label: 'Backend Gráfico (D3D12 / Vulkan)',
+    description: 'Direct3D 12 (Padrão) é o caminho principal otimizado para Windows. Vulkan (vkd3d-proton, experimental) exige colocar d3d12.dll, d3d12core.dll (vkd3d-proton x64) e dxgi.dll (DXVK x64) na pasta vulkan\\ ao lado do bta6.exe; limpo automaticamente ao sair.',
+    control: 'segmented',
+    choices: [
+      ['d3d12', 'Direct3D 12 (Padrão)'],
+      ['vulkan', 'Vulkan (vkd3d-proton)'],
+    ],
+  },
+  {
+    key: 'hostWaveMode',
+    label: 'Modo de Compatibilidade GPU (Wave)',
+    description: 'Auto usa o tamanho nativo de wave da GPU (64 em RDNA2/3/4, 32 em NVIDIA). Wave32 (LARP_HOST_WAVE=32) ajuda GPUs AMD RDNA1 (RX 5000) ou drivers com artefatos de compute.',
+    control: 'segmented',
+    choices: [
+      ['auto', 'Auto (Nativo)'],
+      ['32', 'Wave32 (Compat. RDNA1)'],
+    ],
+  },
+  {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
     description: 'Prepare compute and previously used graphics pipelines during loading. Unseen graphics can still stutter on first use. Leave off for full preloading.',
@@ -490,6 +510,18 @@ export const postfxFields: string[] = [
   'heat_haze',
 ]
 
+/** Curated high-impact manual GPU/VRAM visual quality controls (zero placebo). */
+export const qualityManualFields: string[] = [
+  'global_illumination_quality',
+  'reflection_quality',
+  'ssro_sample_count',
+  'directional_shadow_quality',
+  'rt_directional_shadows',
+  'volumetrics_quality',
+  'water_quality',
+  'grass_lod',
+]
+
 /** World detail & population: lower to cut CPU load in the city (applied live). */
 export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_density']
 
@@ -516,6 +548,8 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
+  'graphicsBackend',
+  'hostWaveMode',
   'asyncCompute',
   'lazyPipelines',
   'subrenderWorkers',
@@ -538,12 +572,12 @@ export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
   resolution: 'Output display resolution. 16:10 and ultrawide sizes (2560×1600, 3440×1440, 5120×1440, ...) turn on the bundled any-resolution patches (VI-Ultrawide) automatically; uw-options.ini is not used with them.',
-  frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
+  frame_rate: 'Teto de FPS NATIVO (antes do Frame Generation). Ex.: 60 nativo permite até 120 FPS com FG 2×; no menu de Pause o FG desliga e mostra o teto nativo. Suporta até 144 FPS.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
-  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
-  upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
+  upscaler_sharpening: 'Nitidez pós-upscale (AMD RCAS/CAS HDR-safe rodando em DLSS e XeSS; RCAS nativo no FSR). Ideal 0.2–0.3 para rostos, fios e horizonte nítidos sem halo.',
+  upscaler_sharpener: 'Filtro de nitidez usado em DLSS e XeSS: RCAS evita halos e limpa granulado (padrão); CAS reforça micro-contraste.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
@@ -556,9 +590,19 @@ export const friendlyDescriptions: Record<string, string> = {
   aim_vignette: 'Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.',
   dark_edges: 'Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.',
   heat_haze: 'Experimental. Off skips heat shimmer distortion in early composite & scattering while keeping sky/atmosphere intact.',
-  draw_scale: 'How far objects and grass are drawn. Below 100% cuts CPU draw calls in the city; changes apply live.',
-  crowd_density: 'How many pedestrians spawn. Lower cuts CPU AI and draw load; changes apply live.',
-  traffic_density: 'How many road and parked vehicles spawn. Lower cuts CPU simulation and draw load; changes apply live.',
+  draw_scale: 'Escala de distância de desenho (objetos e vegetação). Abaixo de 70% reduz ainda mais objetos pequenos; em 100% preserva fios e chuva no quarteirão inteiro (aplica ao vivo).',
+  crowd_density: 'Densidade de pedestres na cidade. Reduzir alivia CPU e draw calls em áreas densas (aplica ao vivo).',
+  traffic_density: 'Densidade de veículos nas ruas e estacionados. Reduzir alivia CPU e VRAM na cidade (aplica ao vivo).',
+  global_illumination_quality: 'Iluminação Global (RTGI). Alto impacto em GPU e VRAM; baixar de High para Low/Medium gera ganho imediato de FPS (mantenha até High no Series S para evitar vazamento azul).',
+  reflection_quality: 'Qualidade dos reflexos (RT + superfícies). Alto impacto em GPU/VRAM; ajuste junto com Screen-Space Samples para nitidez dos reflexos.',
+  ssro_sample_count: 'Amostras de reflexão/oclusão em tela (1 a 8). Controla o granulado/esfarelamento em reflexos e bordas: 1 = máx. FPS, 2 = equilíbrio 8 GB, 4+ = reflexos mais limpos.',
+  directional_shadow_quality: 'Sombras do sol. Alto impacto em GPU e VRAM; baixar para Low/Medium libera frame time em áreas abertas.',
+  rt_directional_shadows: 'Sombras solares com Ray Tracing. Impacto direto em GPU e CPU; baixar alivia quedas em cenários urbanos.',
+  volumetrics_quality: 'Névoa volumétrica, neblina marítima e feixes de luz. Um dos maiores custos de GPU em clima nublado/neblina; Low/Medium evita gargalos e rastros.',
+  water_quality: 'Qualidade da água, ondas e reflexos aquáticos. Alto impacto em áreas costeiras e praias.',
+  grass_lod: 'Distância de vegetação e grama (0.25 a 4). Reduzir para 0.5 ou 0.25 economiza muito CPU/GPU sem cortar fios nem chuva perto do jogador.',
+  rt_local_shadows: 'AVISO: mantenha em Low ou Medium — High/Ultra causa crash nativo conhecido no motor do jogo.',
+  local_shadow_quality: 'Qualidade de sombras de luzes locais. AVISO: evite Ultra em 4K (crash nativo conhecido).',
   gamma: 'Display brightness curve. Auto matches the console default (2.40).',
 }
 
@@ -581,10 +625,12 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },
-    { value: '20', label: '20' },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+    { value: '90', label: '90' },
+    { value: '120', label: '120' },
+    { value: '144', label: '144' },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
@@ -644,6 +690,55 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Auto' },
     { value: 'off', label: 'Off' },
     { value: 'on', label: 'On' },
+  ],
+  global_illumination_quality: [
+    { value: 'default', label: 'Auto' },
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Med' },
+    { value: 'high', label: 'High' },
+    { value: 'ultra', label: 'Ultra' },
+  ],
+  reflection_quality: [
+    { value: 'default', label: 'Auto' },
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Med' },
+    { value: 'high', label: 'High' },
+    { value: 'ultra', label: 'Ultra' },
+  ],
+  ssro_sample_count: [
+    { value: 'default', label: 'Auto' },
+    { value: '1', label: '1' },
+    { value: '2', label: '2' },
+    { value: '4', label: '4' },
+    { value: '8', label: '8' },
+  ],
+  directional_shadow_quality: [
+    { value: 'default', label: 'Auto' },
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Med' },
+    { value: 'high', label: 'High' },
+    { value: 'ultra', label: 'Ultra' },
+  ],
+  rt_directional_shadows: [
+    { value: 'default', label: 'Auto' },
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Med' },
+    { value: 'high', label: 'High' },
+    { value: 'ultra', label: 'Ultra' },
+  ],
+  volumetrics_quality: [
+    { value: 'default', label: 'Auto' },
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Med' },
+    { value: 'high', label: 'High' },
+    { value: 'ultra', label: 'Ultra' },
+  ],
+  water_quality: [
+    { value: 'default', label: 'Auto' },
+    { value: 'low', label: 'Low' },
+    { value: 'medium', label: 'Med' },
+    { value: 'high', label: 'High' },
+    { value: 'ultra', label: 'Ultra' },
   ],
 }
 

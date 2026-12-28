@@ -3177,6 +3177,33 @@ dd {
   border: 1px solid rgba(244, 63, 94, 0.35);
 }
 
+.when-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  letter-spacing: 0.02em;
+  color: var(--fg-muted);
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid var(--border);
+}
+
+.when-badge.when-now {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.22);
+}
+
+.when-badge.when-reset {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.22);
+}
+
+.when-badge.when-start {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.25);
+}
+
 .opt-modal {
   width: min(680px, 92vw);
   max-height: 84vh;

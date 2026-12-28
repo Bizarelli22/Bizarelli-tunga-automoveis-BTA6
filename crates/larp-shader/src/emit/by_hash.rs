@@ -132,6 +132,145 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
+// AMD Windows driver (`amdxc64.dll`) hangs (`0x887A0006` `DXGI_ERROR_DEVICE_HUNG`)
+// on RDNA2/RDNA3/RDNA4 when indirect mesh draws hit the 5-instruction LOD crossfade
+// dither sequence (`v_cmpx_gt_f32 (noise > fade)`, `s_andn2`, all-dead branch,
+// `s_wqm`, `s_and`). Adapted from community shader-rule research (DominickDuh,
+// panvarg, Jaxe #419 / #698): neutralizing those 5 instructions to `s_nop` before
+// shading preserves 100% of the mesh geometry, all MRT exports, alpha-clipping
+// cutouts (e.g. `0x188` in `a5650efaef2741c6`), and independent quad masks.
+// Active by default on native Windows AMD (`auto` = 4 core shaders); `all` covers
+// all 13 related LOD-fade shaders; `0`/`off`/`false` disables. Never alters NVIDIA
+// or Linux/Wine/RADV.
+const fn lod_fade(len: usize, fnv: u64, from: usize) -> Code {
+    Code {
+        len,
+        fnv,
+        from,
+        to: from + 5 * 4,
+        words: &[], // replace_code pads the range with s_nop
+        every_host: true,
+    }
+}
+
+const LOD_WATER: (u64, Code) = (
+    0x6590_393e_d93f_f071,
+    lod_fade(4800, 0x2456_e1cd_e348_d8f1, 0xd4),
+);
+const LOD_WORLD: (u64, Code) = (
+    0xb564_0b10_7548_3a54,
+    lod_fade(5824, 0x11d6_3dd7_2ffa_835f, 0xd4),
+);
+const LOD_TREES: (u64, Code) = (
+    0x271a_87c5_4ac6_48a5,
+    lod_fade(3712, 0x1703_a0fd_01dc_2b91, 0xd4),
+);
+// Ropes/carpet: preserves the alpha-cutout test at 0x188; only removes the LOD fade at 0x480.
+const LOD_CUTOUT: (u64, Code) = (
+    0xa565_0efa_ef27_41c6,
+    lod_fade(5632, 0xe325_4e2b_1b42_fba0, 0x480),
+);
+
+const AMD_LOD_CORE_FADES: &[(u64, Code)] = &[LOD_WATER, LOD_WORLD, LOD_TREES, LOD_CUTOUT];
+
+const AMD_LOD_ALL_FADES: &[(u64, Code)] = &[
+    LOD_WATER,
+    LOD_WORLD,
+    LOD_TREES,
+    LOD_CUTOUT,
+    (
+        0x04c0_3f1f_bca6_e95a,
+        lod_fade(2560, 0xc201_c457_611b_a7d3, 0xc0),
+    ),
+    (
+        0x1b76_a385_9a22_8436,
+        lod_fade(2496, 0x5745_edcb_4a72_0144, 0xc0),
+    ),
+    (
+        0x2631_9e68_357c_ef57,
+        lod_fade(7680, 0x4cc2_3ca6_4c2b_4c7d, 0xc4),
+    ),
+    (
+        0x3562_5827_a266_650a,
+        lod_fade(2624, 0x8fcb_84e2_e6ef_e06c, 0xc0),
+    ),
+    (
+        0x7941_98ca_2f7c_9b67,
+        lod_fade(4800, 0x3497_1610_d6f7_0d66, 0xd4),
+    ),
+    (
+        0x8906_9e13_1eab_ee03,
+        lod_fade(2624, 0x2394_250c_abe2_027e, 0xc0),
+    ),
+    (
+        0xb8df_1385_9358_8098,
+        lod_fade(5824, 0xd2fb_3343_0c79_c81c, 0xd4),
+    ),
+    (
+        0xd5bd_4e47_430e_3b15,
+        lod_fade(2560, 0x5f42_1341_e80b_9030, 0xc0),
+    ),
+    (
+        0xef11_1e39_488b_7561,
+        lod_fade(3712, 0x230e_2452_1e6a_0467, 0xd4),
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AmdLodFix {
+    Off,
+    Core,
+    All,
+}
+
+impl AmdLodFix {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim).unwrap_or("auto").to_ascii_lowercase().as_str() {
+            "" | "auto" | "1" | "on" | "true" | "core" | "rdna" => Self::Core,
+            "all" => Self::All,
+            "0" | "off" | "false" | "none" => Self::Off,
+            _ => Self::Off,
+        }
+    }
+
+    fn for_host(self, amd_windows: bool) -> Self {
+        if amd_windows { self } else { Self::Off }
+    }
+
+    fn fades(self) -> &'static [(u64, Code)] {
+        match self {
+            Self::Off => &[],
+            Self::Core => AMD_LOD_CORE_FADES,
+            Self::All => AMD_LOD_ALL_FADES,
+        }
+    }
+}
+
+fn amd_lod_fix_mode() -> AmdLodFix {
+    static ASKED: std::sync::OnceLock<AmdLodFix> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        AmdLodFix::parse(std::env::var("LARP_AMD_LOD_FIX").ok().as_deref())
+    });
+    if asked == AmdLodFix::Off {
+        return AmdLodFix::Off;
+    }
+    asked.for_host(super::host_is_amd() && !super::lower::host_is_wine())
+}
+
+/// Whether `LARP_AMD_LOD_FIX` removes the LOD crossfade dither sequence from
+/// the pixel program identified by `hash` on this host.
+pub fn amd_lod_fix(hash: u64) -> bool {
+    amd_lod_fix_mode().fades().iter().any(|&(h, _)| h == hash)
+}
+
+fn amd_lod_fade_rules(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    amd_lod_fix_mode()
+        .fades()
+        .iter()
+        .map(|(_, c)| c)
+        .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
 // Ported from @challi1337's #3916, adapted from fablinoo/kelvaroq (GPL-3.0-or-later).
 // Lighting tiles are 16 pixels wide. An eight-bit column wraps at pixel 4096,
 // leaving the right edge unlit at 5120x2160. Both the native programs and
@@ -169,6 +308,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(amd_lod_fade_rules(len, fnv))
         .chain(wide_tile_rules(len, fnv))
 }
 
@@ -748,7 +888,19 @@ pub(super) struct Lowering {
     pub submerged_volume_columns: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// Keep bit-exact IEEE-754 f32/f16 lowering instead of SM 6.2 native `half`
+    /// math (`LARP_NATIVE_F16`) for facial animation graphs and ped morph/skinning
+    /// shaders sensitive to subnormals and half-precision rounding.
+    pub exact_f16: bool,
 }
+
+/// Programs whose binary16 / morph-target math must stay bit-exact rather than
+/// using native SM 6.2 `half` ALU (`CS_FormulaOperation` facial animation graph
+/// and `PedSkinning` vertex/morph/deform-zone compute shader).
+const EXACT_F16: &[u64] = &[
+    0x0aa7_9340_9479_4dbf, // CS_FormulaOperation (facial rig / eyelid & morph expressions)
+    0xdd24_ff46_af3a_e6ee, // PedSkinning (morph targets, compressed deltaMorph & deform zones)
+];
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -774,6 +926,7 @@ fn lowering_of(h: u64) -> Lowering {
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && rounded_point_samples_on(),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS && submerged_volume_columns_on(),
         uint_buffer: classifier_flags(h, classifier_uint()),
+        exact_f16: EXACT_F16.contains(&h),
     }
 }
 
@@ -832,6 +985,7 @@ thread_local! {
             rounded_points: false,
             submerged_volume_columns: false,
             uint_buffer: None,
+            exact_f16: false,
         }) };
 }
 
@@ -1029,7 +1183,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, cube_array_sample, local_wave_body, rounded_points,
-            submerged_volume_columns, uint_buffer,
+            submerged_volume_columns, uint_buffer, exact_f16,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1068,6 +1222,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if submerged_volume_columns {
             f.u64(16);
+        }
+        if exact_f16 {
+            f.u64(17);
         }
         any = true;
     }
@@ -1486,5 +1643,45 @@ mod cube_array_tests {
             assert_eq!(lowering_of(h).cube_array_sample, cube_arrays_on().then_some(offset));
         }
         assert_eq!(lowering_of(0).cube_array_sample, None);
+    }
+}
+
+#[cfg(test)]
+mod amd_lod_fix_tests {
+    use super::{AMD_LOD_ALL_FADES, AMD_LOD_CORE_FADES, AmdLodFix, LOD_WATER};
+
+    #[test]
+    fn amd_lod_fix_parses_modes_and_gates_to_native_windows_amd() {
+        for (raw, expected, count) in [
+            (None, AmdLodFix::Core, 4),
+            (Some(""), AmdLodFix::Core, 4),
+            (Some("auto"), AmdLodFix::Core, 4),
+            (Some(" 1 "), AmdLodFix::Core, 4),
+            (Some("all"), AmdLodFix::All, 13),
+            (Some("0"), AmdLodFix::Off, 0),
+            (Some("off"), AmdLodFix::Off, 0),
+            (Some("false"), AmdLodFix::Off, 0),
+            (Some("invalid"), AmdLodFix::Off, 0),
+        ] {
+            let mode = AmdLodFix::parse(raw);
+            assert_eq!(mode, expected, "raw={raw:?}");
+            assert_eq!(mode.for_host(false), AmdLodFix::Off);
+            assert_eq!(mode.for_host(true).fades().len(), count);
+        }
+        assert!(AMD_LOD_CORE_FADES.iter().any(|&(h, _)| h == LOD_WATER.0));
+        for &(_, ref code) in AMD_LOD_ALL_FADES {
+            assert!(code.every_host);
+            assert_eq!(code.to - code.from, 20);
+            assert!(code.words.is_empty());
+            assert_eq!((code.from % 4, code.to % 4), (0, 0));
+            assert!(code.to <= code.len);
+        }
+    }
+
+    #[test]
+    fn facial_and_ped_skinning_shaders_enforce_exact_f16_lowering() {
+        assert!(super::lowering_of(0x0aa7_9340_9479_4dbf).exact_f16);
+        assert!(super::lowering_of(0xdd24_ff46_af3a_e6ee).exact_f16);
+        assert!(!super::lowering_of(0x6590_393e_d93f_f071).exact_f16);
     }
 }

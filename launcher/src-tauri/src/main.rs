@@ -132,6 +132,41 @@ fn apply_quality_preset(
 }
 
 #[tauri::command]
+fn consume_launcher_sync(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+) -> Reply<Option<settings::LauncherSyncPayload>> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::consume_launcher_sync(&dir)))
+}
+
+#[tauri::command]
+fn audit_settings_ini(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    console: String,
+    resolution: String,
+) -> Reply<settings::SettingsAuditReport> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| {
+        settings::audit_settings_ini(&dir, &console, &resolution)
+    }))
+}
+
+#[tauri::command]
+fn sanitize_settings_ini(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    console: String,
+    resolution: String,
+) -> Reply<Values> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| {
+        settings::sanitize_settings_ini(&dir, &console, &resolution)
+    }))
+}
+
+#[tauri::command]
 fn load_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
@@ -506,6 +541,9 @@ fn main() {
             load_settings,
             save_settings,
             apply_quality_preset,
+            consume_launcher_sync,
+            audit_settings_ini,
+            sanitize_settings_ini,
             load_bindings,
             save_bindings,
             reset_bindings,

@@ -1963,6 +1963,19 @@ fn create() -> windows::core::Result<Host> {
                 "host device: native SM 6.2 16-bit shader math enabled (LARP_NATIVE_F16)"
             );
         }
+        let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o6).cast(), size_of_val(&o6) as u32)
+            .is_ok()
+        {
+            tracing::info!(
+                vrs_tier = o6.VariableShadingRateTier.0,
+                tile_size = o6.ShadingRateImageTileSize,
+                additional_rates = o6.AdditionalShadingRatesSupported.as_bool(),
+                per_primitive = o6.PerPrimitiveShadingRateSupportedWithViewportIndexing.as_bool(),
+                "host device: variable rate shading capability"
+            );
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

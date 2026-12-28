@@ -5272,17 +5272,24 @@ impl State {
         stores
     }
 
-    /// Where `p` is the title's hair resolve, note the two hair colour LUTs
-    /// it reads so `copy_texture_region` snapshots them at recording time
-    /// instead of submission (`#1881` / `upstream PR #3450`).
+    /// Where `p` is the title's hair resolve or strand-width compute shader, note
+    /// the hair colour & width LUTs it reads so `copy_texture_region` snapshots them
+    /// at recording time instead of submission (`#1881` / `#4932`).
     fn note_hair_tables(&self, p: &HostPipeline) {
-        if !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+        let Some(entries) = p
+            .stages
+            .first()
+            .map(|s| crate::hairtables::views(&s.shader.hash))
+            .filter(|e| !e.is_empty())
+        else {
             return;
-        }
+        };
         if let Some(&Root::Table(first)) = self.compute.first() {
-            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
-                self.heap_of(first + at).and_then(|_| crate::descriptor::view(first + at))
-            }));
+            crate::hairtables::note_entries(entries, |at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle)?;
+                crate::descriptor::view(handle)
+            });
         }
     }
 

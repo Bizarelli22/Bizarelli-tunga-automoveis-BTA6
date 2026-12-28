@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 115] = [
+const RUNTIME_ONLY: [&str; 121] = [
     "LARP_DESCRIPTOR_COARSE_STRIPES",
     "LARP_RT_FULL_TLAS",
     "LARP_ALLOW_TAA_OFF",
@@ -72,6 +72,7 @@ const RUNTIME_ONLY: [&str; 115] = [
     "LARP_HAIR_TILE_SHADOWS",
     "LARP_FRAME_PACING",
     "LARP_FRAME_WAITABLE_TIMER",
+    "LARP_FG_DISPLAY_CAP",
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
@@ -80,6 +81,9 @@ const RUNTIME_ONLY: [&str; 115] = [
     "LARP_WINDOW_FENCE",
     "LARP_OVERLAY_BLEND",
     "LARP_FSR_AUTO_REACTIVE",
+    "LARP_FSR_VERSION",
+    "LARP_XESS_AUTO_RESPONSIVE",
+    "LARP_XESS_NATIVE_REACTIVE",
     "LARP_FSR_REACTIVE_THRESHOLD",
     "LARP_FSR_REACTIVE_MAX",
     "LARP_RT_SCOPED_BARRIERS",
@@ -89,6 +93,8 @@ const RUNTIME_ONLY: [&str; 115] = [
     "LARP_ALLOCATOR_TRIM",
     "LARP_AUTO_CARD_HEADROOM",
     "LARP_COPIES_LRU_EVICT",
+    "LARP_TRIM_EMPTY_PAGES",
+    "LARP_ADAPTIVE_FPS",
     "LARP_RT_SLAB_4M",
     "LARP_RT_STATIC_COMPACT",
     "LARP_GEOM_FIXED_HEAP",

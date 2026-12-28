@@ -457,7 +457,12 @@ impl Pass {
             filter = mode.label(),
             space = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: {} on DLSS's picture; scratch target made",
+            upscaler = match crate::dlss::upscaler() {
+                crate::dlss::XESS => "XeSS",
+                crate::dlss::DLSS => "DLSS",
+                _ => "upscaler",
+            },
+            "sharpening: {} on upscaler picture; scratch target made",
             mode.label(),
         );
         *copy = Some(made.clone());
@@ -585,6 +590,11 @@ pub fn status() -> String {
             format!("{} on DLSS's picture ({space}).", mode().label())
         }
         crate::dlss::DLSS => format!("{} on DLSS's picture.", mode().label()),
+        crate::dlss::XESS if LAST_DLSS.load(Relaxed) != 0 => {
+            let space = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
+            format!("{} on XeSS's picture ({space}).", mode().label())
+        }
+        crate::dlss::XESS => format!("{} on XeSS's picture.", mode().label()),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }

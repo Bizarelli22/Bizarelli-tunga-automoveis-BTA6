@@ -6562,7 +6562,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         // Native SM 6.2 halves (`LARP_NATIVE_F16 >= 1`): `fptrunc` rounds to nearest even
         // in 1 DXIL instruction instead of 19–43 integer ops (port-gellhorn 9f10630).
-        if super::native_16bit() {
+        // Facial animation / ped skinning shaders (`exact_f16`) keep bit-exact lowering.
+        if super::native_16bit() && !super::by_hash::current_lowering().exact_f16 {
             let (h, i16t, i32t, f32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32, self.s.t.f32);
             let f = if self.s.m.type_of(f) == f32t { f } else { self.as_float(f) };
             let h = self.s.m.cast(c, Cast::FpTrunc, f, h);
@@ -15082,9 +15083,11 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether halves' arithmetic is computed as halves (`LARP_NATIVE_F16=2`): only
-    /// where MODE rounds them to nearest even, as the host's half operations do.
+    /// where MODE rounds them to nearest even and the shader is not in `EXACT_F16`.
     fn native_math16(&self) -> bool {
-        super::native_16bit_level() >= 2 && self.mode16 != Some(3)
+        !super::by_hash::current_lowering().exact_f16
+            && super::native_16bit_level() >= 2
+            && self.mode16 != Some(3)
     }
 
     fn half_of(&mut self, x: V) -> V {

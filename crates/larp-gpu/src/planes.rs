@@ -405,8 +405,15 @@ fn record_styled(
 const MAX_LOADING_SLIDES: usize = 12;
 const MIN_CAPTURE_GAP: Duration = Duration::from_millis(2500);
 const LOW_DRAW_TRIGGER_FRAMES: u32 = 18;
-const WORLD_DRAW_THRESHOLD: u64 = 50;
-const MAX_RT_SETTLE_FRAMES: u32 = 75;
+// 2D loading-transition UI frames can briefly reach ~50 draws before the 3D
+// world (3,000+ draws/frame) and LARP_RT_HOLD_FRAMES even start; 250 separates
+// genuine 3D world entry from UI transitions cleanly.
+const WORLD_DRAW_THRESHOLD: u64 = 250;
+const MAX_RT_SETTLE_FRAMES: u32 = 110;
+/// Post-hold RTGI / denoiser warm-up frames covered by the veil once
+/// `LARP_RT_HOLD_FRAMES` expires so the player never sees initial rainbow/coloured
+/// denoiser convergence blotches when the character first appears (~1.0 s).
+const RT_CONVERGE_FRAMES: u32 = 36;
 const SLIDE_HOLD_SECS: f32 = 5.5;
 const SLIDE_FADE_SECS: f32 = 0.85;
 const SLIDE_MAX_ZOOM: f32 = 1.035;
@@ -414,6 +421,8 @@ const SLIDE_MAX_ZOOM: f32 = 1.035;
 static LOADING_WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
 static IN_LOADING_SCREEN: AtomicBool = AtomicBool::new(false);
 static LOADING_DRAWN_PREV: AtomicU64 = AtomicU64::new(0);
+static RT_REARM_SETTLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RT_REARM_CONVERGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// True while the title is inside the low-draw save-loading gap before entering
 /// the 3D world (`1` relaxed atomic load). Lets `pipeline::make` safely raise
@@ -557,6 +566,39 @@ struct LoadingDeck {
     shuffle: ShuffleOrder,
     logged_active: bool,
     rt_settle_frames: u32,
+    rt_converge_frames: u32,
+}
+
+/// Pure gate deciding whether the loading veil stays over initial 3D world frames:
+/// holds through `LARP_RT_HOLD_FRAMES` plus `RT_CONVERGE_FRAMES` of live ray tracing
+/// so RTGI and XeSS/FSR temporal denoisers converge cleanly before reveal.
+fn should_hold_rt_veil(rt_hold_active: bool, rt_settle_frames: u32, rt_converge_frames: u32) -> bool {
+    if rt_settle_frames >= MAX_RT_SETTLE_FRAMES {
+        return false;
+    }
+    rt_hold_active || (rt_settle_frames > 0 && rt_converge_frames < RT_CONVERGE_FRAMES)
+}
+
+/// Pure step function for the zero-VRAM re-armable RT convergence veil after
+/// `LOADING_WORLD_ENTERED` is already latched (e.g., when a save-game world load
+/// re-triggers `rt::rearm()` seconds after the initial 3D entry).
+fn step_rearm_veil(rt_hold_active: bool, settle: &mut u32, converge: &mut u32) -> bool {
+    if rt_hold_active {
+        if *settle < MAX_RT_SETTLE_FRAMES {
+            *settle += 1;
+            *converge = 0;
+            return true;
+        }
+        return false;
+    }
+    if *settle > 0 && *converge < RT_CONVERGE_FRAMES && *settle < MAX_RT_SETTLE_FRAMES {
+        *settle += 1;
+        *converge += 1;
+        return true;
+    }
+    *settle = 0;
+    *converge = 0;
+    false
 }
 
 impl LoadingDeck {
@@ -577,6 +619,7 @@ impl LoadingDeck {
             shuffle: ShuffleOrder::new(seed),
             logged_active: false,
             rt_settle_frames: 0,
+            rt_converge_frames: 0,
         }
     }
 
@@ -592,6 +635,7 @@ impl LoadingDeck {
         self.logged_active = false;
         self.using_custom = false;
         self.rt_settle_frames = 0;
+        self.rt_converge_frames = 0;
         n
     }
 
@@ -779,7 +823,53 @@ pub(crate) fn loading_present(
     format: DXGI_FORMAT,
     state: &mut D3D12_RESOURCE_STATES,
 ) {
-    if LOADING_WORLD_ENTERED.load(Ordering::Relaxed) || !loading_shuffle_enabled() {
+    if !loading_shuffle_enabled() {
+        return;
+    }
+    if LOADING_WORLD_ENTERED.load(Ordering::Relaxed) {
+        // Fast path during steady gameplay: 2 relaxed atomic loads (~0.5 ns), 0 B VRAM.
+        // If `rt::rearm()` triggers a subsequent `LARP_RT_HOLD_FRAMES` window on save/world
+        // load (e.g., Lucia spawn after initial menu/world load), hold a clean zero-VRAM
+        // dark veil through the RT hold + denoiser convergence tail so zero rainbow blotches appear.
+        let rt_hold = crate::rt::hold_active();
+        let prev_settle = RT_REARM_SETTLE.load(Ordering::Relaxed);
+        if !rt_hold && prev_settle == 0 {
+            return;
+        }
+        if loading_settle_rt_enabled() {
+            let mut settle = prev_settle;
+            let mut converge = RT_REARM_CONVERGE.load(Ordering::Relaxed);
+            let was_active = settle > 0;
+            let hold = step_rearm_veil(rt_hold, &mut settle, &mut converge);
+            RT_REARM_SETTLE.store(settle, Ordering::Relaxed);
+            RT_REARM_CONVERGE.store(converge, Ordering::Relaxed);
+            if hold {
+                if !was_active {
+                    tracing::info!(
+                        converge_tail = RT_CONVERGE_FRAMES,
+                        "loading shuffle: re-armed zero-VRAM RT convergence veil on world reload (LARP_LOADING_SETTLE_RT)"
+                    );
+                }
+                // SAFETY: `list` is open; `back` is live in `*state`.
+                unsafe {
+                    if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                        list.ResourceBarrier(&[crate::host::transition(
+                            back,
+                            *state,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                        *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    }
+                    let target = host.rtv(0, Some(back), None);
+                    list.ClearRenderTargetView(target, &[0.015, 0.015, 0.02, 1.0], None);
+                }
+            } else if was_active {
+                tracing::info!(
+                    rt_settle_frames = prev_settle,
+                    "loading shuffle: re-armed RT convergence veil released; world lighting converged"
+                );
+            }
+        }
         return;
     }
     let drawn_now = crate::draw::drawn();
@@ -794,21 +884,29 @@ pub(crate) fn loading_present(
             );
         }
 
-        // RT-Hold Settling Veil: while AMD's initial LARP_RT_HOLD_FRAMES window is still
-        // holding back ray-traced GI/shadows/reflections (~1–2 s), keep presenting the
-        // loading slide over the settling 3D frames so the player never sees raw RT-off
-        // lighting blotches or texture pop-in at world entry (0 B extra VRAM/RAM).
-        if loading_settle_rt_enabled() && crate::rt::hold_active()
+        // RT-Hold + Denoiser Convergence Veil: while AMD's initial LARP_RT_HOLD_FRAMES
+        // window is holding back RT (~1-2 s) AND for RT_CONVERGE_FRAMES right after RT
+        // turns on (~0.65 s), keep presenting the loading slide over the settling 3D
+        // frames so the player never sees initial rainbow/coloured denoiser convergence
+        // blotches when the world first reveals (0 B extra VRAM/RAM in gameplay).
+        let rt_hold = crate::rt::hold_active();
+        if loading_settle_rt_enabled()
             && let Some(m) = LOADING_DECK.get()
         {
             let mut deck = m.lock().unwrap_or_else(|e| e.into_inner());
-            if !deck.slides.is_empty() && deck.rt_settle_frames < MAX_RT_SETTLE_FRAMES {
+            if !deck.slides.is_empty()
+                && should_hold_rt_veil(rt_hold, deck.rt_settle_frames, deck.rt_converge_frames)
+            {
                 deck.rt_settle_frames += 1;
+                if !rt_hold {
+                    deck.rt_converge_frames += 1;
+                }
                 if deck.rt_settle_frames == 1 {
                     tracing::info!(
                         frame_draws,
                         slides = deck.slides.len(),
-                        "loading shuffle: holding veil over initial RT-hold settling frames (LARP_LOADING_SETTLE_RT)"
+                        converge_tail = RT_CONVERGE_FRAMES,
+                        "loading shuffle: holding veil over initial RT-hold + denoiser convergence frames (LARP_LOADING_SETTLE_RT)"
                     );
                 }
                 let n = deck.slides.len();
@@ -1028,5 +1126,36 @@ mod tests {
         let (s2, a2, _, _) = slide_phase(SLIDE_HOLD_SECS + 0.1);
         assert_eq!(s2, 1);
         assert_eq!(a2, 0.0);
+    }
+
+    #[test]
+    fn rt_veil_holds_through_rt_hold_plus_denoiser_convergence_tail() {
+        use super::{MAX_RT_SETTLE_FRAMES, RT_CONVERGE_FRAMES, should_hold_rt_veil, step_rearm_veil};
+        // Non-AMD (no RT hold ever triggered): never delays reveal.
+        assert!(!should_hold_rt_veil(false, 0, 0));
+        // AMD during LARP_RT_HOLD_FRAMES (frames 0..60).
+        assert!(should_hold_rt_veil(true, 0, 0));
+        assert!(should_hold_rt_veil(true, 59, 0));
+        // Right after RT hold expires: keep veil for RT_CONVERGE_FRAMES live RT frames.
+        assert!(should_hold_rt_veil(false, 60, 0));
+        assert!(should_hold_rt_veil(false, 60 + RT_CONVERGE_FRAMES - 1, RT_CONVERGE_FRAMES - 1));
+        assert!(!should_hold_rt_veil(false, 60 + RT_CONVERGE_FRAMES, RT_CONVERGE_FRAMES));
+        // Hard safety cap always releases the veil.
+        assert!(!should_hold_rt_veil(true, MAX_RT_SETTLE_FRAMES, 0));
+
+        // Re-armable zero-VRAM veil for subsequent save loads (e.g., Lucia spawn).
+        let (mut settle, mut converge) = (0u32, 0u32);
+        assert!(!step_rearm_veil(false, &mut settle, &mut converge));
+        for _ in 0..60 {
+            assert!(step_rearm_veil(true, &mut settle, &mut converge));
+        }
+        assert_eq!(settle, 60);
+        assert_eq!(converge, 0);
+        for _ in 0..RT_CONVERGE_FRAMES {
+            assert!(step_rearm_veil(false, &mut settle, &mut converge));
+        }
+        assert!(!step_rearm_veil(false, &mut settle, &mut converge));
+        assert_eq!(settle, 0);
+        assert_eq!(converge, 0);
     }
 }

@@ -62,6 +62,8 @@ pub struct LaunchOptions {
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
+    pub graphics_backend: String,
+    pub host_wave_mode: String,
     pub weather_fix: bool,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
@@ -99,6 +101,8 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
+            graphics_backend: "d3d12".into(),
+            host_wave_mode: "auto".into(),
             weather_fix: false,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
@@ -312,6 +316,14 @@ impl Config {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
+                if !matches!(config.launch.graphics_backend.as_str(), "d3d12" | "vulkan") {
+                    config.launch.graphics_backend = "d3d12".into();
+                    dirty = true;
+                }
+                if !matches!(config.launch.host_wave_mode.as_str(), "auto" | "32") {
+                    config.launch.host_wave_mode = "auto".into();
+                    dirty = true;
+                }
                 if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
                     config.language = default_language();
                     dirty = true;
@@ -390,6 +402,14 @@ impl Config {
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
+        );
+        ensure!(
+            matches!(options.graphics_backend.as_str(), "d3d12" | "vulkan"),
+            "Choose a supported graphics backend (d3d12 or vulkan)"
+        );
+        ensure!(
+            matches!(options.host_wave_mode.as_str(), "auto" | "32"),
+            "Choose a supported GPU wave mode (auto or 32)"
         );
         ensure!(
             SUPPORTED_LANGUAGES.contains(&self.language.as_str()),
@@ -706,6 +726,21 @@ mod tests {
         assert_eq!(map_locale_to_launcher_language("ru-RU"), "ru");
         assert_eq!(map_locale_to_launcher_language("ko-KR"), "ko");
         assert_eq!(map_locale_to_launcher_language("ja-JP"), "en");
+    }
+
+    #[test]
+    fn graphics_backend_and_wave_mode_default_and_validate() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
+        assert_eq!(config.launch.graphics_backend, "d3d12");
+        assert_eq!(config.launch.host_wave_mode, "auto");
+        config.launch.graphics_backend = "vulkan".into();
+        config.launch.host_wave_mode = "32".into();
+        config.validate().unwrap();
+        config.launch.graphics_backend = "metal".into();
+        assert!(config.validate().is_err());
+        config.launch.graphics_backend = "d3d12".into();
+        config.launch.host_wave_mode = "16".into();
+        assert!(config.validate().is_err());
     }
 
     #[test]

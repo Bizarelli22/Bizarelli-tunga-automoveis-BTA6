@@ -187,9 +187,51 @@ pub fn frame_pacing() -> bool {
 
 struct Clock {
     start: Instant,
+    /// Base title interval requested by `SetFrameIntervalX` (e.g. 16.67 ms for 60 FPS).
     interval: Duration,
+    /// Active Frame Generation multiplier applied to this clock epoch (`1` = native/menu,
+    /// `2..=4` = post-FG display cap so `frame_rate = 60` locks displayed FPS to 60).
+    applied_mult: u32,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+}
+
+/// Opt-out toggle (`LARP_FG_DISPLAY_CAP`, default ON): when Frame Generation is
+/// actively generating (`mult > 1`), paces native frames at `interval * mult` so
+/// the configured `frame_rate` cap (e.g. 60 FPS) locks **displayed** FPS instead
+/// of overshooting to 70–85+ FPS on a 60 Hz monitor (menus stay at full 60 FPS).
+fn fg_display_cap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_FG_DISPLAY_CAP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        );
+        if !on {
+            tracing::info!("frame pacing: post-FG display FPS cap disabled (LARP_FG_DISPLAY_CAP=0)");
+        }
+        on
+    })
+}
+
+fn live_fg_display_multiplier() -> u32 {
+    let xefg = crate::xefg::live_shown_each();
+    if xefg > 1 {
+        return xefg;
+    }
+    let extra = crate::dlssfg::generated_each();
+    if extra > 0 {
+        return extra + 1;
+    }
+    1
+}
+
+fn effective_clock_interval(base: Duration, fg_mult: u32, cap_enabled: bool) -> (Duration, u32) {
+    if cap_enabled && fg_mult > 1 {
+        (base.saturating_mul(fg_mult), fg_mult)
+    } else {
+        (base, 1)
+    }
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -248,9 +290,15 @@ fn set_clock_interval(interval: Duration) {
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
+    let (_, applied_mult) = effective_clock_interval(
+        interval,
+        live_fg_display_multiplier(),
+        fg_display_cap_enabled(),
+    );
     *clock() = Some(Clock {
         start: Instant::now(),
         interval,
+        applied_mult,
         first,
     });
     *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -290,9 +338,11 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-/// The clock's interval now (a sixtieth before the title set one).
+/// The clock's effective interval now (a sixtieth before the title set one,
+/// scaled by the live FG multiplier when `LARP_FG_DISPLAY_CAP` is enabled).
 fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+    let base = clock().as_ref().map_or(SIXTIETH, |c| c.interval);
+    effective_clock_interval(base, live_fg_display_multiplier(), fg_display_cap_enabled()).0
 }
 
 /// Device method: events are scheduled at every tick.
@@ -324,13 +374,32 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
+    let mult_now = live_fg_display_multiplier();
+    let cap_on = fg_display_cap_enabled();
+    let c = clock.get_or_insert_with(|| {
+        let (_, applied_mult) = effective_clock_interval(SIXTIETH, mult_now, cap_on);
+        Clock {
+            start: Instant::now(),
+            interval: SIXTIETH,
+            applied_mult,
+            first: 0,
+        }
     });
+    let (eff_interval, target_mult) = effective_clock_interval(c.interval, mult_now, cap_on);
+    if c.applied_mult != target_mult {
+        // Rebase clock origin cleanly on menu <-> FG-world multiplier transitions
+        // so ticks never jump backward or stall.
+        c.first = LAST
+            .iter()
+            .map(|t| t.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(c.first);
+        c.start = Instant::now();
+        c.applied_mult = target_mult;
+        *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = eff_interval.as_nanos().max(1);
     let tick =
         (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
@@ -531,5 +600,24 @@ mod tests {
 
         apply_live_fps(None);
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn fg_display_cap_scales_native_interval_only_while_fg_generates() {
+        // 60 FPS cap with FG off/paused (mult = 1): full 60 FPS in menus and native gameplay.
+        assert_eq!(effective_clock_interval(SIXTIETH, 1, true), (SIXTIETH, 1));
+        // 60 FPS cap with 2x FG active: paces native to 30 FPS -> locked 60 FPS displayed.
+        assert_eq!(
+            effective_clock_interval(SIXTIETH, 2, true),
+            (Duration::from_micros(33_334), 2)
+        );
+        // 120 FPS cap with 2x FG active: paces native to 60 FPS -> locked 120 FPS displayed.
+        let hz120 = Duration::from_micros(8_333);
+        assert_eq!(
+            effective_clock_interval(hz120, 2, true),
+            (Duration::from_micros(16_666), 2)
+        );
+        // Opt-out LARP_FG_DISPLAY_CAP=0 keeps native interval untouched.
+        assert_eq!(effective_clock_interval(SIXTIETH, 2, false), (SIXTIETH, 1));
     }
 }

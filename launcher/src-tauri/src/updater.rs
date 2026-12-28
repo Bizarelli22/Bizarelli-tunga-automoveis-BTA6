@@ -422,6 +422,7 @@ fn check_source(
     };
 
     let version_newer = is_newer(CURRENT_VERSION, &latest_version);
+    let local_ahead = is_newer(&latest_version, CURRENT_VERSION);
     let launcher_hash_differs = match (&launcher_local_sha256, &launcher_remote_sha256) {
         (Some(local), Some(remote)) => !local.eq_ignore_ascii_case(remote),
         _ => false,
@@ -433,9 +434,11 @@ fn check_source(
 
     let has_pkg = asset.is_some();
     let launcher_outdated = has_pkg
+        && !local_ahead
         && (launcher_hash_differs
             || (launcher_remote_sha256.is_none() && version_newer));
     let engine_outdated = has_pkg
+        && !local_ahead
         && (!engine_exists
             || engine_hash_differs
             || (engine_remote_sha256.is_none() && version_newer));

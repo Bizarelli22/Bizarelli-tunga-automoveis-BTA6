@@ -348,12 +348,29 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+const FACE_RIG: ReplacementKey = (ReplacementHash(0x0aa7_9340_9479_4dbf), "compute");
+
+/// Portable `CS_FormulaOperation` (`0aa7934094794dbf`) replacement exists only
+/// for AMD + Wine/RADV + Wave64 with the portable 1M heap layout (VKD3D-Proton
+/// stale UAV workaround). On native Windows AMD/NVIDIA, the translated shader
+/// must run directly so facial/eyelid rigging uses exact console semantics.
+fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u32) -> bool {
+    amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
+}
+
+fn face_rig_active() -> bool {
+    face_rig_supported(
+        larp_shader::emit::host_is_amd(),
+        crate::host::on_wine(),
+        larp_shader::emit::host_max_wave(),
+        larp_shader::emit::view_heap_limit(),
+        larp_shader::emit::heap_view_slot(),
+    )
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    // CS_FormulaOperation embeds the portable heap's null and constant-buffer slots.
-    if hash == "0aa7934094794dbf" && stage == "compute"
-        && !matches!(larp_shader::emit::view_heap_limit(), 0 | 999_999)
-    {
+    if hash == "0aa7934094794dbf" && stage == "compute" && !face_rig_active() {
         return None;
     }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
@@ -387,9 +404,10 @@ pub(crate) fn identity() -> [u8; 32] {
             return *hash.finalize().as_bytes();
         };
         let promote_on = larp_shader::emit::promote_bindings_enabled();
+        let face_rig_on = face_rig_active();
         let mut keys: Vec<&ReplacementKey> = files
             .iter()
-            .filter(|(_, f)| promote_on || !f.uses_promoted_bindings())
+            .filter(|(k, f)| (promote_on || !f.uses_promoted_bindings()) && (**k != FACE_RIG || face_rig_on))
             .map(|(k, _)| k)
             .collect();
         keys.sort_unstable_by_key(|k| (k.0.0, k.1));
@@ -1626,6 +1644,23 @@ mod tests {
         assert_eq!(stage, "compute");
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {
+        use super::face_rig_supported;
+        assert!(face_rig_supported(true, true, 64, 999_999, 606_783));
+        for (amd, wine, wave, null, heap_view) in [
+            (false, true, 64, 999_999, 606_783),
+            (true, false, 64, 999_999, 606_783),
+            (true, true, 32, 999_999, 606_783),
+            (true, true, 0, 999_999, 606_783),
+            (true, true, 64, 0, 1),
+            (true, true, 64, 2_097_151, 1_703_935),
+            (true, true, 64, 999_999, 606_782),
+        ] {
+            assert!(!face_rig_supported(amd, wine, wave, null, heap_view));
         }
     }
 }

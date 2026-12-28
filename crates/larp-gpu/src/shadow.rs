@@ -2210,16 +2210,35 @@ const MAPPED_VRAM_IDLE_MS: u64 = 3_000;
 /// Cold window (ms & frames) before a mirrored `CARDED` copy may be evicted under VRAM pressure.
 const COLD_CARD_IDLE_MS: u64 = 15_000;
 const COLD_CARD_IDLE_FRAMES: u64 = 300;
+/// Faster cold threshold while in active `VramState::Drain` (WDDM over-budget recovery).
+const DRAIN_CARD_IDLE_MS: u64 = 6_000;
+const DRAIN_CARD_IDLE_FRAMES: u64 = 120;
 /// Per-tick DXVK-style pacing caps so VRAM reclamation never causes frame hitches.
 const COLD_CARD_MAX_PER_TICK: usize = 4;
+const DRAIN_CARD_MAX_PER_TICK: usize = 8;
 const COLD_CARD_MAX_BYTES_PER_TICK: u64 = 64 << 20;
 
 /// Cold `CARDED` copies evicted under VRAM pressure since start: (count, bytes).
 static CARD_EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Zero-cost diagnostic counters for why `CARDED` entries were skipped during
+/// the last eviction pass: `[flags, age, refs, busy]`.
+static CARD_EVICT_SKIP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Diagnostic snapshot for `cardmem::summary`: `[evicted_count, evicted_mb, skip_flags, skip_age, skip_refs, skip_busy]`.
+pub(crate) fn copies_lru_diag() -> [u64; 6] {
+    [
+        CARD_EVICTED[0].load(Ordering::Relaxed),
+        CARD_EVICTED[1].load(Ordering::Relaxed) >> 20,
+        CARD_EVICT_SKIP[0].load(Ordering::Relaxed),
+        CARD_EVICT_SKIP[1].load(Ordering::Relaxed),
+        CARD_EVICT_SKIP[2].load(Ordering::Relaxed),
+        CARD_EVICT_SKIP[3].load(Ordering::Relaxed),
+    ]
+}
 
 /// Pure pacing gate for cold `CARDED` eviction batching.
-fn card_evict_accepts(taken_count: usize, taken_bytes: u64, candidate_bytes: u64) -> bool {
-    if taken_count >= COLD_CARD_MAX_PER_TICK {
+fn card_evict_accepts(taken_count: usize, taken_bytes: u64, candidate_bytes: u64, max_per_tick: usize) -> bool {
+    if taken_count >= max_per_tick {
         return false;
     }
     taken_count == 0 || taken_bytes.saturating_add(candidate_bytes) <= COLD_CARD_MAX_BYTES_PER_TICK
@@ -2233,6 +2252,14 @@ fn evict_cold_card_copies(vram_over: bool) {
     if !vram_over || !copies_lru_evict_enabled() {
         return;
     }
+    let draining = crate::cardmem::is_draining();
+    let idle_ms = if draining { DRAIN_CARD_IDLE_MS } else { COLD_CARD_IDLE_MS };
+    let idle_frames = if draining { DRAIN_CARD_IDLE_FRAMES } else { COLD_CARD_IDLE_FRAMES };
+    let max_per_tick = if draining { DRAIN_CARD_MAX_PER_TICK } else { COLD_CARD_MAX_PER_TICK };
+    let mut skip_flags = 0u64;
+    let mut skip_age = 0u64;
+    let mut skip_refs = 0u64;
+    let mut skip_busy = 0u64;
     let candidates: Vec<Arc<Shadow>> = {
         let Ok(mut carded) = CARDED.try_lock() else {
             return;
@@ -2243,32 +2270,42 @@ fn evict_cold_card_copies(vram_over: bool) {
             let Some(s) = weak.upgrade() else {
                 return false;
             };
-            if picked.len() < COLD_CARD_MAX_PER_TICK
-                && !s.owned
-                && !s.taken
-                && !s.fed
-                && !s.window
-                && s.uploaded.is_none()
-                && s.readback.is_none()
-                && s.card.as_ref().is_some_and(|c| {
-                    !c.has_dirty.load(Ordering::Acquire) && !c.has_sent.load(Ordering::Acquire)
-                })
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), COLD_CARD_IDLE_MS, COLD_CARD_IDLE_FRAMES)
-                && Arc::strong_count(&s) == 2
-                && crate::host::references(&s.buffer) == 1
-                && !s.writes_pending()
-                && !crate::host::flights_write(s.start as usize, (s.start + s.len) as usize)
-            {
-                let sz = s.card.as_ref().map_or(s.len, |c| c.size);
-                if card_evict_accepts(picked.len(), bytes, sz) {
-                    bytes = bytes.saturating_add(sz);
-                    picked.push(s);
+            if picked.len() < max_per_tick {
+                let flags_ok = !s.owned
+                    && !s.taken
+                    && !s.fed
+                    && !s.window
+                    && s.uploaded.is_none()
+                    && s.readback.is_none();
+                if !flags_ok {
+                    skip_flags += 1;
+                } else {
+                    let clean_ok = s.card.as_ref().is_some_and(|c| {
+                        !c.has_dirty.load(Ordering::Acquire) && !c.has_sent.load(Ordering::Acquire)
+                    });
+                    if !clean_ok || s.writes_pending() || crate::host::flights_write(s.start as usize, (s.start + s.len) as usize) {
+                        skip_busy += 1;
+                    } else if !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, idle_frames) {
+                        skip_age += 1;
+                    } else if Arc::strong_count(&s) != 2 || crate::host::references(&s.buffer) != 1 {
+                        skip_refs += 1;
+                    } else {
+                        let sz = s.card.as_ref().map_or(s.len, |c| c.size);
+                        if card_evict_accepts(picked.len(), bytes, sz, max_per_tick) {
+                            bytes = bytes.saturating_add(sz);
+                            picked.push(s);
+                        }
+                    }
                 }
             }
             true
         });
         picked
     };
+    CARD_EVICT_SKIP[0].store(skip_flags, Ordering::Relaxed);
+    CARD_EVICT_SKIP[1].store(skip_age, Ordering::Relaxed);
+    CARD_EVICT_SKIP[2].store(skip_refs, Ordering::Relaxed);
+    CARD_EVICT_SKIP[3].store(skip_busy, Ordering::Relaxed);
     if candidates.is_empty() {
         return;
     }
@@ -7220,13 +7257,17 @@ mod wide_chunk_tests {
     #[test]
     fn copies_lru_evict_respects_count_and_byte_pacing_caps() {
         const MIB: u64 = 1 << 20;
+        let cap = super::COLD_CARD_MAX_PER_TICK;
         // First item always allowed even if larger than 64 MiB (avoids starvation on 128 MiB buffers).
-        assert!(super::card_evict_accepts(0, 0, 96 * MIB));
+        assert!(super::card_evict_accepts(0, 0, 96 * MIB, cap));
         // Subsequent items stay within 64 MiB and 4-item tick cap.
-        assert!(super::card_evict_accepts(1, 32 * MIB, 32 * MIB));
-        assert!(!super::card_evict_accepts(1, 32 * MIB, 33 * MIB));
-        assert!(super::card_evict_accepts(3, 48 * MIB, 16 * MIB));
-        assert!(!super::card_evict_accepts(super::COLD_CARD_MAX_PER_TICK, 16 * MIB, 1 * MIB));
+        assert!(super::card_evict_accepts(1, 32 * MIB, 32 * MIB, cap));
+        assert!(!super::card_evict_accepts(1, 32 * MIB, 33 * MIB, cap));
+        assert!(super::card_evict_accepts(3, 48 * MIB, 16 * MIB, cap));
+        assert!(!super::card_evict_accepts(cap, 16 * MIB, 1 * MIB, cap));
+        // Under active Drain, higher per-tick cap admits up to DRAIN_CARD_MAX_PER_TICK small buffers.
+        assert!(super::card_evict_accepts(cap, 16 * MIB, 1 * MIB, super::DRAIN_CARD_MAX_PER_TICK));
+        assert!(!super::card_evict_accepts(super::DRAIN_CARD_MAX_PER_TICK, 16 * MIB, 1 * MIB, super::DRAIN_CARD_MAX_PER_TICK));
     }
 
     #[test]

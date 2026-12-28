@@ -1524,21 +1524,41 @@ fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
             std::cell::RefCell::new(larp_deflate::Decompressor::new());
     }
-    DECOMP.with_borrow_mut(|slot| {
+    let res = DECOMP.with_borrow_mut(|slot| {
         let Some(d) = slot.as_mut() else {
-            return inflate_zlib(source, out);
+            return None;
         };
         let out_len = out.len();
         let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        match d.zlib(source, dest) {
+        let dest = if out_len == 0 { &mut scratch[..] } else { &mut *out };
+        Some(match d.zlib(source, dest) {
             Ok(written) if written <= out_len => Ok(written),
             other => {
-                tracing::debug!(?other, "dstorage: libdeflate zlib stream");
+                tracing::debug!(?other, "dstorage: libdeflate zlib stream; retrying with zlib-rs");
                 Err(INVALID_DATA)
             }
+        })
+    });
+    match res {
+        Some(Ok(written)) => Ok(written),
+        // Some valid RFC 1950 streams in RAGE RPF archives (e.g. core_bvh4.rpf)
+        // are rejected by libdeflate's strict tail/padding checks while zlib-rs
+        // inflates them cleanly to exact destination_size with EOF.
+        Some(Err(_)) => {
+            let rescued = inflate_zlib(source, out)?;
+            static LOGGED_RESCUE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_RESCUE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(
+                    source_len = source.len(),
+                    rescued_len = rescued,
+                    "dstorage: libdeflate rejected a valid zlib stream; fell back to zlib-rs cleanly"
+                );
+            }
+            Ok(rescued)
         }
-    })
+        None => inflate_zlib(source, out),
+    }
 }
 
 fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1553,7 +1573,7 @@ fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         // destination and verify `written <= out_len` afterward.
         let out_len = out.len();
         let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        let dest = if out_len == 0 { &mut scratch[..] } else { &mut *out };
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         let status = loop {
             match state.decompress(
@@ -2020,5 +2040,20 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn inflate_libdeflate_falls_back_to_zlib_on_trailing_padding() {
+        // Valid RFC 1950 zlib stream for "BTA6-BVH4-OK" followed by 4 trailing zero
+        // padding bytes (strict libdeflate rejects trailing bytes; zlib-rs stops at StreamEnd).
+        let mut padded = vec![
+            0x78, 0x9c, 0x73, 0x0a, 0x71, 0x34, 0xd3, 0x75, 0x0a, 0xf3, 0x30, 0xd1, 0xf5, 0xf7,
+            0x06, 0x00, 0x14, 0x12, 0x03, 0x16,
+        ];
+        padded.extend_from_slice(&[0u8; 4]);
+        let mut out = vec![0u8; 12];
+        let written = inflate_libdeflate(&padded, &mut out)
+            .expect("libdeflate fallback to zlib-rs must rescue valid zlib stream");
+        assert_eq!(&out[..written], b"BTA6-BVH4-OK");
     }
 }

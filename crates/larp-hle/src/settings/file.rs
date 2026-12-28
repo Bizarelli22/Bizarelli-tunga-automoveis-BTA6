@@ -63,21 +63,55 @@ impl File {
         })
     }
 
-    /// `key = value` in place of the key's last line; a key the file does
-    /// not have goes at the end of its section, a section it does not have
-    /// at the end of the file.
+    /// Removes duplicate entries for the same key across the file, keeping only
+    /// the last occurrence (which wins on parse) and preserving standalone comments.
+    /// Returns the number of duplicate lines removed.
+    pub(super) fn deduplicate(&mut self) -> usize {
+        use std::collections::HashSet;
+        let mut seen = HashSet::new();
+        let mut keep = vec![true; self.lines.len()];
+        let mut removed = 0usize;
+        for i in (0..self.lines.len()).rev() {
+            if let Some((key, _)) = entry(&self.lines[i]) {
+                let norm = key.to_ascii_lowercase();
+                if !seen.insert(norm) {
+                    keep[i] = false;
+                    removed += 1;
+                }
+            }
+        }
+        if removed > 0 {
+            let mut idx = 0usize;
+            self.lines.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+        }
+        removed
+    }
+
+    /// `key = value` in place of the key's canonical line, removing any duplicate
+    /// occurrences of `key` anywhere else in the file so repeated edits can never
+    /// accumulate duplicate keys. A key the file does not have goes at the end of
+    /// its section; a section it does not have goes at the end of the file.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
         let line = format!("{key} = {value}");
-        if let Some(i) = self
+        let matches: Vec<usize> = self
             .lines
             .iter()
-            .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
-        {
-            self.lines[i] = line;
+            .enumerate()
+            .filter_map(|(i, l)| entry(l).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)).then_some(i))
+            .collect();
+        if let Some(&last) = matches.last() {
+            self.lines[last] = line;
+            for &dup in matches[..matches.len() - 1].iter().rev() {
+                self.lines.remove(dup);
+            }
             return;
         }
         let header = format!("[{}]", section(page));
-        match self.lines.iter().position(|l| l.trim() == header) {
+        match self.lines.iter().position(|l| l.trim().eq_ignore_ascii_case(&header)) {
             Some(start) => {
                 // After the section's last entry, or its header.
                 let end = self.lines[start + 1..]
@@ -177,4 +211,25 @@ pub(super) fn default_text() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_and_deduplicate_never_leave_duplicate_keys() {
+        let raw = "[picture]\nframe_rate = 30\nvignette = on\n[untested]\nframe_rate = 40\nvignette = off\n";
+        let mut f = File::parse(raw);
+        f.set("frame_rate", "60", Page::Picture);
+        let hits: Vec<_> = f.entries().filter(|e| e.key == "frame_rate").collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].value, "60");
+
+        let removed = f.deduplicate();
+        assert_eq!(removed, 1);
+        let vig: Vec<_> = f.entries().filter(|e| e.key == "vignette").collect();
+        assert_eq!(vig.len(), 1);
+        assert_eq!(vig[0].value, "off");
+    }
 }

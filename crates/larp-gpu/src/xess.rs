@@ -110,6 +110,7 @@ const SUCCESS: i32 = 0;
 const HIGH_RES_MV: u32 = 1 << 0;
 const INVERTED_DEPTH: u32 = 1 << 1;
 const EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
+const RESPONSIVE_PIXEL_MASK: u32 = 1 << 3;
 const LDR_INPUT_COLOR: u32 = 1 << 6;
 const JITTERED_MV: u32 = 1 << 7;
 const ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
@@ -370,8 +371,8 @@ pub(crate) struct Context {
 }
 
 /// The init flags for the title's create flags, with or without the
-/// title's exposure texture.
-fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
+/// title's exposure texture and BTA6's auto-responsive pixel mask.
+fn init_flags(ffx_flags: u32, exposure_texture: bool, responsive_mask: bool) -> u32 {
     let mut flags = 0;
     if ffx_flags & FFX_HDR == 0 {
         flags |= LDR_INPUT_COLOR;
@@ -389,6 +390,9 @@ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
         flags |= EXPOSURE_SCALE_TEXTURE;
     } else {
         flags |= ENABLE_AUTOEXPOSURE;
+    }
+    if responsive_mask {
+        flags |= RESPONSIVE_PIXEL_MASK;
     }
     flags
 }
@@ -429,7 +433,11 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // The pipelines for the flags the first dispatch most likely asks (no
     // exposure texture where the title asks for auto exposure), built
     // before the title's first frame needs them.
-    let predicted = init_flags(flags, flags & FFX_AUTO_EXPOSURE == 0);
+    let predicted = init_flags(
+        flags,
+        flags & FFX_AUTO_EXPOSURE == 0,
+        native_reactive_enabled() || crate::reactive::xess_enabled(),
+    );
     let started = std::time::Instant::now();
     // SAFETY: a context the runtime made, no pipeline library.
     let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, predicted) };
@@ -465,6 +473,7 @@ pub(crate) struct Dispatch {
     pub depth: This,
     pub vectors: This,
     pub exposure: This,
+    pub reactive: This,
     pub output: This,
     pub jitter: [f32; 2],
     pub vectors_scale: [f32; 2],
@@ -472,6 +481,19 @@ pub(crate) struct Dispatch {
     pub upscale: [u32; 2],
     pub pre_exposure: f32,
     pub reset: bool,
+}
+
+/// Default-ON forwarding of the title's own native reactive mask (`0xD8`) to
+/// XeSS's `pResponsivePixelMaskTexture` (`LARP_XESS_NATIVE_REACTIVE=0` opts out;
+/// 0 ms extra GPU, 0 B extra VRAM). Checked against `DXGI_FORMAT_R8_UNORM` before binding.
+fn native_reactive_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_XESS_NATIVE_REACTIVE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
+    })
 }
 
 /// The jitter as passed: the title's, or flipped (`LARP_XESS_JITTER=negate`).
@@ -532,11 +554,58 @@ pub(crate) fn dispatch(
         return Err(());
     };
     let exposure = crate::dlss::input_resource(list, d.exposure);
+    let native_reactive = if native_reactive_enabled() && !d.reactive.is_null() {
+        crate::dlss::input_resource(list, d.reactive).filter(|r| {
+            // SAFETY: live host resource returned by `input_resource`.
+            let desc = unsafe { r.GetDesc() };
+            let ok = desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM
+                && desc.Width as u32 >= d.render[0]
+                && desc.Height >= d.render[1];
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!(
+                    format = desc.Format.0,
+                    size = format_args!("{}x{}", desc.Width, desc.Height),
+                    render = format_args!("{}x{}", d.render[0], d.render[1]),
+                    accepted = ok,
+                    "XeSS: inspected title native reactive mask (LARP_XESS_NATIVE_REACTIVE=1)"
+                );
+            }
+            ok
+        })
+    } else {
+        None
+    };
+    let hdr = ctx.flags & FFX_HDR != 0;
+    let scale = [
+        if d.vectors_scale[0] == 0.0 { 1.0 } else { d.vectors_scale[0] },
+        if d.vectors_scale[1] == 0.0 { 1.0 } else { d.vectors_scale[1] },
+    ];
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+    let reset_history = d.reset || !s.evaluated;
+    let want_responsive = s.initialised.is_none_or(|f| f & RESPONSIVE_PIXEL_MASK != 0);
+    let auto_responsive = if want_responsive && native_reactive.is_none() {
+        crate::reactive::record_for_xess(
+            list,
+            &color,
+            &vectors,
+            d.render,
+            scale,
+            hdr,
+            reset_history,
+        )
+    } else {
+        None
+    };
+    let responsive_tex = if want_responsive {
+        native_reactive.or(auto_responsive.as_ref())
+    } else {
+        None
+    };
     let flags = match s.initialised {
         Some(flags) => flags,
         None => {
-            let flags = init_flags(ctx.flags, exposure.is_some());
+            let flags = init_flags(ctx.flags, exposure.is_some(), responsive_tex.is_some());
             let params = InitParams {
                 output: ctx.output,
                 quality: ctx.quality,
@@ -567,6 +636,7 @@ pub(crate) fn dispatch(
                 init_flags = format_args!("{flags:#x}"),
                 exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
                 auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
+                responsive_mask = flags & RESPONSIVE_PIXEL_MASK != 0,
                 result = %result_name(result),
                 "XeSS: context initialised"
             );
@@ -574,10 +644,6 @@ pub(crate) fn dispatch(
             flags
         }
     };
-    let scale = [
-        if d.vectors_scale[0] == 0.0 { 1.0 } else { d.vectors_scale[0] },
-        if d.vectors_scale[1] == 0.0 { 1.0 } else { d.vectors_scale[1] },
-    ];
     if s.velocity_scale != scale {
         // SAFETY: an initialised context.
         unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
@@ -609,16 +675,21 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    let sharpen_src = crate::sharpen::prepare_dlss_target(output.as_raw(), hdr);
+    let xess_output = sharpen_src.as_ref().map_or(output.as_raw(), |(r, _, _)| {
+        list.keep(r);
+        r.as_raw()
+    });
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
-        responsive_mask: std::ptr::null_mut(),
-        output: output.as_raw(),
+        responsive_mask: responsive_tex.map_or(std::ptr::null_mut(), |r| r.as_raw()),
+        output: xess_output,
         jitter,
         exposure: 1.0,
-        reset_history: u32::from(d.reset || !s.evaluated),
+        reset_history: u32::from(reset_history),
         input: d.render,
         color_base: [0, 0],
         velocity_base: [0, 0],
@@ -641,6 +712,9 @@ pub(crate) fn dispatch(
     if result < SUCCESS {
         once_failed("executing", result);
         return Err(());
+    }
+    if let Some((src, strength, mode)) = sharpen_src {
+        crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode);
     }
     runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);
@@ -679,8 +753,15 @@ mod tests {
     #[test]
     fn flags_follow_the_title() {
         // The title's 0x29: HDR, inverted depth, auto exposure.
-        assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
-        assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
-        assert_eq!(init_flags(FFX_DEPTH_INVERTED, true), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+        assert_eq!(init_flags(0x29, false, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
+        assert_eq!(init_flags(0x29, true, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
+        assert_eq!(
+            init_flags(0x29, false, true),
+            INVERTED_DEPTH | ENABLE_AUTOEXPOSURE | RESPONSIVE_PIXEL_MASK
+        );
+        assert_eq!(
+            init_flags(FFX_DEPTH_INVERTED, true, false),
+            LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE
+        );
     }
 }

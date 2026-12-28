@@ -178,6 +178,12 @@ static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
+/// The active XeSS FG multiplier (`2`..=`4`) while actively presenting generated
+/// frames, or `0` while paused/menus/off (1 relaxed atomic load).
+pub(crate) fn live_shown_each() -> u32 {
+    SHOWN_EACH.load(Relaxed)
+}
+
 /// For the overlay: XeSS FG's version and the multiplier while it generates.
 pub(crate) fn status() -> Option<(String, u32)> {
     let each = SHOWN_EACH.load(Relaxed);

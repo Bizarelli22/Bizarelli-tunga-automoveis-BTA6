@@ -55,6 +55,33 @@ pub(crate) fn enabled() -> bool {
     )
 }
 
+/// Opt-in toggle (`LARP_XESS_AUTO_RESPONSIVE=1`, default OFF) for feeding the
+/// synthetic temporal-discrepancy `R8_UNORM` mask into Intel XeSS
+/// `ExecuteParams::responsive_mask`. Disabled by default because Intel XeSS 2.0's
+/// neural temporal resolver already suppresses reflection ghosting natively,
+/// whereas hard per-pixel history rejection on anisotropic streaks degrades
+/// temporal denoising on sunlit dithered hair strands, 1-spp RT shadows, thin
+/// power wires, and temporally reprojected volumetric clouds.
+pub(crate) fn xess_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_XESS_AUTO_RESPONSIVE")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "on" | "yes")
+        );
+        if on {
+            tracing::info!(
+                on,
+                "perf: generate temporal-discrepancy responsive mask for XeSS (LARP_XESS_AUTO_RESPONSIVE)"
+            );
+        }
+        on
+    })
+}
+
 fn threshold() -> f32 {
     static VAL: OnceLock<f32> = OnceLock::new();
     *VAL.get_or_init(|| {
@@ -468,7 +495,7 @@ impl Pass {
     }
 }
 
-/// Generates an `R8_UNORM` reactive mask for `render` sized `[width, height]`
+/// Generates an `R8_UNORM` reactive mask for FSR (`render` sized `[width, height]`)
 /// from the current `color` and `mv` (both already in compute-readable SRV
 /// state) and returns the mask texture in `LAYOUT_SHADER_RESOURCE` (`STATE_COMPUTE_READ`).
 pub(crate) fn record(
@@ -480,7 +507,40 @@ pub(crate) fn record(
     hdr: bool,
     reset: bool,
 ) -> Option<ID3D12Resource> {
-    if !enabled() || render[0] == 0 || render[1] == 0 {
+    if !enabled() {
+        return None;
+    }
+    record_inner("FSR", list, color, mv, render, vectors_scale, hdr, reset)
+}
+
+/// Generates an `R8_UNORM` responsive pixel mask for Intel XeSS (`ExecuteParams::responsive_mask`),
+/// left in `LAYOUT_SHADER_RESOURCE` (`D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`).
+pub(crate) fn record_for_xess(
+    list: &HostList,
+    color: &ID3D12Resource,
+    mv: &ID3D12Resource,
+    render: [u32; 2],
+    vectors_scale: [f32; 2],
+    hdr: bool,
+    reset: bool,
+) -> Option<ID3D12Resource> {
+    if !xess_enabled() {
+        return None;
+    }
+    record_inner("XeSS", list, color, mv, render, vectors_scale, hdr, reset)
+}
+
+fn record_inner(
+    upscaler: &'static str,
+    list: &HostList,
+    color: &ID3D12Resource,
+    mv: &ID3D12Resource,
+    render: [u32; 2],
+    vectors_scale: [f32; 2],
+    hdr: bool,
+    reset: bool,
+) -> Option<ID3D12Resource> {
+    if render[0] == 0 || render[1] == 0 {
         return None;
     }
     let host = crate::host::host()?;
@@ -568,12 +628,13 @@ pub(crate) fn record(
     DISPATCHES.fetch_add(1, Relaxed);
     if !LOGGED_ONCE.swap(true, Relaxed) {
         tracing::info!(
+            upscaler,
             render = format_args!("{}x{}", render[0], render[1]),
             mv = format_args!("{}x{}", mv_desc.Width, mv_desc.Height),
             threshold = params.threshold,
             max_reactive = params.max_reactive,
             hdr,
-            "FSR auto-reactive: active (3-frame ring, ~0.08 ms GPU)"
+            "auto-reactive/responsive mask: active (3-frame ring, ~0.08 ms GPU)"
         );
     }
     Some(reactive_tex)
@@ -582,6 +643,7 @@ pub(crate) fn record(
 /// Drops idle ring textures if auto-reactive is ever disabled at runtime.
 pub(crate) fn trim_if_disabled() {
     if !enabled()
+        && !xess_enabled()
         && let Some(Some(pass)) = PASS.get()
         && let Ok(mut ring) = pass.ring.lock()
     {

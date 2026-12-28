@@ -330,7 +330,9 @@ fn ours(target: Target, value: Option<f64>) {
             value.unwrap_or(0.0) as u8,
         )),
         Target::FrameGeneration => {
-            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+            let v = value.unwrap_or(0.0) as u32;
+            larp_gpu::dlssfg::ask(v);
+            crate::population::set_fg_active(v >= 1);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
@@ -422,11 +424,67 @@ fn apply_env_preset(opts: &mut [Opt], raw: Option<&str>) -> Option<PresetId> {
     Some(preset)
 }
 
-/// Writes the file's text, through a new file put in its place.
+/// Writes the file's text atomically (`write + sync_all + rename`), preventing
+/// half-written files or duplicate corruption across F10 and the Launcher.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
+    {
+        let mut file = std::fs::File::create(&new)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
     std::fs::rename(&new, path)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Writes an atomic sidecar (`launcher-sync.json` beside `settings.ini`) so the
+/// external Launcher absorbs F10 changes — including `resolution` and
+/// `When::Start` keys that need a restart — immediately on focus or exit.
+pub(super) fn write_launcher_sync(
+    settings_path: &Path,
+    resolution: Option<&str>,
+    restart_keys: &[String],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let Some(parent) = settings_path.parent() else {
+        return Ok(());
+    };
+    let target = parent.join("launcher-sync.json");
+    let tmp = parent.join("launcher-sync.json.new");
+    let res_field = match resolution {
+        Some(r) => format!("\"{}\"", json_escape(r)),
+        None => "null".to_owned(),
+    };
+    let keys_json: Vec<String> = restart_keys
+        .iter()
+        .map(|k| format!("\"{}\"", json_escape(k)))
+        .collect();
+    let restart_required = resolution.is_some() || !restart_keys.is_empty();
+    let payload = format!(
+        "{{\n  \"resolution\": {res_field},\n  \"restartRequired\": {restart_required},\n  \"restartKeys\": [{}]\n}}\n",
+        keys_json.join(", ")
+    );
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &target)
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -459,7 +517,17 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
-    let file = file::File::parse(&text);
+    let mut file = file::File::parse(&text);
+    let dups = file.deduplicate();
+    if dups > 0 {
+        tracing::warn!(
+            "settings: removed {dups} duplicate key(s) from {}",
+            path.display()
+        );
+        if writable {
+            let _ = save(&path, &file.text());
+        }
+    }
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -845,11 +913,14 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
                     }
                 }
                 "small_cull_threshold" => {
-                    if s < 1.0 {
+                    // Preserve thin wires, rain drops and near-block micro-detail
+                    // at >= 70% draw_scale; only raise small-object culling aggressively
+                    // in low-end (< 70%) profiles.
+                    if s < 0.70 {
                         if base > 0.0 {
-                            (base / s).min(4.0)
+                            (base / (s / 0.70)).min(4.0)
                         } else {
-                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
+                            ((0.70 - s) * 2.5).clamp(0.0, 4.0)
                         }
                     } else {
                         base
@@ -1120,6 +1191,7 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    crate::population::tick_frame();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
