@@ -17,4 +17,5 @@
 pub mod adaptive;
 pub mod pacing;
 pub mod streaming;
+pub mod temporal;
 pub mod vram;

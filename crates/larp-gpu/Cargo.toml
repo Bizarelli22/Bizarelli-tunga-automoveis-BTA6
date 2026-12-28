@@ -15,6 +15,7 @@ larp-tracy.workspace = true
 anyhow.workspace = true
 smallvec = "1.16"
 bta6-hydration.workspace = true
+bta6-ui.workspace = true
 larp-core.workspace = true
 larp-formats.workspace = true
 larp-pipeline.workspace = true

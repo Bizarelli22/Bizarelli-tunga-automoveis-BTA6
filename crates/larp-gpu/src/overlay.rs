@@ -40,12 +40,29 @@ pub enum Tone {
     Rgb([u8; 3]),
 }
 
+/// Visual draggable slider rendered inline inside an interactive menu row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SliderBar {
+    /// Normalized knob position `in [0.0, 1.0]`.
+    pub fraction: f32,
+    /// Left column where the slider track begins.
+    pub col: u16,
+    /// Width of the slider track in character columns.
+    pub cols: u16,
+    /// Optional accent RGB override (`None` uses theme emerald neon).
+    pub accent: Option<[u8; 3]>,
+}
+
 /// What a row is, which sets its height and its background.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Band {
     Plain,
-    /// The panel's title row.
+    /// The panel's title row (with optional right-aligned Dock & Close buttons for F10).
     Title,
+    /// Clickable top tab bar (`tabs`: label per tab, `active`: selected tab, `hovered`: mouse-over tab).
+    Tabs { tabs: Vec<String>, active: usize, hovered: Option<usize> },
+    /// Interactive menu row with mouse hover, selection, row index (for hit-testing), and optional live slider.
+    Item { selected: bool, hovered: bool, row_idx: usize, slider: Option<SliderBar> },
     /// The row the cursor is on.
     Selected,
     /// A thin row with a line across.
@@ -508,10 +525,11 @@ fn tone(t: Tone) -> [u8; 3] {
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
         Band::Title => TITLE_H,
+        Band::Tabs { .. } => 30,
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Selected | Band::Item { .. } => look.row,
     }
 }
 
@@ -539,12 +557,15 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     s
 }
 
-/// A panel drawn: `width` x `height` pixels, RGB + alpha, rows top to bottom.
+/// A panel drawn: `width` x `height` pixels, RGB + alpha, rows top to bottom,
+/// plus local-space interactive hit targets (translated to screen coordinates
+/// once positioned on the backbuffer).
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) pixels: Vec<[u8; 3]>,
     pub(crate) alpha: Vec<u8>,
+    pub(crate) local_hits: Vec<(bta6_ui::layout::HitRect, bta6_ui::layout::HitTarget)>,
 }
 
 const BG_ALPHA: u8 = 214;
@@ -582,8 +603,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
-    // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    // glyphs' size (1, or 2 for a head row's first span), text, colour, font style.
+    let mut texts: Vec<(u32, u32, u32, String, [u8; 3], bta6_ui::font::FontStyle)> = Vec::new();
+    let mut local_hits: Vec<(bta6_ui::layout::HitRect, bta6_ui::layout::HitTarget)> = Vec::new();
     let mut plain_idx = 0u32;
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
@@ -592,13 +614,132 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             Band::Title => {
                 // BTA6 São Gonçalo Neon header: subtle midnight-to-deep-ocean gradient band.
                 let span_h = y1.saturating_sub(y0).max(1);
-                let top_c = blend(p.bg_elevated, p.border_strong, 0.18);
+                let top_c = blend(p.bg_elevated, p.border_strong, 0.22);
                 let bot_c = p.bg_elevated;
                 for yy in y0..y1.min(height) {
                     let t = (yy - y0) as f32 / span_h as f32;
                     fill_a(one, yy, width.saturating_sub(one), yy + 1, blend(top_c, bot_c, t), CARD_ALPHA);
                 }
                 fill_a(one, y1.saturating_sub(one), width - one, y1, p.border_strong, SOLID_ALPHA);
+                // Register clickable [Dock] and [X] buttons when title spans include them.
+                for span in &row.spans {
+                    if span.text.contains('[') && (span.text.contains("Centro") || span.text.contains("Direita") || span.text.contains("Esquerda")) {
+                        let bx0 = px(look.margin + u32::from(span.column) * CELL_W).saturating_sub(px(4));
+                        let bx1 = px(look.margin + (u32::from(span.column) + span.text.chars().count() as u32) * CELL_W + 4);
+                        fill_a(bx0, y0 + px(5), bx1.min(width - one), y1.saturating_sub(px(5)), p.surface, CARD_ALPHA);
+                        local_hits.push((
+                            bta6_ui::layout::HitRect::new(bx0 as i32, y0 as i32, bx1 as i32, y1 as i32),
+                            bta6_ui::layout::HitTarget::DockToggle,
+                        ));
+                    } else if span.text.trim() == "[X]" {
+                        let bx0 = px(look.margin + u32::from(span.column) * CELL_W).saturating_sub(px(4));
+                        let bx1 = px(look.margin + (u32::from(span.column) + 3) * CELL_W + 4);
+                        fill_a(bx0, y0 + px(5), bx1.min(width - one), y1.saturating_sub(px(5)), blend(p.surface, p.danger, 0.25), CARD_ALPHA);
+                        local_hits.push((
+                            bta6_ui::layout::HitRect::new(bx0 as i32, y0 as i32, bx1 as i32, y1 as i32),
+                            bta6_ui::layout::HitTarget::CloseButton,
+                        ));
+                    }
+                }
+            }
+            Band::Tabs { tabs, active, hovered } => {
+                fill_a(one, y0, width.saturating_sub(one), y1, blend(p.bg, p.bg_elevated, 0.65), CARD_ALPHA);
+                let mut col = 1u32;
+                let text_top = y + rh.saturating_sub(GLYPH_H) / 2;
+                for (ti, label) in tabs.iter().enumerate() {
+                    let pill_chars = (label.chars().count() as u32) + 2;
+                    let tx0 = px(look.margin + col * CELL_W).saturating_sub(px(4));
+                    let tx1 = px(look.margin + (col + pill_chars) * CELL_W + 2).min(width.saturating_sub(one));
+                    let is_act = ti == *active;
+                    let is_hov = *hovered == Some(ti);
+                    let py0 = y0 + px(3);
+                    let py1 = y1.saturating_sub(px(3));
+                    if is_act {
+                        fill_a(tx0, py0, tx1, py1, blend(p.surface, p.accent, 0.22), SOLID_ALPHA);
+                        fill_a(tx0, py1.saturating_sub(px(2).max(1)), tx1, py1, p.accent, SOLID_ALPHA);
+                    } else if is_hov {
+                        fill_a(tx0, py0, tx1, py1, p.surface_hover, CARD_ALPHA);
+                        fill_a(tx0, py1.saturating_sub(one), tx1, py1, p.border_strong, SOLID_ALPHA);
+                    } else {
+                        fill_a(tx0, py0, tx1, py1, p.surface, BG_ALPHA.saturating_add(14));
+                    }
+                    let fg = if is_act { p.accent } else if is_hov { p.fg } else { p.fg_muted };
+                    texts.push((col + 1, text_top, 1, label.clone(), fg, if is_act { bta6_ui::font::FontStyle::Heading } else { bta6_ui::font::FontStyle::Ui }));
+                    local_hits.push((
+                        bta6_ui::layout::HitRect::new(tx0 as i32, y0 as i32, tx1 as i32, y1 as i32),
+                        bta6_ui::layout::HitTarget::Tab(ti),
+                    ));
+                    col += pill_chars + 1;
+                }
+                fill_a(one, y1.saturating_sub(one), width.saturating_sub(one), y1, p.border, SOLID_ALPHA);
+                y += rh;
+                plain_idx = 0;
+                continue;
+            }
+            Band::Item { selected, hovered, row_idx, slider } => {
+                let left = px(look.margin / 2);
+                let right = width.saturating_sub(left);
+                let pad_y = px(1).min(y1.saturating_sub(y0) / 4);
+                let sy0 = y0 + pad_y;
+                let sy1 = y1.saturating_sub(pad_y);
+                if *selected {
+                    fill_a(left, sy0, right, sy1, p.selected_band(), CARD_ALPHA);
+                    fill_a(left, sy0, right, (sy0 + one).min(sy1), blend(p.selected_band(), p.accent, 0.35), SOLID_ALPHA);
+                    fill_a(left, sy1.saturating_sub(one), right, sy1, blend(p.selected_band(), p.border_strong, 0.30), SOLID_ALPHA);
+                    fill_a(left, sy0, left + px(4).max(1), sy1, p.accent, SOLID_ALPHA);
+                } else if *hovered {
+                    fill_a(left, sy0, right, sy1, p.surface_hover, CARD_ALPHA);
+                    fill_a(left, sy0, left + px(2).max(1), sy1, blend(p.accent, p.border_strong, 0.5), SOLID_ALPHA);
+                } else if (plain_idx & 1) == 1 {
+                    fill_a(left, y0, right, y1, blend(p.bg, p.bg_elevated, 0.42), BG_ALPHA.saturating_add(10));
+                }
+                if let Some(sl) = slider {
+                    let tx0 = px(look.margin + u32::from(sl.col) * CELL_W);
+                    let tx1 = px(look.margin + (u32::from(sl.col) + u32::from(sl.cols)) * CELL_W).min(right.saturating_sub(px(6)));
+                    if tx1 > tx0 + px(8) {
+                        let mid_y = (sy0 + sy1) / 2;
+                        let half_t = px(3).max(2);
+                        let ty0 = mid_y.saturating_sub(half_t);
+                        let ty1 = (mid_y + half_t).min(sy1);
+                        let frac = sl.fraction.clamp(0.0, 1.0);
+                        let knob_x = tx0 + ((tx1 - tx0) as f32 * frac).round() as u32;
+                        let fill_c = sl.accent.unwrap_or(p.accent);
+                        // Recessed slider track
+                        fill_a(tx0, ty0, tx1, ty1, p.surface, SOLID_ALPHA);
+                        fill_a(tx0, ty0, tx1, ty0 + one, p.border_strong, SOLID_ALPHA);
+                        // Active neon fill
+                        fill_a(tx0, ty0, knob_x.max(tx0 + one), ty1, fill_c, SOLID_ALPHA);
+                        // Draggable glowing thumb knob
+                        let kw = px(5).max(3);
+                        let kh = px(7).max(4);
+                        let kx0 = knob_x.saturating_sub(kw).max(tx0);
+                        let kx1 = (knob_x + kw).min(tx1);
+                        let ky0 = mid_y.saturating_sub(kh).max(sy0);
+                        let ky1 = (mid_y + kh).min(sy1);
+                        let knob_col = if *selected || *hovered { p.fg } else { blend(p.fg, fill_c, 0.25) };
+                        fill_a(kx0, ky0, kx1, ky1, knob_col, SOLID_ALPHA);
+                        fill_a(kx0 + one, ky0 + one, kx1.saturating_sub(one), ky1.saturating_sub(one), fill_c, SOLID_ALPHA);
+                        // Higher priority hit target for the slider track (with generous vertical/horizontal padding)
+                        local_hits.push((
+                            bta6_ui::layout::HitRect::new(
+                                tx0.saturating_sub(px(8)) as i32,
+                                y0 as i32,
+                                (tx1 + px(8)).min(right) as i32,
+                                y1 as i32,
+                            ),
+                            bta6_ui::layout::HitTarget::Slider {
+                                row: *row_idx,
+                                track_x0: tx0 as i32,
+                                track_x1: tx1 as i32,
+                            },
+                        ));
+                    }
+                }
+                local_hits.push((
+                    bta6_ui::layout::HitRect::new(left as i32, y0 as i32, right as i32, y1 as i32),
+                    bta6_ui::layout::HitTarget::Row(*row_idx),
+                ));
+                plain_idx = plain_idx.wrapping_add(1);
             }
             Band::Selected => {
                 let left = px(look.margin / 2);
@@ -678,7 +819,13 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            let style = match (&row.band, span.tone, head, n) {
+                (Band::Title, _, _, _) | (_, Tone::Heading, _, _) => bta6_ui::font::FontStyle::Heading,
+                (_, _, true, 0) => bta6_ui::font::FontStyle::Mono,
+                (_, Tone::Value | Tone::Fixed | Tone::Now | Tone::Later, _, _) => bta6_ui::font::FontStyle::Mono,
+                _ => bta6_ui::font::FontStyle::Ui,
+            };
+            texts.push((u32::from(span.column), at, big, span.text.clone(), tone(span.tone), style));
         }
         y += rh;
     }
@@ -704,21 +851,78 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             }
         }
     }
-    for (column, top, big, text, colour) in texts {
+    let tt_enabled = !matches!(
+        std::env::var("LARP_OVERLAY_TRUETYPE").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false")
+    );
+    for (column, top, big, text, colour, style) in texts {
+        let cell_px = px(CELL_W * big).max(1);
+        let glyph_px_h = (GLYPH_H as f32 * look.scale * big as f32).round().clamp(10.0, 72.0) as u16;
+        let max_right_px = px(look.margin + u32::from(panel.columns) * CELL_W).min(width);
+        let mut cursor_x = px(look.margin + column * CELL_W) as i32;
+        let row_y0 = px(top) as i32;
+        let proportional = tt_enabled && matches!(style, bta6_ui::font::FontStyle::Ui | bta6_ui::font::FontStyle::Heading);
         for (i, c) in text.chars().enumerate() {
-            let column = column + i as u32 * big;
-            if column + big > u32::from(panel.columns) {
+            let col_pos = column + i as u32 * big;
+            if !proportional && col_pos + big > u32::from(panel.columns) {
+                break;
+            }
+            if cursor_x >= max_right_px as i32 {
                 break;
             }
             if c == ' ' {
+                cursor_x += if proportional { (cell_px as i32 * 2) / 3 } else { cell_px as i32 };
                 continue;
             }
+            if tt_enabled
+                && let Some(tg) = bta6_ui::font::glyph(c, glyph_px_h, style)
+            {
+                let draw_x0 = if proportional {
+                    cursor_x + tg.offset_x
+                } else {
+                    let centered = ((cell_px as i32 - tg.width as i32) / 2).max(0);
+                    cursor_x + centered
+                };
+                let draw_y0 = row_y0 + tg.offset_y;
+                for gy in 0..tg.height as usize {
+                    let dy = draw_y0 + gy as i32;
+                    if dy < 0 || dy >= height as i32 {
+                        continue;
+                    }
+                    let dst_row = (dy as u32 * width) as usize;
+                    let src_row = gy * tg.width as usize;
+                    for gx in 0..tg.width as usize {
+                        let dx = draw_x0 + gx as i32;
+                        if dx < 0 || dx >= max_right_px as i32 {
+                            continue;
+                        }
+                        let a = tg.alpha[src_row + gx];
+                        if a == 0 {
+                            continue;
+                        }
+                        let cover = f32::from(a) / 255.0;
+                        let at = dst_row + dx as usize;
+                        let under = pixels[at];
+                        pixels[at] = std::array::from_fn(|n| {
+                            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+                        });
+                        let ua = f32::from(alpha[at]);
+                        alpha[at] = (ua + (255.0 - ua) * cover).round() as u8;
+                    }
+                }
+                cursor_x += if proportional {
+                    (tg.advance_x as i32).max((cell_px as i32) / 2)
+                } else {
+                    cell_px as i32
+                };
+                continue;
+            }
+            // Fallback: built-in Scale2x bitmap glyph.
             let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
-            // The picture's pixels for one of the glyph's.
+            let left = look.margin + col_pos * CELL_W + big;
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
-            let x1 = px(left + glyph[0].len() as u32 * big).min(width);
+            let x1 = px(left + glyph[0].len() as u32 * big).min(max_right_px);
             let y1 = px(top + GLYPH_H * big).min(height);
             for y in y0..y1 {
                 let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
@@ -745,6 +949,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     }
                 }
             }
+            cursor_x += cell_px as i32;
         }
     }
     Picture {
@@ -752,6 +957,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         height,
         pixels,
         alpha,
+        local_hits,
     }
 }
 
@@ -886,6 +1092,7 @@ mod copy {
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
         blend: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ID3D12Resource)>,
+        local_hits: Vec<(bta6_ui::layout::HitRect, bta6_ui::layout::HitTarget)>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -949,7 +1156,7 @@ mod copy {
         } else {
             None
         };
-        Some(Prepared { buffer, footprint, inset, blend })
+        Some(Prepared { buffer, footprint, inset, blend, local_hits: picture.local_hits.clone() })
     }
 
     fn prepare_blend_resources(
@@ -1086,14 +1293,44 @@ mod copy {
     }
 
     fn panel_copy_from(width: u32, height: u32, place: Place, panel: &Prepared) -> Option<PanelCopy> {
-        let Prepared { buffer, footprint, inset, blend } = panel;
+        let Prepared { buffer, footprint, inset, blend, local_hits } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
         let offset = match place {
-            Place::Middle => [(width - f.Width) / 2, (height - f.Height) / 2],
+            Place::Middle => {
+                let dock = bta6_ui::mouse::dock_mode();
+                let off = bta6_ui::layout::panel_origin(width, height, f.Width, f.Height, dock, 20);
+                // Publish screen-space hit map for native F10 mouse hover/click/slider dragging.
+                let ox = off[0] as i32;
+                let oy = off[1] as i32;
+                let targets = local_hits
+                    .iter()
+                    .map(|&(r, t)| {
+                        let translated = bta6_ui::layout::HitRect::new(r.x0 + ox, r.y0 + oy, r.x1 + ox, r.y1 + oy);
+                        let t = match t {
+                            bta6_ui::layout::HitTarget::Slider { row, track_x0, track_x1 } => {
+                                bta6_ui::layout::HitTarget::Slider {
+                                    row,
+                                    track_x0: track_x0 + ox,
+                                    track_x1: track_x1 + ox,
+                                }
+                            }
+                            other => other,
+                        };
+                        (translated, t)
+                    })
+                    .collect();
+                bta6_ui::mouse::publish_hit_map(bta6_ui::layout::MenuHitMap {
+                    output_w: width,
+                    output_h: height,
+                    panel_rect: bta6_ui::layout::HitRect::new(ox, oy, ox + f.Width as i32, oy + f.Height as i32),
+                    targets,
+                });
+                off
+            }
             Place::Corner => [inset, inset],
             Place::Top => [(width - f.Width) / 2, inset],
             Place::Toast => [width.saturating_sub(f.Width + inset), inset],

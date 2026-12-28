@@ -26,12 +26,30 @@ unsafe extern "system" {
 
 static PANEL_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
+type SetPanelOpenFn = extern "C" fn(u8);
+
+fn notify_host_panel_open(open: bool) {
+    unsafe {
+        let host = GetModuleHandleA(std::ptr::null());
+        if host.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(host, b"bta6_set_panel_open\0".as_ptr());
+        if !proc.is_null() {
+            let f: SetPanelOpenFn = std::mem::transmute(proc);
+            f(u8::from(open));
+        }
+    }
+}
+
 unsafe extern "C" fn on_panel_opened(_name: *const c_char, _json: *const c_char, _ctx: *mut c_void) {
     PANEL_MENU_OPEN.store(true, Ordering::Release);
+    notify_host_panel_open(true);
 }
 
 unsafe extern "C" fn on_panel_closed(_name: *const c_char, _json: *const c_char, _ctx: *mut c_void) {
     PANEL_MENU_OPEN.store(false, Ordering::Release);
+    notify_host_panel_open(false);
 }
 
 fn subscribe_panel_events() -> bool {

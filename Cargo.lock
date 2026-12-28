@@ -101,6 +101,13 @@ name = "bta6-hydration"
 version = "0.1.0"
 
 [[package]]
+name = "bta6-ui"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -225,6 +232,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "bta6-ui",
  "clap",
  "larp-core",
  "larp-game",
@@ -283,6 +291,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "bta6-hydration",
+ "bta6-ui",
  "cc",
  "larp-core",
  "larp-formats",
@@ -302,6 +311,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bta6-hydration",
+ "bta6-ui",
  "larp-core",
  "larp-deflate",
  "larp-formats",

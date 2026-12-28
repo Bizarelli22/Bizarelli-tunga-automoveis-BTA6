@@ -106,18 +106,58 @@ fn parse_clamped_f32(raw: &str, min: f32, max: f32) -> Option<f32> {
     Some(v.clamp(min, max))
 }
 
+static LAST_LIVE_FSR_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Pushes updated `F10 -> Visual & Sombras` FSR 3.1.x temporal slider values
+/// (`KEY_REACTIVENESS_SCALE`, `KEY_SHADING_CHANGE_SCALE`) live into the active
+/// FidelityFX context via `ffxConfigure` (`0.00 ms` GPU, zero restart).
+fn sync_live_tuning(api: &ffx::Api, context: &mut ffx::Context) {
+    let generation = bta6_ui::visuals::fsr_tuning_generation();
+    if generation == LAST_LIVE_FSR_GEN.load(Relaxed) {
+        return;
+    }
+    LAST_LIVE_FSR_GEN.store(generation, Relaxed);
+    let vis = bta6_ui::visuals::current();
+    for (key, mut val) in [
+        (KEY_REACTIVENESS_SCALE, vis.fsr_reactive_scale),
+        (KEY_SHADING_CHANGE_SCALE, vis.fsr_shading_scale),
+    ] {
+        let desc = ConfigureKeyValue {
+            header: Header::new(ffx::CONFIGURE_UPSCALE_KEYVALUE),
+            key,
+            u64_val: 0,
+            ptr: (&mut val as *mut f32).cast::<c_void>(),
+        };
+        // SAFETY: live FidelityFX context held under mutex during dispatch.
+        let _ = unsafe { (api.configure)(context, &desc.header) };
+    }
+}
+
 fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context, running_version: Option<&str>) {
-    // FSR 3.1.x (analytical) discards temporal AA on stochastic alpha hair,
-    // hair-cast shadows, and overhead power lines when the title's native
-    // reactive mask runs at full 1.0 weight. Calibrating `reactiveness_scale`
-    // to `0.35` on FSR 3.1.x only (leaving ML FSR 4.1.x untouched and keeping
-    // AMD's official `velocity_factor = 1.0`) resolves sub-pixel stippling at
-    // 0.00 ms GPU / 0 B VRAM. Every knob stays overridable via `LARP_FSR_*`.
+    // Delegate FSR 3.1.x selective stochastic defaults to sovereign `bta6-hydration::temporal`:
+    // - `reactiveness_scale = 0.20` (0.0 * 0.20 = 0.0 on opaque faces/silos/horizon;
+    //   smooths stochastic hair, water reflections, and sub-pixel wires).
+    // - `shading_change_scale = 0.45` (stops discarding history on noisy RT shadow penumbras
+    //   & water reflections while staying above the motion-smear floor).
+    // - `velocity_factor` & `accumulation_per_frame` intentionally untouched (AMD official)
+    //   so moving faces and camera pans never experience global temporal blur.
     let is_fsr31 = running_version.is_some_and(|v| v.starts_with("3.1"));
     let specs: [(&str, u64, f32, f32, Option<f32>); 5] = [
         ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0, None),
-        ("LARP_FSR_REACTIVE_SCALE", KEY_REACTIVENESS_SCALE, 0.0, 4.0, if is_fsr31 { Some(0.35) } else { None }),
-        ("LARP_FSR_SHADING_CHANGE_SCALE", KEY_SHADING_CHANGE_SCALE, 0.0, 4.0, None),
+        (
+            "LARP_FSR_REACTIVE_SCALE",
+            KEY_REACTIVENESS_SCALE,
+            0.0,
+            4.0,
+            if is_fsr31 { Some(bta6_hydration::temporal::DEFAULT_FSR31_REACTIVE_SCALE) } else { None },
+        ),
+        (
+            "LARP_FSR_SHADING_CHANGE_SCALE",
+            KEY_SHADING_CHANGE_SCALE,
+            0.0,
+            4.0,
+            if is_fsr31 { Some(bta6_hydration::temporal::DEFAULT_FSR31_SHADING_CHANGE_SCALE) } else { None },
+        ),
         ("LARP_FSR_ACCUMULATION_PER_FRAME", KEY_ACCUMULATION_ADDED_PER_FRAME, 0.05, 1.0, None),
         ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0, None),
     ];
@@ -656,8 +696,35 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 d.resources[4] = ffx::resource(mask, ffx::STATE_COMPUTE_READ);
             }
             let sharpness = crate::sharpen::strength();
-            d.sharpen = u8::from(sharpness > 0.0);
-            d.sharpness = sharpness;
+            let vis = bta6_ui::visuals::current();
+            let hdr = ctx_flags & HDR != 0;
+            let reactive_ptr = host[4]
+                .map(windows::core::Interface::as_raw)
+                .or_else(|| auto_reactive.as_ref().map(windows::core::Interface::as_raw));
+            let want_bta6_post = !vis.bypass_compare
+                && (vis.has_live_grade()
+                    || (sharpness > 0.0
+                        && crate::sharpen::masked_sharpen_enabled()
+                        && reactive_ptr.is_some()));
+            let masked_sharpen = if want_bta6_post
+                && let Some(out_res) = host[OUTPUT]
+            {
+                crate::sharpen::prepare_dlss_target(windows::core::Interface::as_raw(out_res), hdr)
+            } else {
+                None
+            };
+            if let Some((ref src, _, _)) = masked_sharpen {
+                // Redirect FSR's output into our zero-copy scratch target and disable
+                // FSR's unmasked global RCAS so hair/shadows/reflections never get
+                // stipple-amplified while faces/horizons receive 100% sharpening + live grading.
+                list.keep(src);
+                d.resources[OUTPUT] = ffx::resource(src, ffx::STATE_UNORDERED_ACCESS);
+                d.sharpen = 0;
+                d.sharpness = 0.0;
+            } else {
+                d.sharpen = u8::from(!vis.bypass_compare && sharpness > 0.0);
+                d.sharpness = if vis.bypass_compare { 0.0 } else { sharpness };
+            }
             static LOGGED_INPUTS: AtomicBool = AtomicBool::new(false);
             static FIRST_HAD_MASKS: AtomicBool = AtomicBool::new(false);
             static LOGGED_LATE_MASKS: AtomicBool = AtomicBool::new(false);
@@ -692,10 +759,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            sync_live_tuning(api, &mut context);
             crate::cardzones::own(list, "layer: AMD FSR upscale");
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let dispatch_rc = unsafe { (api.dispatch)(&mut *context, &d.header) };
+            if dispatch_rc == ffx::OK
+                && let Some((src, strength, mode)) = masked_sharpen
+                && let Some(out_res) = host[OUTPUT]
+            {
+                crate::sharpen::record_from_masked(
+                    list,
+                    state,
+                    &src,
+                    windows::core::Interface::as_raw(out_res),
+                    reactive_ptr,
+                    hdr,
+                    strength,
+                    mode,
+                );
+            }
+            result = Some(dispatch_rc);
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);

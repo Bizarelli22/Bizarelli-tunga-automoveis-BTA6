@@ -714,7 +714,16 @@ pub(crate) fn dispatch(
         return Err(());
     }
     if let Some((src, strength, mode)) = sharpen_src {
-        crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode);
+        crate::sharpen::record_from_masked(
+            list,
+            state,
+            &src,
+            output.as_raw(),
+            responsive_tex.map(|r| r.as_raw()),
+            hdr,
+            strength,
+            mode,
+        );
     }
     runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);

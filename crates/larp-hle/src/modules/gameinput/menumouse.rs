@@ -228,6 +228,9 @@ struct Ui {
     /// The wheel's press: up or down, and since when; then a gap until.
     wheel_now: Option<(bool, Instant)>,
     wheel_free_at: Option<Instant>,
+    /// Brief hover-settle window (~20 ms) when clicking a freshly moved cursor
+    /// on `Esc` menus so the game's `fwui` selects the hovered item before `A` fires.
+    hover_settle_until: Option<Instant>,
 }
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
@@ -243,6 +246,7 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     wheel_rest: 0,
     wheel_now: None,
     wheel_free_at: None,
+    hover_settle_until: None,
 });
 
 impl Ui {
@@ -343,12 +347,16 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
             }
         }
         wm::WM_LBUTTONDOWN => {
+            let moved = cursor_norm() != norm;
             place(norm);
             ui.lmb.press(at, norm);
             if map {
                 ui.last_xy = Some(at);
                 set_map_cursor_active(true);
             } else {
+                if moved {
+                    ui.hover_settle_until = Some(Instant::now() + Duration::from_millis(20));
+                }
                 ui.pulse(A);
             }
         }
@@ -437,10 +445,17 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         ui.xb2 = false;
     }
     let now = Instant::now();
+    let settling = ui.hover_settle_until.is_some_and(|until| now < until);
+    if !settling {
+        ui.hover_settle_until = None;
+    }
     ui.pulses.retain(|(_, at)| now.duration_since(*at) < PULSE);
     let mut buttons = ui.pulses.iter().fold(0, |v, (b, _)| v | b);
     if mode == UiMode::Menu && ui.lmb.down {
         buttons |= A;
+    }
+    if settling {
+        buttons &= !A;
     }
     if ui.rmb {
         buttons |= B;

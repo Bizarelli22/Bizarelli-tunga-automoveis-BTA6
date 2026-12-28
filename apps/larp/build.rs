@@ -35,6 +35,8 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:bta6_set_phone_active");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:bta6_set_panel_open");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:bta6_take_panel_pointer");
         let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("bta6.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());

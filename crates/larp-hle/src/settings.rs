@@ -501,6 +501,9 @@ pub(super) fn write_launcher_sync(
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
+    if let Some(dir) = path.parent() {
+        bta6_ui::visuals::load_ini(&dir.join("visual_tuning.ini"));
+    }
     let mut writable = true;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,

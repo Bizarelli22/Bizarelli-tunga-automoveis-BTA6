@@ -95,9 +95,9 @@ pub fn mode() -> Mode {
 
 const GROUP_DIM: u32 = 8;
 
-/// Views in our heap, used as a ring: a pass writes two (our scratch texture's
-/// SRV, the title output's UAV), which last until its list has run.
-const VIEWS: u32 = 64;
+/// Views in our heap, used as a ring: a pass writes three (`g_src` SRV,
+/// `g_reactive` SRV, `g_dst` UAV), which last until its list has run.
+const VIEWS: u32 = 96;
 
 /// The first subresource, as a barrier's range.
 const FIRST: [u32; 6] = [0; 6];
@@ -124,21 +124,52 @@ struct Params {
     width: u32,
     height: u32,
     strength: f32,
+    mask_width: u32,
+    mask_height: u32,
+    mask_falloff: f32,
+    stipple_damp: f32,
+    exposure_mult: f32,
+    contrast: f32,
+    saturation: f32,
+    shadow_lift: f32,
     _pad: u32,
 }
 
 const CONSTANTS: u32 = (size_of::<Params>() / 4) as u32;
-const _: () = assert!(CONSTANTS == 4);
+const _: () = assert!(CONSTANTS == 12);
+
+/// Opt-out toggle (`LARP_MASKED_SHARPEN`, default ON): routes upscaler
+/// sharpening through our Reactive-Masked RCAS/CAS pass so opaque faces, eyes,
+/// silos, and horizons receive 100% sharpening (`R = 0`) while stochastic hair,
+/// water reflections, and alpha borders (`R > 0`) receive 0% stipple amplification.
+pub(crate) fn masked_sharpen_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_MASKED_SHARPEN").ok();
+        let on = bta6_hydration::temporal::parse_masked_sharpen_env(raw.as_deref());
+        tracing::info!(on, "sharpening: reactive-masked RCAS/CAS anti-stipple guard (LARP_MASKED_SHARPEN)");
+        on
+    })
+}
 
 const SHADER_BODY: &str = r#"
 cbuffer Params : register(b0) {
     uint g_width;
     uint g_height;
     float g_strength;
+    uint g_mask_width;
+    uint g_mask_height;
+    float g_mask_falloff;
+    float g_stipple_damp;
+    float g_exposure_mult;
+    float g_contrast;
+    float g_saturation;
+    float g_shadow_lift;
     uint g_pad;
 };
 
 Texture2D<float4> g_src : register(t0);
+Texture2D<float> g_reactive : register(t1);
 RWTexture2D<float4> g_dst : register(u0);
 
 float3 sanitize(float3 c) {
@@ -194,6 +225,25 @@ float max3(float3 v) {
     return max(v.r, max(v.g, v.b));
 }
 
+float3 apply_live_grade(float3 work_rgb) {
+    // Live F10 Visual & Shadows sliders (Exposure EV, Shadow Lift, Contrast, Saturation)
+    // fused into the single post-upscale pass at 0 extra passes / 0 extra VRAM.
+    float3 c = work_rgb;
+    if (abs(g_shadow_lift) > 1e-4) {
+        // Lift or deepen shadows smoothly without blowing out highlights.
+        float3 inv = 1.0 - saturate(c);
+        c = saturate(c + g_shadow_lift * inv * inv);
+    }
+    if (abs(g_contrast - 1.0) > 1e-4) {
+        c = saturate((c - 0.5) * g_contrast + 0.5);
+    }
+    if (abs(g_saturation - 1.0) > 1e-4) {
+        float l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        c = saturate(lerp(float3(l, l, l), c, g_saturation));
+    }
+    return c;
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= g_width || tid.y >= g_height) {
@@ -201,11 +251,45 @@ void main(uint3 tid : SV_DispatchThreadID) {
     }
     int2 pos = int2(tid.xy);
     float4 center = load_clamped(pos);
-    float3 b_lin = sanitize(load_clamped(pos + int2( 0, -1)).rgb);
-    float3 d_lin = sanitize(load_clamped(pos + int2(-1,  0)).rgb);
-    float3 e_lin = sanitize(center.rgb);
-    float3 f_lin = sanitize(load_clamped(pos + int2( 1,  0)).rgb);
-    float3 h_lin = sanitize(load_clamped(pos + int2( 0,  1)).rgb);
+    float mask_damp = 1.0;
+    if (g_mask_width > 0 && g_mask_height > 0 && g_mask_falloff > 1e-4) {
+        int2 m_max = max(int2((int)g_mask_width - 1, (int)g_mask_height - 1), int2(0, 0));
+        int2 mp = clamp(
+            int2((tid.x * g_mask_width) / max(g_width, 1u), (tid.y * g_mask_height) / max(g_height, 1u)),
+            int2(0, 0),
+            m_max
+        );
+        // 5-tap cross dilation protects 1-texel hair/wire/water silhouettes from RCAS ringing
+        // while keeping solid faces, eyes, silos, and horizons (R = 0.0) at 100% sharpness.
+        float rm = g_reactive.Load(int3(mp, 0));
+        rm = max(rm, g_reactive.Load(int3(clamp(mp + int2( 1,  0), int2(0, 0), m_max), 0)));
+        rm = max(rm, g_reactive.Load(int3(clamp(mp + int2(-1,  0), int2(0, 0), m_max), 0)));
+        rm = max(rm, g_reactive.Load(int3(clamp(mp + int2( 0,  1), int2(0, 0), m_max), 0)));
+        rm = max(rm, g_reactive.Load(int3(clamp(mp + int2( 0, -1), int2(0, 0), m_max), 0)));
+        float d = saturate(1.0 - rm * g_mask_falloff);
+        mask_damp = d * d;
+    }
+    float s = saturate(g_strength) * mask_damp;
+    bool has_grade = abs(g_exposure_mult - 1.0) > 1e-4
+        || abs(g_contrast - 1.0) > 1e-4
+        || abs(g_saturation - 1.0) > 1e-4
+        || abs(g_shadow_lift) > 1e-4;
+    if (s <= 1e-4 && !has_grade) {
+        g_dst[pos] = center;
+        return;
+    }
+
+    float3 e_lin = sanitize(center.rgb) * g_exposure_mult;
+    if (s <= 1e-4) {
+        float3 graded = apply_live_grade(to_work(e_lin));
+        g_dst[pos] = float4(from_work(graded, max3(e_lin)), center.a);
+        return;
+    }
+
+    float3 b_lin = sanitize(load_clamped(pos + int2( 0, -1)).rgb) * g_exposure_mult;
+    float3 d_lin = sanitize(load_clamped(pos + int2(-1,  0)).rgb) * g_exposure_mult;
+    float3 f_lin = sanitize(load_clamped(pos + int2( 1,  0)).rgb) * g_exposure_mult;
+    float3 h_lin = sanitize(load_clamped(pos + int2( 0,  1)).rgb) * g_exposure_mult;
 
     float3 b = to_work(b_lin);
     float3 d = to_work(d_lin);
@@ -214,7 +298,6 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 h = to_work(h_lin);
 
     float max_lin = max(max(max(max3(b_lin), max3(d_lin)), max(max3(f_lin), max3(h_lin))), max3(e_lin));
-    float s = saturate(g_strength);
 
 #if SHARPEN_CAS
     // AMD FidelityFX CAS (Contrast Adaptive Sharpening) with 3x3 soft min/max.
@@ -258,7 +341,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float maxL = max(max(max(bL, dL), max(fL, hL)), eL);
     float minL = min(min(min(bL, dL), min(fL, hL)), eL);
     nz = saturate(abs(nz) * rcp(max(maxL - minL, 1e-5)));
-    nz = -0.5 * nz + 1.0;
+    // Live draggable single-pixel checkerboard/stipple damper (default 0.88).
+    nz = saturate(1.0 - saturate(g_stipple_damp) * nz);
 
     float3 mn4 = min(min(b, d), min(f, h));
     float3 mx4 = max(max(b, d), max(f, h));
@@ -272,6 +356,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 outRGB = (lobe * (b + d + f + h) + e) * rcp(4.0 * lobe + 1.0);
 #endif
 
+    outRGB = apply_live_grade(outRGB);
     g_dst[pos] = float4(from_work(outRGB, max_lin), center.a);
 }
 "#;
@@ -311,9 +396,12 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
         .as_ref()
 }
 
-/// Drops the idle sharpening scratch texture once sharpening is turned off.
+/// Drops the idle sharpening scratch texture once both sharpening and live
+/// visual grading are neutral.
 pub(crate) fn trim_disabled() {
+    let vis = bta6_ui::visuals::current();
     if strength() <= 0.0
+        && !vis.has_live_grade()
         && let Some(Some(pass)) = PASS.get()
         && let Ok(mut copy) = pass.copy.lock()
     {
@@ -324,15 +412,18 @@ pub(crate) fn trim_disabled() {
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+        let range = |kind, base, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
-            NumDescriptors: 1,
-            BaseShaderRegister: 0,
+            NumDescriptors: count,
+            BaseShaderRegister: base,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: at,
         };
-        // t0, then u0.
-        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
+        // t0 (g_src), t1 (g_reactive), then u0 (g_dst).
+        let ranges = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 2, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 2),
+        ];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
             D3D12_ROOT_PARAMETER {
@@ -492,8 +583,12 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3D12Resource, f32, Mode)> {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
+    let vis = bta6_ui::visuals::current();
+    if vis.bypass_compare {
+        return None;
+    }
     let strength = strength();
-    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+    if (strength <= 0.0 && !vis.has_live_grade()) || GIVEN_UP.get().is_some() {
         return None;
     }
     let mode = mode();
@@ -507,14 +602,38 @@ pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3
     pass.copy(&host.device, &desc, mode, hdr).map(|src| (src, strength, mode))
 }
 
-/// Runs RCAS or CAS sharpening reading directly from `src` (which DLSS just
-/// wrote in `LAYOUT_UNORDERED_ACCESS`) and writing into the title's `output`
+fn mask_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match fmt {
+        DXGI_FORMAT_R8_TYPELESS => Some(DXGI_FORMAT_R8_UNORM),
+        DXGI_FORMAT_R16_TYPELESS => Some(DXGI_FORMAT_R16_FLOAT),
+        DXGI_FORMAT_R32_TYPELESS => Some(DXGI_FORMAT_R32_FLOAT),
+        DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R11G11B10_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_FLOAT => Some(fmt),
+        _ => None,
+    }
+}
+
+/// Runs RCAS or CAS sharpening reading directly from `src` (which the upscaler
+/// just wrote in `LAYOUT_UNORDERED_ACCESS`) and writing into the title's `output`
 /// (already in `LAYOUT_UNORDERED_ACCESS`), with zero full-frame copy.
-pub(crate) fn record_from(
+///
+/// When `reactive_mask` is supplied (in `NON_PIXEL_SHADER_RESOURCE` /
+/// `STATE_COMPUTE_READ`) and `LARP_MASKED_SHARPEN` is enabled, modulates
+/// sharpening per pixel by `(1 - 2.85 * R)^2` so opaque faces, silos, and
+/// horizons stay 100% sharp while stochastic hair/reflections stay stipple-free.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_from_masked(
     list: &HostList,
     state: &mut crate::draw::State,
     src: &ID3D12Resource,
     output: *mut c_void,
+    reactive_mask: Option<*mut c_void>,
     hdr: bool,
     strength: f32,
     mode: Mode,
@@ -530,11 +649,52 @@ pub(crate) fn record_from(
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let params = Params { width, height, strength, _pad: 0 };
-    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let mask_res = if masked_sharpen_enabled() {
+        reactive_mask.as_ref().and_then(|ptr| {
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: caller guarantees the reactive mask is a live ID3D12Resource in compute-read state.
+            let res = unsafe { ID3D12Resource::from_raw_borrowed(ptr) }?;
+            // SAFETY: live resource.
+            let md = unsafe { res.GetDesc() };
+            if md.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || md.SampleDesc.Count != 1 {
+                return None;
+            }
+            let fmt = mask_srv_format(md.Format)?;
+            Some((res, fmt, md.Width as u32, md.Height))
+        })
+    } else {
+        None
+    };
+    let vis = bta6_ui::visuals::current();
+    let (mask_width, mask_height) = mask_res.as_ref().map_or((0, 0), |(_, _, w, h)| (*w, *h));
+    let params = Params {
+        width,
+        height,
+        strength: if vis.bypass_compare { 0.0 } else { strength },
+        mask_width,
+        mask_height,
+        mask_falloff: vis.mask_falloff,
+        stipple_damp: vis.stipple_damp,
+        exposure_mult: if vis.bypass_compare { 1.0 } else { 2.0_f32.powf(vis.exposure_ev) },
+        contrast: if vis.bypass_compare { 1.0 } else { vis.contrast },
+        saturation: if vis.bypass_compare { 1.0 } else { vis.saturation },
+        shadow_lift: if vis.bypass_compare { 0.0 } else { vis.shadow_lift },
+        _pad: 0,
+    };
+    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 3) * 3;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: desc.Format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let mask_read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: mask_res.as_ref().map_or(DXGI_FORMAT_R8_UNORM, |(_, fmt, _, _)| *fmt),
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -547,21 +707,29 @@ pub(crate) fn record_from(
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
     let [src_to_srv, src_to_uav] = crate::barriers::around(src, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
-    let zone_name = match mode {
-        Mode::Rcas => "layer: AMD RCAS sharpening of DLSS's picture",
-        Mode::Cas => "layer: AMD CAS sharpening of DLSS's picture",
+    let zone_name = match (mode, mask_width > 0) {
+        (Mode::Rcas, true) => "layer: Reactive-Masked AMD RCAS sharpening",
+        (Mode::Cas, true) => "layer: Reactive-Masked AMD CAS sharpening",
+        (Mode::Rcas, false) => "layer: AMD RCAS sharpening of upscaler picture",
+        (Mode::Cas, false) => "layer: AMD CAS sharpening of upscaler picture",
     };
     crate::cardzones::own(list, zone_name);
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("{} sharpening (ours): zero-copy sharpen from DLSS scratch into output", mode.label()));
+    list.note_op(|| format!("{} sharpening (ours, masked={}): zero-copy sharpen into output", mode.label(), mask_width > 0));
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; `src` kept alive on the list and
-    // `output` live; our heap, root signature and pipeline live for the process.
+    // `output`/optional `mask_res` live; our heap, root signature and pipeline live.
     unsafe {
         host.device.CreateShaderResourceView(src, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(src), "as sharpener's view of DLSS's direct scratch output");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as sharpener's view of the upscaled picture");
+        crate::shows::wrote(cpu(0), Some(src), "as sharpener's view of upscaler direct scratch output");
+        if let Some((mres, _, _, _)) = mask_res {
+            host.device.CreateShaderResourceView(mres, Some(&mask_read), cpu(1));
+            crate::shows::wrote(cpu(1), Some(mres), "as sharpener's reactive-mask view");
+        } else {
+            host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&mask_read), cpu(1));
+        }
+        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(2));
+        crate::shows::wrote(cpu(2), Some(output), "as sharpener's view of the upscaled picture");
         crate::barriers::record_textures(l, &[src_to_srv]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);

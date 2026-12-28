@@ -1821,6 +1821,7 @@ pub(crate) fn hides_cursor() -> bool {
     enabled()
         && !MENU_OPEN.load(Relaxed)
         && !USER_UNLOCKED.load(Relaxed)
+        && !bta6_ui::mouse::external_panel_open()
         && (crate::mouselook::captured() || mouse().centered)
 }
 
@@ -2366,6 +2367,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
 
     // Strictly cellphone-in-hand (never global INPUT_FRONTEND_* which stays active during free-roam).
     // Pause / settings / modal menus are already gated cleanly via `ui == UiMode::Menu`.
+    // F4 (`BTA6_Lab`) handles its own direct mouse pointer via `bta6_take_panel_pointer`,
+    // keeping WASD free to walk/drive while F4 is open and avoiding duplicate pad pulses.
     let phone_or_panel = crate::native_actions::phone_active();
     let two_wheeler = crate::vehicle::is_two_wheeler();
     let mut pad = eval_pad_with_context(
@@ -2569,15 +2572,56 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
             return Some(0);
         }
     }
-    // When F10 is open (and not capturing a rebind), route Scroll Wheel and Mouse4/5 into F10 nav.
+    // When F10 is open (and not capturing a rebind), show the Windows arrow cursor and
+    // route full mouse hover, clicks, slider dragging, wheel scroll, and Mouse4/5 into F10.
     if MENU_OPEN.load(Relaxed) {
+        let norm_at = |hwnd: *mut std::ffi::c_void, lparam: isize| -> Option<[f32; 2]> {
+            let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            // SAFETY: plain Win32 query on window thread.
+            if unsafe { wm::GetClientRect(hwnd, &mut r) } == 0 {
+                return None;
+            }
+            let w = (r.right - r.left).max(1) as f32;
+            let h = (r.bottom - r.top).max(1) as f32;
+            let x = ((lparam & 0xffff) as u16 as i16) as f32;
+            let y = (((lparam >> 16) & 0xffff) as u16 as i16) as f32;
+            Some([(x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0)])
+        };
         match message {
+            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+                // SAFETY: plain Win32 cursor call on window thread.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return Some(1);
+            }
+            wm::WM_MOUSEMOVE => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_event(bta6_ui::mouse::MenuPointerEvent::Move { nx, ny });
+                }
+                return Some(0);
+            }
+            wm::WM_LBUTTONDOWN => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_event(bta6_ui::mouse::MenuPointerEvent::LeftDown { nx, ny });
+                }
+                return Some(0);
+            }
+            wm::WM_LBUTTONUP => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_event(bta6_ui::mouse::MenuPointerEvent::LeftUp { nx, ny });
+                }
+                return Some(0);
+            }
+            wm::WM_RBUTTONDOWN => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_event(bta6_ui::mouse::MenuPointerEvent::RightDown { nx, ny });
+                }
+                return Some(0);
+            }
             wm::WM_MOUSEWHEEL => {
                 let delta = i32::from((wparam >> 16) as u16 as i16);
-                if delta > 0 {
-                    MENU_WHEEL_STEPS.fetch_add(1, Relaxed);
-                } else if delta < 0 {
-                    MENU_WHEEL_STEPS.fetch_sub(1, Relaxed);
+                let step = if delta > 0 { 1 } else if delta < 0 { -1 } else { 0 };
+                if step != 0 {
+                    bta6_ui::mouse::push_event(bta6_ui::mouse::MenuPointerEvent::Wheel { steps: step });
                 }
                 return Some(0);
             }
@@ -2590,6 +2634,77 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                 };
                 MENU_MOUSE_ACTIONS.fetch_or(bit, Release);
                 return Some(0);
+            }
+            wm::WM_KILLFOCUS => {
+                bta6_ui::mouse::clear_f10_mouse();
+            }
+            _ => {}
+        }
+    }
+    // When an external trainer panel (`F4` / `BTA6_Lab`) is open, show the Windows cursor,
+    // keep camera uncaptured, swallow stray gameplay clicks/wheel, and forward live pointer
+    // state directly to `BTA6_Lab.asi` via `bta6_take_panel_pointer`.
+    if !MENU_OPEN.load(Relaxed) && bta6_ui::mouse::external_panel_open() {
+        crate::mouselook::set_captured(hwnd, false);
+        let norm_at = |hwnd: *mut std::ffi::c_void, lparam: isize| -> Option<[f32; 2]> {
+            let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            // SAFETY: plain Win32 query on window thread.
+            if unsafe { wm::GetClientRect(hwnd, &mut r) } == 0 {
+                return None;
+            }
+            let w = (r.right - r.left).max(1) as f32;
+            let h = (r.bottom - r.top).max(1) as f32;
+            let x = ((lparam & 0xffff) as u16 as i16) as f32;
+            let y = (((lparam >> 16) & 0xffff) as u16 as i16) as f32;
+            Some([(x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0)])
+        };
+        match message {
+            wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+                // SAFETY: plain Win32 call on window thread.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return Some(1);
+            }
+            wm::WM_MOUSEMOVE => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_external_panel_move(nx, ny);
+                }
+                return Some(0);
+            }
+            wm::WM_MOUSEWHEEL => {
+                let delta = i32::from((wparam >> 16) as u16 as i16);
+                if delta > 0 {
+                    bta6_ui::mouse::push_external_panel_wheel(1);
+                } else if delta < 0 {
+                    bta6_ui::mouse::push_external_panel_wheel(-1);
+                }
+                return Some(0);
+            }
+            wm::WM_LBUTTONDOWN => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_external_panel_button(nx, ny, 1, true);
+                }
+                return Some(0);
+            }
+            wm::WM_LBUTTONUP => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_external_panel_button(nx, ny, 1, false);
+                }
+                return Some(0);
+            }
+            wm::WM_RBUTTONDOWN => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_external_panel_button(nx, ny, 2, true);
+                }
+                return Some(0);
+            }
+            wm::WM_RBUTTONUP => {
+                if let Some([nx, ny]) = norm_at(hwnd, lparam) {
+                    bta6_ui::mouse::push_external_panel_button(nx, ny, 2, false);
+                }
+                return Some(0);
+            }
+            wm::WM_KILLFOCUS => {
+                bta6_ui::mouse::clear_external_panel_transient();
             }
             _ => {}
         }

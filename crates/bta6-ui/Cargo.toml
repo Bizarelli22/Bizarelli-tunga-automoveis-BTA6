@@ -1,0 +1,13 @@
+[package]
+name = "bta6-ui"
+description = "Sovereign BTA6 Native PC UI engine: TrueType anti-aliased glyph rasterizer, deterministic mouse hit-test & draggable sliders, live visual/temporal grading state, and F10/F4 focus bridge."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }

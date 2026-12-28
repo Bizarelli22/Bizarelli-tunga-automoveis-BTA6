@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6/releases/latest">
-    <img src="https://img.shields.io/badge/DOWNLOAD%20BIZA'S%20LAUNCHER-v2.7.0%20(Windows%20x64)-22c55e?style=for-the-badge&logo=windows" alt="Download Biza's Launcher v2.7.0" />
+    <img src="https://img.shields.io/badge/DOWNLOAD%20BIZA'S%20LAUNCHER-v2.8.0%20(Windows%20x64)-22c55e?style=for-the-badge&logo=windows" alt="Download Biza's Launcher v2.8.0" />
   </a>
 </p>
 
@@ -17,7 +17,7 @@
   <a href="#hardware--display-compatibility-matrix"><img src="https://img.shields.io/badge/VRAM-6--24%20GB%20Universal-2A9D8F.svg" alt="6-24 GB Universal" /></a>
 </p>
 
-**BTA6** is an independent, open-source (`GPL-3.0-or-later`) **Direct3D 12 / HLE compatibility runtime**, shader translator, sovereign runtime governor suite ([`crates/bta6-hydration`](crates/bta6-hydration/), [`crates/bta6-calibration`](crates/bta6-calibration/), [`mods/bta6-qol`](mods/bta6-qol/)), and portable desktop frontend (**Biza's Launcher**) written in Rust and Tauri for Windows x64 — see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full modular layout.
+**BTA6** is an independent, open-source (`GPL-3.0-or-later`) **Direct3D 12 / HLE compatibility runtime**, shader translator, sovereign runtime & PC UI suite ([`crates/bta6-hydration`](crates/bta6-hydration/), [`crates/bta6-calibration`](crates/bta6-calibration/), [`crates/bta6-ui`](crates/bta6-ui/), [`mods/bta6-qol`](mods/bta6-qol/), [`mods/bta6-lab`](mods/bta6-lab/)), and portable desktop frontend (**Biza's Launcher**) written in Rust and Tauri for Windows x64 — see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full modular layout.
 
 It focuses on **high unthrottled native frame rates with safe Frame Generation pacing (`unlimited` + `60 FPS` Pause/Menu cap, `60 / 120 / 144 Hz`)**, **stable long-session VRAM/RAM management on 6–24 GB GPUs**, **express high-priority DirectStorage streaming**, **hardware-aware upscaling (`FSR 3.1 / 4.1`, `DLSS`, `XeSS 2.0`)**, and **native PC ergonomics** — all configurable visually with zero command-line setup.
 
@@ -96,10 +96,11 @@ It focuses on **high unthrottled native frame rates with safe Frame Generation p
 
 ---
 
-## Core Features & Engineering Highlights (`v2.7.0`)
+## Core Features & Engineering Highlights (`v2.8.0`)
 
-- **Sovereign Modular Crates & Clean-Room QoL Source (`ARCHITECTURE.md`):** Dedicated [`crates/bta6-hydration`](crates/bta6-hydration/) (VRAM hysteresis, post-FG/menu pacing, adaptive FPS, express streaming & RAM reclamation), [`crates/bta6-calibration`](crates/bta6-calibration/) (`4×3×2` hardware matrix + Zero-Placebo/Anti-Inversion SSoT shared with Biza's Launcher), and [`mods/bta6-qol`](mods/bta6-qol/) (`BTA6_QoL.asi` full Rust source).
-- **Compute Correctness & Smart Upscaling:** Divergent compute `quad_lanes` recovery + unconditional AMD Wave64 `ballot.x/y` safety (`25,753/25,985` shaders clean), auto-native `FSR 3.1.6` on non-RDNA4 with official `velocity_factor = 1.0` + `reactiveness_scale = 0.35` (keeping hardware `FSR 4.1.2` on RDNA4), native title reactive/transparency masks for FSR & Intel XeSS (`0 ms` / `0 B` extra), HDR-safe AMD RCAS/CAS (`0.1`), monotonic `SLOD2–4` (`8/16/32`), `vrs_enabled = off`, and exact F16 facial rigs.
+- **Sovereign Modular Crates & Clean-Room Extensions (`ARCHITECTURE.md`):** Dedicated [`crates/bta6-hydration`](crates/bta6-hydration/) (VRAM hysteresis, post-FG/menu pacing, adaptive FPS, express streaming, RAM reclamation & temporal edge softening), [`crates/bta6-calibration`](crates/bta6-calibration/) (`4×3×2` hardware matrix + Zero-Placebo/Anti-Inversion SSoT shared with Biza's Launcher), [`crates/bta6-ui`](crates/bta6-ui/) (TrueType AA `F10`/`F9` UI, Side-Dock, live visual sliders & pointer bridge), [`mods/bta6-qol`](mods/bta6-qol/) (`BTA6_QoL.asi` full Rust source), and [`mods/bta6-lab`](mods/bta6-lab/) (native PC mouse/slider engine & 1-click Waypoint quick actions for `BTA6_Lab.asi`).
+- **Native PC Mouse & TrueType UI Across `F10`, `F9`, `F4` & `Esc` (`bta6-ui`, `bta6-lab`, `menumouse.rs`):** Crisp anti-aliased Windows TrueType typography (`Segoe UI` + `Cascadia Mono`), Side-Dock (`Center / Right / Left`), explicit **`● LIVE` / `⟳ RESTART`** badges, live **`Visual & Shadows`** tab with 9 real-time draggable sliders + `Compare Original (Bypass)` persisted in `visual_tuning.ini`, direct point-and-click/drag mouse + 1-click **Teleport to Waypoint / Undo** in `F4` (`BTA6_Lab.asi` `v0.15.0-alpha` + `ViceHook.dll` `v0.36.0`) with free `WASD` movement, and `20 ms` hover-settle accuracy on the `Esc` Pause Menu — all keeping 100% simultaneous keyboard & gamepad controls.
+- **Compute Correctness, Reactive-Masked Sharpening & Smart Upscaling:** Divergent compute `quad_lanes` recovery + unconditional AMD Wave64 `ballot.x/y` safety (`25,753/25,985` shaders clean), 5-tap dilated reactive-masked RCAS/CAS + `0.88` 1px stipple damper softening micro-dithered hair/RT shadows/water while keeping faces & horizons crisp, auto-native `FSR 3.1.6` on non-RDNA4 with live `ffxConfigure` temporal controls (keeping hardware `FSR 4.1.2` on RDNA4), native title reactive/transparency masks for FSR & Intel XeSS (`0 ms` / `0 B` extra), monotonic `SLOD2–4` (`8/16/32`), `vrs_enabled = off`, and exact F16 facial rigs.
 - **Zero-Rainbow Re-Armable RT Convergence Veil (`planes.rs`):** Holds a `0 B` convergence veil across both initial 3D boot (`WORLD_DRAW_THRESHOLD = 250`) and subsequent save reloads (`RT_CONVERGE_FRAMES = 36`), eliminating colored RTGI denoiser blotches on world reveal.
 - **Unthrottled Native + Safe FG & Menu Pacing (`bta6-hydration::pacing`, `frame.rs`, `xefg.rs`):** True `frame_rate = unlimited` with automatic `60 FPS` Pause/Menu capping (`LARP_MENU_CAP=60`, instant release on the 1st 3D frame), XeLL post-FG safety ceiling (`LARP_FG_MAX_FPS=120`), optional strict post-FG lock (`LARP_FG_DISPLAY_CAP=1`), and high-resolution Windows Waitable Timers (`±0.1 ms`).
 - **Express Streaming, RAM Reclamation & AMD TDR Hardening (`bta6-hydration::streaming`, `dstorage.rs`, `code.rs`, `mips.rs`):** Dedicated high-priority Express DirectStorage worker (`LARP_DSTORAGE_EXPRESS_WORKER=1`), pressure-triggered bounce/zlib RAM reclamation (`LARP_DSTORAGE_ZLIB_RECLAIM=1`, Issue `#5`), `libdeflate → zlib-rs` fallback, 4-shader AMD Windows TDR fix (`0x887A0006`), `no_room` compaction cooldown, and clean-room `pipelines-list/created-pipelines.bin` PSO metadata bundled in `bta6-win64.zip`.

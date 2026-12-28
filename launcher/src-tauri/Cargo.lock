@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "bizas-launcher"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "anyhow",
  "bta6-calibration",

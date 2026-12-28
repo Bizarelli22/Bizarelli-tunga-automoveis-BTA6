@@ -83,6 +83,31 @@ pub extern "C" fn bta6_set_phone_active(active: u8) {
     larp_hle::native_actions::set_bridge_phone_active(active != 0);
 }
 
+/// Host export for in-process plugins (e.g. `BTA6_QoL.asi` listening to
+/// `kerosene.menu_opened` / `kerosene.menu_closed`) so opening `F4` (`BTA6_Lab`)
+/// automatically frees & displays the Windows mouse cursor and forwards pointer
+/// events seamlessly alongside keyboard and gamepad.
+#[unsafe(no_mangle)]
+pub extern "C" fn bta6_set_panel_open(active: u8) {
+    bta6_ui::mouse::set_external_panel_open(active != 0);
+}
+
+/// Host export for `BTA6_Lab.asi` (`F4`) to read live cursor coordinates,
+/// LMB/RMB button/edge states, and accumulated mouse wheel ticks directly from
+/// the window thread — immune to ViceHook's `GetAsyncKeyState` game-input block.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bta6_take_panel_pointer(
+    out: *mut bta6_ui::mouse::ExternalPointerSnapshot,
+) -> u8 {
+    if out.is_null() {
+        return 0;
+    }
+    let snap = bta6_ui::mouse::take_external_panel_pointer();
+    // SAFETY: caller passes a valid writable `ExternalPointerSnapshot` pointer.
+    unsafe { out.write(snap) };
+    snap.valid
+}
+
 #[derive(Parser)]
 #[command(
     name = "bta6",

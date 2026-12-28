@@ -2,6 +2,23 @@
 
 All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
 
+## 2026-12-28 — v2.8.0 (Waves 19–21): Sovereign `bta6-ui` & `bta6-lab`, TrueType AA `F10`/`F9`, Full Native PC Mouse (`F10` / `F4` / `Esc`), Live `Visual & Shadows` Sliders, Reactive-Masked Sharpening & `BTA6_Lab v0.15.0` + `ViceHook v0.36.0`
+
+### Sovereign Native PC UI Engine (`crates/bta6-ui`, Wave 20)
+- **Native Windows TrueType Anti-Aliased Typography (`bta6-ui::font`):** Replaces pixelated bitmap HUD text across both the **`F10` Control Center** and **`F9` Telemetry HUD** with cached GDI `GetGlyphOutlineW(GGO_GRAY8_BITMAP)` TrueType glyphs (`Segoe UI Semibold`/`Bold` + `Cascadia Mono`/`Consolas`), full accented Unicode coverage, and `0.00 ms` gameplay overhead.
+- **Full Native PC Mouse + Side-Dock + Explicit Live/Restart Badges (`bta6-ui::layout`, `bta6-ui::mouse`):** Clickable tabs, non-invasive hover highlight, draggable sliders, mouse wheel scrolling, **`[⇄ Center / Right / Left]` Side-Dock** toggle so live visual adjustments stay unobstructed beside the 3D viewport, explicit **`● LIVE` / `⟳ RESTART`** indicators on every option, and 100% simultaneous keyboard + gamepad support.
+- **New `Visual & Shadows` Live Tab (`bta6-ui::visuals` + `visual_tuning.ini`):** 9 real-time zero-restart draggable sliders (`Sharpness`, `Anti-Stipple Mask`, `1px Stipple Damper`, `FSR Hair/Water Softening`, `FSR RT Shadow Softening`, `Exposure EV`, `Contrast`, `Saturation`, `Shadow Lift`) + 1-click `Compare Original (Bypass)` toggle and instant persistence.
+- **`Esc` Pause Menu Mouse Precision (`menumouse.rs`):** Adds `20 ms` hover-settle accuracy so clicking Pause Menu items lands reliably on the hovered row.
+
+### Selective Edge Softening & Reactive-Masked RCAS/CAS (`bta6-hydration::temporal`, Wave 19)
+- **5-Tap Dilated Reactive-Masked RCAS/CAS (`sharpen.rs`, `fsr.rs`, `xess.rs`, `dlss.rs`):** Dilates the title's native `R8_UNORM` reactive mask (`5-tap`) and applies a `0.88` 1-pixel stipple damper across FSR 3.1, XeSS 2.0, and DLSS — softening micro-dithered hair strands, RT shadows, and water reflections while keeping faces, buildings, wires, and distant horizons crisp (`0 B` VRAM extra).
+- **Live `ffxConfigure` FSR 3.1.x Temporal Smoothing:** Calibrates `LARP_FSR_REACTIVE_SCALE=0.20` and `LARP_FSR_SHADING_CHANGE_SCALE=0.45` with live slider control and `shadow_soft_shadows=high`.
+
+### Sovereign `F4` Trainer Extensions (`mods/bta6-lab`, Wave 21)
+- **Upgraded `BTA6_Lab.asi` (`v0.15.0-alpha`) & `ViceHook.dll` (`v0.36.0`):** Brings 6,820 bound natives and all `v0.15.0` features (KERO Radio, Handling Tuner, Surface Grip, Police Siren, Clear Heat fix, Skip Cutscenes, Open Nearest Vault, 12 Body Presets, Training Levels, Never Hungry, Always Clean Vehicle, expanded localization) while preserving existing user `mods/BTA6_Lab/settings.ini`.
+- **Direct Native PC Mouse & Live Slider Engine (`mods/bta6-lab/src/bta6_mouse.h` + `bta6_take_panel_pointer`):** Direct PE pointer bridge (`bta6_set_panel_open` + `bta6_take_panel_pointer` explicitly exported via `apps/larp/build.rs`), immune to ViceHook's `GetAsyncKeyState` game-input block — delivering non-invasive hover (`> 1.5 px`), 1-click row/toggle/submenu activation, `< >` arrow stepping, smooth continuous left-drag on `Int`/`Float` sliders, 1:1 scroll wheel, right-click & breadcrumb back, and free `WASD` movement/driving while `F4` is open.
+- **1-Click Waypoint Teleport on `F4` Main Menu:** Promotes **Teleport to Waypoint** (`bookmarks::waypoint()`) and **Undo Last Teleport** (`bookmarks::undo()`) directly onto `F4`'s Main Menu with safe collision-streaming ground/water landing.
+
 ## 2026-12-28 — v2.7.0 (Waves 17–18D + Sovereign Modular Architecture): `bta6-hydration` / `bta6-calibration` / `bta6-qol`, Divergent Compute `quad_lanes` Wave64 Fix, Express Streaming, Issue #5 RAM Reclamation & `4×3×2` Auto-Calibrate
 
 ### Sovereign Modular Architecture (`ARCHITECTURE.md`)

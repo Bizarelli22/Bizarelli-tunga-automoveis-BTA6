@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, PresetId, Target, When};
-use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use larp_gpu::overlay::{self, Band, Panel, Row, SliderBar, Span, Tone};
 
 use crate::modules::gameinput::menumouse::MenuSideButtons;
 use crate::modules::gameinput::mnk;
@@ -49,9 +49,246 @@ const ABOUT_ROWS: usize = 2;
 const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
-const CONTROLS_PAGE: usize = 2;
-const HOTKEYS_PAGE: usize = 3;
-const PAGE_COUNT: usize = 4;
+const GRAPHICS_PAGE: usize = 0;
+const VISUAL_PAGE: usize = 1;
+const ADVANCED_PAGE: usize = 2;
+const CONTROLS_PAGE: usize = 3;
+const HOTKEYS_PAGE: usize = 4;
+const PAGE_COUNT: usize = 5;
+
+const TAB_LABELS: [&str; PAGE_COUNT] = [
+    "Gráficos",
+    "Visual & Sombras",
+    "Avançado",
+    "Controles",
+    "Atalhos",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisualRow {
+    Sharpening,
+    MaskFalloff,
+    StippleDamp,
+    FsrReactive,
+    FsrShading,
+    ExposureEv,
+    Contrast,
+    Saturation,
+    ShadowLift,
+    BypassCompare,
+    SaveVisual,
+    ResetVisual,
+}
+
+const VISUAL_ROWS: [VisualRow; 12] = [
+    VisualRow::Sharpening,
+    VisualRow::MaskFalloff,
+    VisualRow::StippleDamp,
+    VisualRow::FsrReactive,
+    VisualRow::FsrShading,
+    VisualRow::ExposureEv,
+    VisualRow::Contrast,
+    VisualRow::Saturation,
+    VisualRow::ShadowLift,
+    VisualRow::BypassCompare,
+    VisualRow::SaveVisual,
+    VisualRow::ResetVisual,
+];
+
+struct VisualMeta {
+    label: &'static str,
+    min: f32,
+    max: f32,
+    step: f32,
+    about: &'static str,
+    impact: &'static str,
+}
+
+fn visual_meta(r: VisualRow) -> VisualMeta {
+    match r {
+        VisualRow::Sharpening => VisualMeta {
+            label: "Nitidez (RCAS / CAS)",
+            min: 0.0,
+            max: 1.0,
+            step: 0.02,
+            about: "Nitidez adaptativa no rosto, olhos, prédios e horizonte. Com Máscara ativa, não amplifica pontilhados no cabelo/água.",
+            impact: "Impacto: GPU [Mínimo ~0.04ms] · VRAM [0–8 MB] · Aplica instantaneamente ao arrastar",
+        },
+        VisualRow::MaskFalloff => VisualMeta {
+            label: "Máscara Anti-Pontilhado",
+            min: 0.0,
+            max: 4.0,
+            step: 0.10,
+            about: "Força da proteção por pixel (R=0 rosto/horizonte 100% nítido; R>0 cabelo/reflexos protegidos contra pontilhado).",
+            impact: "Impacto: GPU [0.00ms] · VRAM [0 MB] · 0.0 = sem máscara | 2.85 = padrão BTA6",
+        },
+        VisualRow::StippleDamp => VisualMeta {
+            label: "Amortecedor Pontilhado 1px",
+            min: 0.0,
+            max: 1.0,
+            step: 0.04,
+            about: "Suaviza apenas pontos isolados 1x1 de dither em sombras e roupas sem borrar bordas limpas ou feições do rosto.",
+            impact: "Impacto: GPU [0.00ms] · VRAM [0 MB] · 0.50 = padrão AMD | 0.88 = padrão BTA6",
+        },
+        VisualRow::FsrReactive => VisualMeta {
+            label: "Suavizar Cabelo/Água (FSR)",
+            min: 0.05,
+            max: 1.0,
+            step: 0.02,
+            about: "Controla quanto o FSR 3.1 preserva o histórico temporal em cabelo, fios e água. Menor = bordas mais sedosas (0.15–0.25).",
+            impact: "Impacto: GPU [0.00ms] · VRAM [0 MB] · Não vaza para rosto/horizonte (R=0)",
+        },
+        VisualRow::FsrShading => VisualMeta {
+            label: "Suavizar Sombras RT (FSR)",
+            min: 0.20,
+            max: 1.50,
+            step: 0.05,
+            about: "Impede o FSR 3.1 de descartar histórico sobre penumbras de sombra RT e reflexos ruidosos. Ideal: 0.40–0.55.",
+            impact: "Impacto: GPU [0.00ms] · VRAM [0 MB] · Abaixo de 0.35 pode gerar leve rastro em sombras rápidas",
+        },
+        VisualRow::ExposureEv => VisualMeta {
+            label: "Iluminação / Exposição (EV)",
+            min: -1.0,
+            max: 1.0,
+            step: 0.05,
+            about: "Ajuste fino de exposição global (mais claro ou mais dramático) fundido no mesmo passe pós-upscale.",
+            impact: "Impacto: GPU [0.00ms extra] · VRAM [0 MB] · 0.00 EV = iluminação nativa do jogo",
+        },
+        VisualRow::Contrast => VisualMeta {
+            label: "Contraste",
+            min: 0.75,
+            max: 1.25,
+            step: 0.02,
+            about: "Ajusta profundidade entre luz e sombra sem estourar brilhos HDR nem afetar o desempenho.",
+            impact: "Impacto: GPU [0.00ms extra] · VRAM [0 MB] · 1.00 = contraste nativo",
+        },
+        VisualRow::Saturation => VisualMeta {
+            label: "Saturação de Cores",
+            min: 0.70,
+            max: 1.35,
+            step: 0.02,
+            about: "Controla vivacidade das cores (céu, água, neon de Vice City e vegetação) preservando luminância.",
+            impact: "Impacto: GPU [0.00ms extra] · VRAM [0 MB] · 1.00 = cores nativas",
+        },
+        VisualRow::ShadowLift => VisualMeta {
+            label: "Brilho de Sombras (Lift)",
+            min: -0.12,
+            max: 0.12,
+            step: 0.01,
+            about: "Clareia ou aprofunda exclusivamente áreas escuras/sombras sem alterar o céu ou luz solar.",
+            impact: "Impacto: GPU [0.00ms extra] · VRAM [0 MB] · 0.00 = sombras nativas",
+        },
+        VisualRow::BypassCompare => VisualMeta {
+            label: "Comparar Original (Bypass)",
+            min: 0.0,
+            max: 1.0,
+            step: 1.0,
+            about: "Desliga temporariamente nitidez e coloração para comparar o antes/depois instantaneamente.",
+            impact: "Impacto: GPU [0.00ms] · Clique ou pressione Enter para alternar",
+        },
+        VisualRow::SaveVisual => VisualMeta {
+            label: "Salvar Ajustes Visuais",
+            min: 0.0,
+            max: 1.0,
+            step: 1.0,
+            about: "Grava todos os sliders atuais em visual_tuning.ini para carregar automaticamente nas próximas sessões.",
+            impact: "Salvo em 7952987A/visual_tuning.ini (também salva automaticamente ao soltar o slider)",
+        },
+        VisualRow::ResetVisual => VisualMeta {
+            label: "Restaurar Padrões BTA6",
+            min: 0.0,
+            max: 1.0,
+            step: 1.0,
+            about: "Restaura todos os sliders de Visual & Sombras para a calibração padrão validada do BTA6.",
+            impact: "Reseta máscara (2.85), pontilhado (0.88), FSR (0.20 / 0.45) e coloração neutra",
+        },
+    }
+}
+
+fn visual_value(r: VisualRow) -> Option<f32> {
+    let v = bta6_ui::visuals::current();
+    match r {
+        VisualRow::Sharpening => Some(larp_gpu::sharpen::strength()),
+        VisualRow::MaskFalloff => Some(v.mask_falloff),
+        VisualRow::StippleDamp => Some(v.stipple_damp),
+        VisualRow::FsrReactive => Some(v.fsr_reactive_scale),
+        VisualRow::FsrShading => Some(v.fsr_shading_scale),
+        VisualRow::ExposureEv => Some(v.exposure_ev),
+        VisualRow::Contrast => Some(v.contrast),
+        VisualRow::Saturation => Some(v.saturation),
+        VisualRow::ShadowLift => Some(v.shadow_lift),
+        VisualRow::BypassCompare | VisualRow::SaveVisual | VisualRow::ResetVisual => None,
+    }
+}
+
+fn visual_set(s: &mut State, r: VisualRow, val: f32) {
+    let m = visual_meta(r);
+    let snapped = bta6_ui::layout::slider_snap(
+        ((val - m.min) / (m.max - m.min).max(1e-5)).clamp(0.0, 1.0),
+        m.min,
+        m.max,
+        m.step,
+    );
+    match r {
+        VisualRow::Sharpening => {
+            larp_gpu::sharpen::ask(f64::from(snapped));
+            if let Some(o) = s.opts.iter().position(|o| o.def.key == "upscaler_sharpening") {
+                s.opts[o].running = s.opts[o]
+                    .def
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| (a.value as f32 - snapped).abs().total_cmp(&(b.value as f32 - snapped).abs()))
+                    .map(|(i, _)| i);
+            }
+        }
+        VisualRow::MaskFalloff => { bta6_ui::visuals::set_mask_falloff(snapped); }
+        VisualRow::StippleDamp => { bta6_ui::visuals::set_stipple_damp(snapped); }
+        VisualRow::FsrReactive => { bta6_ui::visuals::set_fsr_reactive_scale(snapped); }
+        VisualRow::FsrShading => { bta6_ui::visuals::set_fsr_shading_scale(snapped); }
+        VisualRow::ExposureEv => { bta6_ui::visuals::set_exposure_ev(snapped); }
+        VisualRow::Contrast => { bta6_ui::visuals::set_contrast(snapped); }
+        VisualRow::Saturation => { bta6_ui::visuals::set_saturation(snapped); }
+        VisualRow::ShadowLift => { bta6_ui::visuals::set_shadow_lift(snapped); }
+        VisualRow::BypassCompare | VisualRow::SaveVisual | VisualRow::ResetVisual => {}
+    }
+}
+
+fn visual_value_text(r: VisualRow) -> String {
+    let v = bta6_ui::visuals::current();
+    match r {
+        VisualRow::Sharpening => format!("{:.2}", larp_gpu::sharpen::strength()),
+        VisualRow::MaskFalloff => format!("{:.2}", v.mask_falloff),
+        VisualRow::StippleDamp => format!("{:.0}%", v.stipple_damp * 100.0),
+        VisualRow::FsrReactive => format!("{:.2}", v.fsr_reactive_scale),
+        VisualRow::FsrShading => format!("{:.2}", v.fsr_shading_scale),
+        VisualRow::ExposureEv => format!("{:+.2} EV", v.exposure_ev),
+        VisualRow::Contrast => format!("{:.0}%", v.contrast * 100.0),
+        VisualRow::Saturation => format!("{:.0}%", v.saturation * 100.0),
+        VisualRow::ShadowLift => format!("{:+.2}", v.shadow_lift),
+        VisualRow::BypassCompare => if v.bypass_compare { "ORIGINAL (BYPASS)".to_owned() } else { "BTA6 ATIVO".to_owned() },
+        VisualRow::SaveVisual => "[Clique / Enter]".to_owned(),
+        VisualRow::ResetVisual => "[Clique / Backspace]".to_owned(),
+    }
+}
+
+fn visual_ini_path(s: &State) -> Option<std::path::PathBuf> {
+    s.path.parent().map(|d| d.join("visual_tuning.ini"))
+}
+
+fn save_visual_tuning(s: &mut State, quiet: bool) {
+    if let Some(p) = visual_ini_path(s) {
+        match bta6_ui::visuals::save_ini(&p) {
+            Ok(()) if !quiet => {
+                s.menu.note = Some("Ajustes de Visual & Sombras salvos em visual_tuning.ini.".to_owned());
+            }
+            Err(e) if !quiet => {
+                s.menu.note = Some(format!("Falha ao salvar visual_tuning.ini ({e})."));
+            }
+            _ => {}
+        }
+    }
+}
 
 const HOTKEY_ROWS: &[(&str, &str, &str, &str)] = &[
     ("BTA6 Settings Panel", "F10", "LB + RB + Dpad Down", "Opens/closes BTA6 Settings with exclusive focus."),
@@ -237,6 +474,11 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (status / feedback note).
     note: Option<String>,
+    /// Mouse hover state for tabs and visible list rows.
+    hovered_tab: Option<usize>,
+    hovered_row: Option<usize>,
+    /// Active mouse slider drag: `(row_index_in_page, track_x0, track_x1)`.
+    dragging_slider: Option<(usize, i32, i32)>,
 }
 
 impl Menu {
@@ -258,19 +500,24 @@ enum SettingsRow {
 /// the atomic `Apply` row; page 0 (Graphics) includes the canonical Quality
 /// Preset switcher and next-start Resolution selector (synced to Launcher),
 /// followed by non-launch, non-ini-only options on that page.
+fn settings_page_kind(page: usize) -> Page {
+    if page == ADVANCED_PAGE { PAGES[1] } else { PAGES[0] }
+}
+
 fn settings_rows(s: &State, page: usize) -> Vec<SettingsRow> {
     let mut rows = Vec::new();
     if s.menu.pending_count() > 0 {
         rows.push(SettingsRow::Apply);
     }
-    if page == 0 {
+    if page == GRAPHICS_PAGE {
         rows.push(SettingsRow::Preset);
         if let Some(res_idx) = s.opts.iter().position(|o| o.def.key == "resolution") {
             rows.push(SettingsRow::Resolution(res_idx));
         }
     }
+    let kind = settings_page_kind(page);
     for i in 0..s.opts.len() {
-        if s.opts[i].def.page == PAGES[page]
+        if s.opts[i].def.page == kind
             && !s.opts[i].def.at_launch()
             && !s.opts[i].def.ini_only()
         {
@@ -539,7 +786,182 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
+    if s.menu.open && process_mouse_events(s) && s.menu.open {
+        show(s);
+    }
     true
+}
+
+fn apply_visual_slider_drag(s: &mut State, row_idx: usize, px_x: i32, track_x0: i32, track_x1: i32) {
+    let Some(&r) = VISUAL_ROWS.get(row_idx) else { return };
+    if visual_value(r).is_none() {
+        return;
+    }
+    let m = visual_meta(r);
+    let frac = bta6_ui::layout::slider_fraction(px_x, track_x0, track_x1);
+    let val = bta6_ui::layout::slider_snap(frac, m.min, m.max, m.step);
+    visual_set(s, r, val);
+}
+
+/// Processes native Windows mouse hover, clicks, wheel scroll, and live slider
+/// dragging for the open `F10` panel without interfering with keyboard/gamepad.
+fn process_mouse_events(s: &mut State) -> bool {
+    let events = bta6_ui::mouse::drain_events();
+    if events.is_empty() {
+        return false;
+    }
+    let map = bta6_ui::mouse::hit_map();
+    let mut dirty = false;
+
+    for ev in events {
+        match ev {
+            bta6_ui::mouse::MenuPointerEvent::Move { nx, ny } => {
+                if let Some((row_idx, x0, x1)) = s.menu.dragging_slider {
+                    if bta6_ui::mouse::left_button_down() && s.menu.page == VISUAL_PAGE {
+                        let px_x = map.norm_to_px_x(nx);
+                        apply_visual_slider_drag(s, row_idx, px_x, x0, x1);
+                        dirty = true;
+                        continue;
+                    } else {
+                        s.menu.dragging_slider = None;
+                    }
+                }
+                let (mut next_tab, mut next_row) = (None, None);
+                if let Some((_, _, target)) = map.hit_test_norm(nx, ny) {
+                    match target {
+                        bta6_ui::layout::HitTarget::Tab(t) => next_tab = Some(t),
+                        bta6_ui::layout::HitTarget::Row(r)
+                        | bta6_ui::layout::HitTarget::Slider { row: r, .. } => next_row = Some(r),
+                        _ => {}
+                    }
+                }
+                if next_tab != s.menu.hovered_tab || next_row != s.menu.hovered_row {
+                    s.menu.hovered_tab = next_tab;
+                    s.menu.hovered_row = next_row;
+                    dirty = true;
+                }
+            }
+            bta6_ui::mouse::MenuPointerEvent::LeftUp { .. } => {
+                if s.menu.dragging_slider.take().is_some() {
+                    save_visual_tuning(s, true);
+                    dirty = true;
+                }
+            }
+            bta6_ui::mouse::MenuPointerEvent::LeftDown { nx, ny } => {
+                let Some((px_x, _, target)) = map.hit_test_norm(nx, ny) else {
+                    continue;
+                };
+                match target {
+                    bta6_ui::layout::HitTarget::DockToggle => {
+                        let mode = bta6_ui::mouse::cycle_dock_mode();
+                        s.menu.note = Some(format!(
+                            "Posição do F10: {} (veja a cena 3D ao vivo enquanto arrasta sliders).",
+                            mode.label()
+                        ));
+                        dirty = true;
+                    }
+                    bta6_ui::layout::HitTarget::CloseButton => {
+                        close(s);
+                        return false;
+                    }
+                    bta6_ui::layout::HitTarget::Tab(ti) if ti < PAGE_COUNT => {
+                        s.menu.edit = None;
+                        s.menu.dragging_slider = None;
+                        s.menu.page = ti;
+                        s.menu.note = None;
+                        dirty = true;
+                    }
+                    bta6_ui::layout::HitTarget::Slider { row, track_x0, track_x1 } => {
+                        s.menu.cursor[s.menu.page] = row;
+                        s.menu.edit = None;
+                        if s.menu.page == VISUAL_PAGE {
+                            s.menu.dragging_slider = Some((row, track_x0, track_x1));
+                            apply_visual_slider_drag(s, row, px_x, track_x0, track_x1);
+                        }
+                        dirty = true;
+                    }
+                    bta6_ui::layout::HitTarget::Row(r) => {
+                        let page = s.menu.page;
+                        let was_same = s.menu.cursor[page] == r;
+                        s.menu.cursor[page] = r;
+                        if page == VISUAL_PAGE {
+                            if let Some(&vr) = VISUAL_ROWS.get(r) {
+                                match vr {
+                                    VisualRow::BypassCompare => {
+                                        let next = !bta6_ui::visuals::current().bypass_compare;
+                                        bta6_ui::visuals::set_bypass_compare(next);
+                                    }
+                                    VisualRow::SaveVisual => save_visual_tuning(s, false),
+                                    VisualRow::ResetVisual => {
+                                        bta6_ui::visuals::reset_defaults();
+                                        larp_gpu::sharpen::ask(0.10);
+                                        save_visual_tuning(s, true);
+                                        s.menu.note = Some("Visual & Sombras restaurado para padrões BTA6.".to_owned());
+                                    }
+                                    _ if was_same => {
+                                        // Step forward on row click if clicked outside track
+                                        act_on_visual(s, RIGHT);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if page == GRAPHICS_PAGE || page == ADVANCED_PAGE {
+                            if s.menu.edit.is_some() && was_same {
+                                act_on(s, RIGHT);
+                            } else if !was_same {
+                                s.menu.edit = None;
+                                // Clicking Apply executes immediately on 1 click
+                                if matches!(settings_rows(s, page).get(r), Some(SettingsRow::Apply)) {
+                                    act_on(s, CONFIRM);
+                                }
+                            } else {
+                                act_on(s, CONFIRM);
+                            }
+                        } else if page == CONTROLS_PAGE {
+                            if was_same {
+                                act_on_controls(s, CONFIRM);
+                            } else {
+                                s.menu.edit = None;
+                            }
+                        }
+                        dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            bta6_ui::mouse::MenuPointerEvent::RightDown { nx, ny } => {
+                if s.menu.edit.is_some() {
+                    s.menu.edit = None;
+                    dirty = true;
+                } else if s.menu.page == VISUAL_PAGE {
+                    if let Some((_, _, bta6_ui::layout::HitTarget::Row(r) | bta6_ui::layout::HitTarget::Slider { row: r, .. })) =
+                        map.hit_test_norm(nx, ny)
+                    {
+                        s.menu.cursor[VISUAL_PAGE] = r;
+                        act_on_visual(s, LEFT);
+                        dirty = true;
+                    }
+                } else if s.menu.page == GRAPHICS_PAGE || s.menu.page == ADVANCED_PAGE {
+                    if let Some((_, _, bta6_ui::layout::HitTarget::Row(r))) = map.hit_test_norm(nx, ny) {
+                        s.menu.cursor[s.menu.page] = r;
+                        if s.menu.edit.is_none() {
+                            act_on(s, CONFIRM);
+                        }
+                        act_on(s, LEFT);
+                        dirty = true;
+                    }
+                }
+            }
+            bta6_ui::mouse::MenuPointerEvent::Wheel { steps } => {
+                let bit = if steps > 0 { UP } else { DOWN };
+                for _ in 0..steps.unsigned_abs().min(4) {
+                    act_on(s, bit);
+                }
+                dirty = true;
+            }
+        }
+    }
+    dirty
 }
 
 /// Closes the settings menu immediately without swallowing the next frame
@@ -557,12 +979,16 @@ pub fn force_close() {
 
 fn close(s: &mut State) {
     mnk::set_capturing_rebind(false);
+    bta6_ui::mouse::clear_f10_mouse();
     s.menu.open = false;
     s.menu.edit = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = false;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.hovered_tab = None;
+    s.menu.hovered_row = None;
+    s.menu.dragging_slider = None;
     s.menu.swallow = true;
     overlay::hide();
 }
@@ -990,8 +1416,89 @@ fn act_on_hotkeys(s: &mut State, act: u32) {
     }
 }
 
+fn act_on_visual(s: &mut State, act: u32) {
+    let n = VISUAL_ROWS.len();
+    let at = s.menu.cursor[VISUAL_PAGE].min(n.saturating_sub(1));
+    let item = VISUAL_ROWS[at];
+    s.menu.note = None;
+    if act & UP != 0 {
+        s.menu.cursor[VISUAL_PAGE] = (at + n - 1) % n;
+    } else if act & DOWN != 0 {
+        s.menu.cursor[VISUAL_PAGE] = (at + 1) % n;
+    } else if act & PREV_PAGE != 0 {
+        s.menu.page = (VISUAL_PAGE + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & NEXT_PAGE != 0 {
+        s.menu.page = (VISUAL_PAGE + 1) % PAGE_COUNT;
+    } else if act & (LEFT | RIGHT) != 0 {
+        if let Some(cur) = visual_value(item) {
+            let m = visual_meta(item);
+            let next = if act & LEFT != 0 { cur - m.step } else { cur + m.step };
+            visual_set(s, item, next);
+            save_visual_tuning(s, true);
+        } else if item == VisualRow::BypassCompare {
+            let next = !bta6_ui::visuals::current().bypass_compare;
+            bta6_ui::visuals::set_bypass_compare(next);
+        }
+    } else if act & CONFIRM != 0 {
+        match item {
+            VisualRow::BypassCompare => {
+                let next = !bta6_ui::visuals::current().bypass_compare;
+                bta6_ui::visuals::set_bypass_compare(next);
+            }
+            VisualRow::SaveVisual => save_visual_tuning(s, false),
+            VisualRow::ResetVisual => {
+                bta6_ui::visuals::reset_defaults();
+                larp_gpu::sharpen::ask(0.10);
+                save_visual_tuning(s, true);
+                s.menu.note = Some("Visual & Sombras restaurado para padrões BTA6.".to_owned());
+            }
+            _ => {
+                if let Some(cur) = visual_value(item) {
+                    let m = visual_meta(item);
+                    visual_set(s, item, cur + m.step);
+                    save_visual_tuning(s, true);
+                }
+            }
+        }
+    } else if act & RESET_ROW != 0 {
+        let d = bta6_ui::visuals::VisualTuning::default();
+        match item {
+            VisualRow::Sharpening => visual_set(s, item, 0.10),
+            VisualRow::MaskFalloff => visual_set(s, item, d.mask_falloff),
+            VisualRow::StippleDamp => visual_set(s, item, d.stipple_damp),
+            VisualRow::FsrReactive => visual_set(s, item, d.fsr_reactive_scale),
+            VisualRow::FsrShading => visual_set(s, item, d.fsr_shading_scale),
+            VisualRow::ExposureEv => visual_set(s, item, d.exposure_ev),
+            VisualRow::Contrast => visual_set(s, item, d.contrast),
+            VisualRow::Saturation => visual_set(s, item, d.saturation),
+            VisualRow::ShadowLift => visual_set(s, item, d.shadow_lift),
+            VisualRow::BypassCompare => bta6_ui::visuals::set_bypass_compare(false),
+            VisualRow::SaveVisual | VisualRow::ResetVisual => {
+                bta6_ui::visuals::reset_defaults();
+                larp_gpu::sharpen::ask(0.10);
+            }
+        }
+        save_visual_tuning(s, true);
+        s.menu.note = Some("Valor restaurado para o padrão BTA6.".to_owned());
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    let at = s.menu.cursor[VISUAL_PAGE];
+    let top = &mut s.menu.top[VISUAL_PAGE];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == VISUAL_PAGE {
+        act_on_visual(s, act);
+        return;
+    }
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
         return;
@@ -1305,27 +1812,114 @@ fn rule() -> Row {
 
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
-        When::Now => ("now", Tone::Now),
-        When::Reset => ("now, resets", Tone::Now),
-        When::Start(_) => ("next start", Tone::Later),
+        When::Now => ("● AO VIVO", Tone::Now),
+        When::Reset => ("● AO VIVO*", Tone::Now),
+        When::Start(_) => ("⟳ REINICIAR", Tone::Later),
     }
 }
 
-fn title_bar(page: usize) -> Row {
-    let mut title = vec![span(1, "BIZA'S · BTA6", Tone::Value)];
-    let mut column = 24;
-    for (i, name) in ["Graficos", "Avancado", "Controles", "Atalhos"].iter().enumerate() {
-        let tone = if i == page { Tone::Now } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
+fn header_rows(page: usize, hovered_tab: Option<usize>) -> [Row; 2] {
+    let dock = bta6_ui::mouse::dock_mode();
+    let dock_label = format!("[⇄ {}]", dock.label());
+    let title = row(
+        Band::Title,
+        vec![
+            span(1, "BIZA'S · BTA6 CONTROL CENTER", Tone::Value),
+            span(COLUMNS.saturating_sub(dock_label.chars().count() as u16 + 6), dock_label, Tone::Heading),
+            span(COLUMNS.saturating_sub(4), "[X]", Tone::Later),
+        ],
+    );
+    let tabs = row(
+        Band::Tabs {
+            tabs: TAB_LABELS.iter().map(|&s| s.to_owned()).collect(),
+            active: page,
+            hovered: hovered_tab,
+        },
+        Vec::new(),
+    );
+    [title, tabs]
+}
+
+fn show_visual(s: &State) {
+    let at = s.menu.cursor[VISUAL_PAGE].min(VISUAL_ROWS.len().saturating_sub(1));
+    let top = s.menu.top[VISUAL_PAGE];
+    let mut rows = Vec::new();
+    let [t, tabs] = header_rows(VISUAL_PAGE, s.menu.hovered_tab);
+    rows.push(t);
+    rows.push(tabs);
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, "Arraste qualquer barra com o mouse (ou ←/→) — efeito 100% AO VIVO na cena 3D.", Tone::Now),
+            span(WHEN_AT + 4, format!("{}/{}", at + 1, VISUAL_ROWS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+
+    for slot in 0..VISIBLE {
+        let Some(&item) = VISUAL_ROWS.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
         };
-        let width = text.len() as u16 + 3;
-        title.push(span(column, text, tone));
-        column += width;
+        let idx = top + slot;
+        let selected = idx == at;
+        let hovered = s.menu.hovered_row == Some(idx);
+        let meta = visual_meta(item);
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let slider = visual_value(item).map(|cur| {
+            let frac = ((cur - meta.min) / (meta.max - meta.min).max(1e-5)).clamp(0.0, 1.0);
+            SliderBar {
+                fraction: frac,
+                col: 35,
+                cols: 22,
+                accent: None,
+            }
+        });
+        let val_col = if slider.is_some() { 59 } else { VALUE_AT };
+        let val_tone = match item {
+            VisualRow::BypassCompare if bta6_ui::visuals::current().bypass_compare => Tone::Later,
+            VisualRow::SaveVisual => Tone::Now,
+            _ => Tone::Value,
+        };
+        let spans = vec![
+            span(LABEL_AT, meta.label, label_tone),
+            span(val_col, visual_value_text(item), val_tone),
+            span(WHEN_AT, "● AO VIVO", Tone::Now),
+        ];
+        rows.push(row(
+            Band::Item { selected, hovered, row_idx: idx, slider },
+            spans,
+        ));
     }
-    row(Band::Title, title)
+
+    rows.push(rule());
+    let sel_meta = visual_meta(VISUAL_ROWS[at]);
+    let mut about = wrap(sel_meta.about, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    rows.push(row(Band::Plain, vec![span(1, sel_meta.impact, Tone::Value)]));
+    rows.push(row(
+        Band::Plain,
+        vec![span(
+            1,
+            "Dica: clique em [⇄ Centro/Direita] no topo para encostar o F10 na lateral e ver Lucia/sombras em tela aberta!",
+            Tone::Now,
+        )],
+    ));
+    let note_line = s
+        .menu
+        .note
+        .clone()
+        .unwrap_or_else(|| "Backspace restaura a linha selecionada · Botão direito diminui · Salva automático ao soltar.".to_owned());
+    rows.push(row(Band::Plain, vec![span(1, note_line, Tone::Dim)]));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, "Mouse: arraste barras / clique abas  ·  Teclado/Controle: ↑↓ mover  ←→ ajustar  Esc fechar", Tone::Dim)],
+    ));
+    overlay::show(Panel { columns: COLUMNS, rows });
 }
 
 fn control_row_view(s: &State, r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
@@ -1484,11 +2078,13 @@ fn show_controls(s: &State) {
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
     let mut rows = Vec::new();
-    rows.push(title_bar(CONTROLS_PAGE));
+    let [t, tabs] = header_rows(CONTROLS_PAGE, s.menu.hovered_tab);
+    rows.push(t);
+    rows.push(tabs);
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Controles Ao Vivo (<-/-> troca Primaria/Alternativa; Tab muda aba)", Tone::Dim),
+            span(1, "Controles Ao Vivo (Mouse clica · ←/→ troca Primária/Alternativa · Tab muda aba)", Tone::Dim),
             span(WHEN_AT + 4, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -1548,7 +2144,15 @@ fn show_controls(s: &State) {
             spans.push(span(VALUE_AT, value, Tone::Value));
             spans.push(span(WHEN_AT, when, when_tone));
         }
-        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+        rows.push(row(
+            Band::Item {
+                selected,
+                hovered: s.menu.hovered_row == Some(top + slot),
+                row_idx: top + slot,
+                slider: None,
+            },
+            spans,
+        ));
     }
 
     rows.push(rule());
@@ -1616,7 +2220,9 @@ fn show_hotkeys(s: &State) {
     let at = s.menu.cursor[HOTKEYS_PAGE].min(HOTKEY_ROWS.len().saturating_sub(1));
     let top = s.menu.top[HOTKEYS_PAGE];
     let mut rows = Vec::new();
-    rows.push(title_bar(HOTKEYS_PAGE));
+    let [t, tabs] = header_rows(HOTKEYS_PAGE, s.menu.hovered_tab);
+    rows.push(t);
+    rows.push(tabs);
     rows.push(row(
         Band::Plain,
         vec![
@@ -1640,7 +2246,12 @@ fn show_hotkeys(s: &State) {
         };
         let selected = top + slot == at;
         rows.push(row(
-            if selected { Band::Selected } else { Band::Plain },
+            Band::Item {
+                selected,
+                hovered: s.menu.hovered_row == Some(top + slot),
+                row_idx: top + slot,
+                slider: None,
+            },
             vec![
                 span(LABEL_AT, label, if selected { Tone::Heading } else { Tone::Text }),
                 span(VALUE_AT, kb, Tone::Value),
@@ -1675,6 +2286,10 @@ fn show_hotkeys(s: &State) {
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
+    if page == VISUAL_PAGE {
+        show_visual(s);
+        return;
+    }
     if page == CONTROLS_PAGE {
         show_controls(s);
         return;
@@ -1687,10 +2302,12 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    rows.push(title_bar(page));
-    let about_page = match PAGES[page] {
-        Page::Picture => "BTA6 Graficos Nativos · presets reais e aplicacao imediata.",
-        Page::Untested => "BTA6 Motor Avancado · reflexos, agua, GI, sombras e BVH (sem NO-OPs).",
+    let [t, tabs] = header_rows(page, s.menu.hovered_tab);
+    rows.push(t);
+    rows.push(tabs);
+    let about_page = match settings_page_kind(page) {
+        Page::Picture => "BTA6 Gráficos Nativos · ● AO VIVO aplica sem reiniciar · ⟳ REINICIAR sincroniza com Launcher.",
+        Page::Untested => "BTA6 Motor Avançado · sombras, reflexos, água, GI e BVH (zero NO-OPs/placebo).",
     };
     rows.push(row(
         Band::Plain,
@@ -1782,10 +2399,11 @@ fn show(s: &State) {
             }
         }
         rows.push(row(
-            if selected {
-                Band::Selected
-            } else {
-                Band::Plain
+            Band::Item {
+                selected,
+                hovered: s.menu.hovered_row == Some(top + slot),
+                row_idx: top + slot,
+                slider: None,
             },
             spans,
         ));

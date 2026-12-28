@@ -13,6 +13,7 @@ publish = false
 # Sovereign BTA6 crates
 bta6-calibration = { path = "crates/bta6-calibration" }
 bta6-hydration = { path = "crates/bta6-hydration" }
+bta6-ui = { path = "crates/bta6-ui" }
 
 # Internal crates
 larp-core = { path = "crates/larp-core" }
