@@ -1,94 +1,147 @@
 # BTA6 — High-Efficiency D3D12 / HLE Compatibility Runtime & Biza's Launcher
 
 <p align="center">
-  <img src="docs/bta6-cover.jpg" alt="BTA6 — Bizarelli Tunga Automóveis 6" width="420" />
+  <img src="docs/bta6-cover.jpg" alt="BTA6 — Independent D3D12 Runtime & Biza's Launcher" width="420" />
 </p>
 
 <p align="center">
   <a href="https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6/releases/latest">
-    <img src="https://img.shields.io/badge/BAIXE%20AQUI%20O%20BIZA'S%20LAUNCHER-Clique%20para%20Download%20(Windows%20x64)-22c55e?style=for-the-badge&logo=windows" alt="Baixe Aqui o Biza's Launcher" />
+    <img src="https://img.shields.io/badge/DOWNLOAD%20BIZA'S%20LAUNCHER-v2.6.0%20(Windows%20x64)-22c55e?style=for-the-badge&logo=windows" alt="Download Biza's Launcher v2.6.0" />
   </a>
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="GPL v3" /></a>
-  <a href="#como-instalar-e-jogar-passo-a-passo-sem-comandos"><img src="https://img.shields.io/badge/Instalacao-100%25%20Visual%20(Sem%20CMD)-eab308.svg" alt="Sem CMD" /></a>
-  <a href="#comparativo-técnico-e-gráfico-atualizado"><img src="https://img.shields.io/badge/Graphics-D3D12%20SM%206.6%20%2B%20DXR-E63946.svg" alt="D3D12 DXR" /></a>
-  <a href="#comparativo-técnico-e-gráfico-atualizado"><img src="https://img.shields.io/badge/Focus-Universal%206--24%20GB%20VRAM%20%2F%20Native%20FPS-2A9D8F.svg" alt="Universal VRAM" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="GPL-3.0-or-later" /></a>
+  <a href="#quick-start-no-command-line-needed"><img src="https://img.shields.io/badge/Setup-100%25%20Visual%20Launcher-eab308.svg" alt="Visual Setup" /></a>
+  <a href="#verified-v260-benchmarks--fps-targets"><img src="https://img.shields.io/badge/Graphics-D3D12%20SM%206.6%20%2B%20DXR-E63946.svg" alt="D3D12 DXR" /></a>
+  <a href="#hardware--display-compatibility-matrix"><img src="https://img.shields.io/badge/VRAM-6--24%20GB%20Universal-2A9D8F.svg" alt="6-24 GB Universal" /></a>
 </p>
 
-Camada de compatibilidade e tradução **Direct3D 12 / HLE** em Rust (open-source, `GPL-3.0-or-later`) acompanhada pelo **Biza's Launcher** — construída para entregar **FPS nativo real (sem depender de Frame Generation)**, **águas, vidros, cabelos e rostos limpos**, **evicção automática de VRAM para sessões longas de várias horas**, **quarentena 1-clique de versões antigas**, **auto-calibração por GPU/VRAM** e **atualização transparente em 1 clique**.
+**BTA6** is an independent, open-source (`GPL-3.0-or-later`) **Direct3D 12 / HLE compatibility runtime**, shader translator, and portable desktop frontend (**Biza's Launcher**) written in Rust and Tauri for Windows x64.
+
+It focuses on **high native frame rates**, **locked post-Frame Generation display pacing (`60 / 120 / 144 Hz`)**, **stable long-session VRAM management on 6–24 GB GPUs**, **hardware-aware upscaling (`FSR 3.1 / 4.1`, `DLSS`, `XeSS 2.0`)**, and **native PC ergonomics** — all configurable visually with zero command-line setup.
 
 > [!IMPORTANT]
-> **Aviso Legal & Escopo Clean-Room:** Este repositório contém **exclusivamente o código-fonte do runtime D3D12/HLE, o Biza's Launcher e documentação técnica**. **Nenhum executável de terceiros, arquivo proprietário, chave, mídia ou ativo protegido por direitos autorais é incluído, hospedado ou distribuído aqui.** Você deve fornecer sua própria pasta local de arquivos compatíveis legalmente obtidos. Projeto independente, sem afiliação a fabricantes ou publicadoras (ver [`NOTICE.md`](NOTICE.md)).
+> **Independent Open-Source & Clean-Room Notice:** This repository contains **only** the open-source D3D12/HLE runtime, shader translation layer, Biza's Launcher source code, and technical documentation. **No proprietary executables, media, assets, encryption keys, or copyrighted third-party files are included, hosted, or redistributed.** Users must supply their own legally owned local files. This is an independent engineering project with no affiliation with any hardware vendor, console manufacturer, or software publisher (see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md)).
 
 ---
 
-## Como Instalar e Jogar (Passo a Passo — Sem Comandos!)
-
-Você **não precisa abrir CMD nem PowerShell**. Basta seguir estes 5 passos na ordem:
+## Quick Start (No Command Line Needed)
 
 > [!WARNING]
-> **NÃO baixe clicando em `Code -> Download ZIP`!** O ZIP de código-fonte do GitHub **não contém** o `BizasLauncher.exe` nem o `bta6.exe` prontos. Baixe sempre o pacote **`bta6-win64.zip`** pelo botão verde abaixo (aba **Releases**).
+> **Do NOT use `Code -> Download ZIP`!** GitHub's source archive does **not** include prebuilt executables. Always download **`bta6-win64.zip`** from the **Releases** page using the green button above.
 
-### Passo 1 — Baixe o Pacote Pronto (`bta6-win64.zip`)
-- 👉 **[CLIQUE AQUI PARA BAIXAR O BIZA'S LAUNCHER (`bta6-win64.zip`)](https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6/releases/latest)**
-- **Baixe apenas o arquivo `bta6-win64.zip`** (o arquivo `SHA256SUMS.txt` listado na release é usado automaticamente em segundo plano pelo atualizador do Launcher para conferir integridade — você não precisa baixá-lo manualmente).
-- Mantenha o driver da sua placa de vídeo atualizado: **[Driver AMD](https://www.amd.com/pt/support)** · **[Driver NVIDIA](https://www.nvidia.com/pt-br/drivers/)** · **[Driver Intel Arc](https://www.intel.com.br/content/www/br/pt/download-center/home.html)**.
-
-### Passo 2 — Extraia em uma pasta limpa e abra o Launcher
-1. Clique com o botão direito em **`bta6-win64.zip`** → **Extrair tudo...** em uma pasta **separada e limpa** (exemplo: `D:\BTA6\`).
-   - *Importante:* **NÃO** jogue os arquivos do BTA6 dentro da pasta grande dos seus arquivos locais (~200 GB). O **Biza's Launcher** roda 100% portátil em pasta separada e nunca altera seus arquivos originais.
-2. Abra a pasta extraída (`D:\BTA6\`) e dê **dois cliques em `BizasLauncher.exe`**.
-
-### Passo 3 — Indique a pasta dos arquivos e limpe versões antigas (1 clique)
-1. Na tela inicial do **Biza's Launcher**, clique em **"Escolher pasta" / "Choose Folder"** e selecione a **pasta raiz** onde ficam os seus arquivos locais (o Launcher encontra automaticamente a subpasta correta — mesmo se você clicar na pasta externa).
-2. Se você já usou outro runtime antes, abra a aba **System** na barra lateral: se houver binários antigos, DLLs proxy ou variáveis de ambiente conflitantes, clique em **"Isolar e abrir pasta"** — o Launcher move apenas os conflitos para uma pasta de quarentena segura (`_bta6_quarantine_backup\`) e abre a pasta para você revisar ou apagar quando quiser, sem tocar nos arquivos base nem nos seus saves.
-3. Para trazer saves anteriores com backup automático, use a aba **Saves**.
-
-### Passo 4 — Auto-Calibre, Baixe os Runtimes Oficiais e Prepare os Shaders (1ª vez apenas)
-1. Na aba **Runtimes**, o Launcher detecta automaticamente sua placa (**AMD**, **NVIDIA** ou **Intel**) e destaca **somente os runtimes necessários para a sua GPU** — clique em **"Instalar Essenciais"** (verificação SHA-256 automática).
-2. Volte para **Jogar** e clique no botão **"Auto-Calibrar PC"** no cabeçalho de *Quick settings*: ele aplica automaticamente o perfil mais seguro e rápido para a sua GPU e quantidade de VRAM (bloqueando opções incompatíveis como DLSS em placas AMD/Intel).
-3. Clique em **"Preparar shaders"** no rodapé e aguarde alguns minutos na 1ª execução. Depois disso, o cache fica salvo em um único diretório e o jogo abre em segundos (`~40 ms` de preload com cache quente).
-
-### Passo 5 — Jogue e Atualize em 1 Clique!
-- Clique no botão **▶ Jogar** no canto inferior direito (funciona inclusive **offline**, sem internet).
-- **Atalhos e Qualidade de Vida dentro do jogo (todos editáveis com Tecla Primária + Alternativa no `F10` ou no Launcher):**
-  - **`F10`** → menu gráfico + **Controles estilo Dota 2** (presets em 1 clique, teclas Primária/Alternativa, inclusive Analógico Direito `I/J/K/L`, e atualização dos botões na tela ao vivo sem reiniciar).
-  - **`F9`** → telemetria limpa de FPS, VRAM e RAM em tempo real.
-  - **`F4`** → **BTA6 Lab** (clima, hora do dia, câmera/testes — acompanha automaticamente o idioma do jogo em 10 idiomas, incluindo `pt-BR`).
-  - **Veículos & `BTA6 QoL Pack` (configurável ao vivo na aba `Mods` do Launcher):** **`E` / `Ctrl`** buzina, **`H`** faróis, **`T`** teto solar/conversível, **`Z`** menu do veículo, **`X`** abaixar no carro, **`G`** travar/destravar portas, **`N`** vidros elétricos, **`K`** cruise control, **`B`** piloto automático manual (ou automático ao pegar o celular com GPS marcado), **`F`** toque curto mantém motor ligado ao sair / segurar desliga, **`,` `.` `/`** setas e pisca-alerta.
-  - **`Alt + Enter`** → alterna tela cheia / janela.
-- **Para atualizar no futuro:** clique em **"Check updates"** no canto inferior esquerdo do **Biza's Launcher** — ele compara `SHA-256` separadamente para o **Launcher** e para a **Engine (`bta6.exe`)**, permitindo atualizar cada um sem perder saves nem cache.
+1. **Download [`bta6-win64.zip`](https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6/releases/latest)**
+   - You only need **`bta6-win64.zip`** (`~46 MiB`). The accompanying `SHA256SUMS.txt` is automatically read in the background by the Launcher's updater to verify `bta6-win64.zip`, `BizasLauncher.exe`, and `bta6.exe` independently.
+   - Keep your GPU drivers current: **[AMD Drivers](https://www.amd.com/en/support)** · **[NVIDIA Drivers](https://www.nvidia.com/drivers/)** · **[Intel Arc Drivers](https://www.intel.com/content/www/us/en/download-center/home.html)**.
+2. **Extract to a Clean Standalone Folder**
+   - Extract `bta6-win64.zip` into its own folder (e.g. `D:\BTA6\`). Do **not** extract inside your large user-supplied content folder — Biza's Launcher runs 100% portably and never modifies original files.
+   - Double-click **`BizasLauncher.exe`**.
+3. **Select Your Local Folder & Isolate Old Conflicts (1 Click)**
+   - Click **Choose Folder** and point to the root folder of your compatible local files (auto-detected recursively).
+   - If you previously tested other runtimes, open the **System** tab and click **Isolate & Open Folder** to move legacy conflicting DLLs or environment variables into a reversible backup folder (`_bta6_quarantine_backup\`).
+4. **Install GPU Runtimes, Auto-Calibrate & Prepare Shaders (First Run Only)**
+   - Open **Runtimes** and click **Install Essentials** (auto-detects AMD / NVIDIA / Intel and verifies official runtime DLLs by SHA-256).
+   - Return to **Play** and click **Auto-Calibrate PC** — automatically sets the optimal memory profile, upscaler, resolution scale, VRAM caps, and 6-core CPU guardrails for your hardware.
+   - Click **Prepare Shaders** once. Subsequent launches warm-start in seconds (`~40 ms` cached preload).
+5. **Play & Stay Updated (Offline-First)**
+   - Click **Play** (works fully **offline**).
+   - Use **Check Updates** inside the Launcher to verify and update **Biza's Launcher** and **`bta6.exe`** independently via SHA-256 without touching saves or shader caches.
 
 ---
 
-### Configuração Gráfica Recomendada (Botão `Auto-Calibrar PC` ou Menu `F10`)
+## Hardware & Display Compatibility Matrix
 
-| Opção | Recomendado (8 GB+ / Nativo) | Por quê |
+| Hardware / Tier | Auto-Selected Stack (`v2.6.0`) | Specific Optimizations Enabled Automatically |
+| :--- | :--- | :--- |
+| **OS & Graphics API** | **Windows 10 (21H2+) / Windows 11 x64** · **Direct3D 12** (`FL 12_1+`, `SM 6.6`, `DXR 1.1`) | Portable standalone directory, offline-first execution, zero registry edits, reversible `_bta6_quarantine_backup\` conflict isolation |
+| **AMD Radeon RX 6000 / 7000 (RDNA2 / RDNA3, 6–16+ GB)** | **Auto Native `FSR 3.1.6`** + **XeSS-FG 2×** (DP4a) + Anti-Lag 2 | Automatically selects native `FSR 3.1.6` over slow emulated `FSR 4.1.2` on non-RDNA4 (`+6` to `+9` native FPS, `-174 MB` VRAM), 4-shader AMD Windows TDR fix (`0x887A0006`), re-armable 0 B RT convergence veil, `copyheaps` 256 KiB packing (`-200 MB` VRAM), `2 MiB` RT slabs on `< 10 GB` cards |
+| **AMD Radeon RX 9000 (RDNA4, 16 GB+)** | **Hardware `FSR 4.1.2`** + **XeSS-FG / FSR-FG 2×** | Hardware FP8/WMMA FSR 4.1.2 kept automatically (`LARP_FSR_VERSION` overridable), full native reactive & transparency masks |
+| **NVIDIA GeForce RTX 20 / 30 / 40 / 50** | **DLSS** Super Resolution + **DLSS-G** (2×/3×/4× on RTX 40/50 via Streamline) + Reflex | Native Reflex latency pacing, Streamline VSync capability detection, optional XeSS-FG 2× fallback on RTX 20/30 |
+| **Intel Arc (Alchemist / Battlemage)** | **Native XMX `XeSS 2.0`** + **XeSS-FG** (2×/3×/4×) + XeLL | Native title `R8_UNORM` reactive mask forwarded at `0 ms` / `0 B` (`LARP_XESS_NATIVE_REACTIVE`), HDR-safe AMD RCAS/CAS sharpening |
+| **6–8 GB VRAM GPUs (`1080p`)** | Compact 8 GB profile · `Medium` preset · `streamBudget=1350` · `keptMipsMb=64` | 4-state WDDM VRAM hysteresis, D3D12 Tight Alignment (`4 KiB`, saves `757–1,182 MB`), `3×` static BLAS compaction, placed-texture unmap eviction, 5-channel Adaptive FPS Hydration |
+| **10–12 GB VRAM GPUs (`1080p / 1440p`)** | Expanded 12+ GB profile · `High` preset · `keptMipsMb=512` | Full `1440p` Quality scaling with zero small-object culling and expanded `SLOD2–4` (`12/24/48`) |
+| **16–24+ GB VRAM GPUs (`1440p / 4K`)** | Expanded 16+ GB profile · `High / Ultra` · `keptMipsMb=1024` | 4K-safe memory/shadow/volumetric caps, `Ultra` `SLOD2–4` (`16/32/64`), optional Native AA / DLAA |
+| **6-Core / `<= 8`-Thread CPUs** | `frame_pacing=off` guardrail · `8` subrender workers | Cuts CPU frame-wait hitches by **`-54%`** while preserving high `1% Low` stability |
+| **Displays (`60 / 120 / 144 Hz`, `16:9` & `21:9`)** | Locked post-FG display cap (`60 / 120 / 144 FPS`) | `frame_rate = 60` locks **displayed** FPS to `60.0` even with 2× FG (`30 native × 2`, menus stay `60 FPS`, zero 40 FPS VBlank quantization); true `21:9/32:9` auto-detected without downscaling `16:9` displays |
+
+---
+
+## Verified `v2.6.0` Benchmarks & FPS Targets
+
+### Test Bench (Entry 8 GB VRAM Hardware Floor)
+- **CPU:** AMD Ryzen 7 5700X (8c/16t) · **GPU:** AMD Radeon RX 6600 **8 GB** (RDNA2, SAM/ReBAR ON)
+- **RAM:** 32 GB DDR4-3600 · **OS:** Windows 11 Pro x64 · **Ray Tracing (DXR):** **ON** in all runs
+
+### 1. Live 3D `1920×1080` Performance (`v2.6.0`, DXR ON, `XeSS-FG 2×`, Zero Errors)
+
+| Profile (`1920×1080` Output, RX 6600 8 GB) | Internal Render | Native FPS | Displayed FPS (FG 2×) | Worst Frame (`max ms`) | Hitches `> 50 ms` | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Prior Emulated `FSR 4.1.2` UQ (Non-RDNA4)** | `1472×832` | `29.9–30.1` | `60.1–60.3` | `49.9 ms` | `0` | Replaced automatically by native `FSR 3.1.6` |
+| **`v2.6.0` `XeSS 2.0` Quality + Native Reactive Mask** | `1280×720` | `36.8–37.2` | `73.4–74.3` | `40.5–45.3 ms` | **`0`** | Native `R8_UNORM` mask (`0 ms` / `0 B` extra) |
+| **`v2.6.0` Auto `FSR 3.1.6` Quality (Uncapped Post-FG)** | `1280×720` | **`38.8–39.7`** | **`77.9–78.9`** | **`26.3–37.8 ms`** | **`0`** | Peak smoothness (`-8 MB` VRAM via built-in RCAS) |
+| **`v2.6.0` Auto `FSR 3.1.6` Ultra Quality (`+33%` pixels)** | **`1472×832`** | **`34.9–35.8`** *(peak `46.7` / `31.9` at `6,800` draws)* | **`69.7–71.2`** *(peak `83.9` / `65.0` at `6,800` draws)* | **`31.2–45.9 ms`** | **`0`** | Crisp sub-pixel geometry, hair, foliage & horizon + native reactive/transparency masks |
+| **`v2.6.0` Default — Locked 60 Hz Display Cap (`LARP_FG_DISPLAY_CAP=1`)** | **`1472×832`** | **`30.0–30.4`** | **Locked `59.0–60.0`** *(menus `60.0`)* | `43.8–50.2 ms` | **`0–1`** | **`-107 MB` VRAM** (`Streamed -154 MB`), `0.1 ms` GPU headroom in open areas, zero thermal waste |
+
+### 2. Multi-Biome Native FPS Evolution (`FG=off`, `1366×768` 1:1, DXR ON, RX 6600 8 GB)
+
+| Multi-Biome Stress Metric (`FG=off`, DXR ON) | Initial Baseline | `v2.4.0` | **`v2.5.0 – v2.6.0` (PGO 6-Biome + Zero-Alloc)** | Verified Gain |
+| :--- | :---: | :---: | :---: | :---: |
+| **Urban Day / Night Storm / Open Bay Water** | `35.60 FPS` | `40.11` / `45.73` / `39.55` | **`45.93`** / **`57.23`** / **`51.75 FPS`** | **`+10.3` to `+16.1` native FPS** |
+| **Heavy Rain (Urban Stress)** | `~28.0 FPS` | `36.67` *(1% `28.26`)* | **`43.58 FPS`** *(1% **`35.43–36.33`**)* | **`+6.91` avg / `+8.07` 1% Low** |
+| **Dense Foliage / Wetlands** | `26.10 FPS` | `29.41` *(1% `26.25`)* | **`36.30 FPS`** *(1% **`32.34`**, `-207 MB` VRAM)* | **`+6.89` avg / `+6.09` 1% Low** |
+| **CPU Submission Prep (`avg` / `max`)** | `> 10 ms` | `6.17` / `13.5 ms` | **`5.47–5.81 ms`** / **`9.8 ms`** (`-27.4%`) | Zero-alloc `thread_local!` batch + `4 KiB` write-in-place |
+| **6-Core CPU Pacing Stability (`<= 8` threads)** | `154` hitches | `154` hitches | **`71` hitches (`-54%`)** | Automatic 6-core guardrail in `Auto-Calibrate PC` |
+
+---
+
+## Core Features & Engineering Highlights (`v2.6.0`)
+
+- **Smart Upscaling & Clean Visuals:** Auto-selects native `FSR 3.1.6` on RDNA2/RDNA3/NVIDIA/Intel (keeping hardware `FSR 4.1.2` on RDNA4), forwards native title reactive & transparency masks to both FSR and Intel XeSS (`0 ms` / `0 B` extra), wires HDR-safe AMD RCAS/CAS (`0.1`) into XeSS/DLSS, fixes monotonic `SLOD2–4` distances (`8/16/32`), disables blurry stock VRS (`vrs_enabled=off`), and uses exact F16 precision for character facial rigs.
+- **Zero-Rainbow Re-Armable RT Convergence Veil (`planes.rs`):** Holds a `0 B` convergence veil across both initial 3D boot (`WORLD_DRAW_THRESHOLD = 250`) and subsequent save reloads (`RT_CONVERGE_FRAMES = 36`), eliminating colored RTGI denoiser blotches on world reveal.
+- **Locked Post-FG Display Pacing (`frame.rs`, `xefg.rs`):** High-resolution Windows Waitable Timers (`±0.1 ms`) combined with live FG-multiplier awareness keep `60 / 120 / 144 FPS` caps accurate on screen without dropping menus below `60 FPS` or triggering 40 FPS VBlank quantization.
+- **AMD Windows TDR & DirectStorage Hardening (`code.rs`, `mips.rs`, `dstorage.rs`):** Neutralizes the 4 LOD-crossfade dither pixel shaders behind `0x887A0006` resets on AMD Windows without discarding geometry, adds `no_room` compaction cooldown, and falls back seamlessly from `libdeflate` to `zlib-rs` on non-standard trailing-padding streams.
+- **Long-Session VRAM & RAM Stability (`cardmem.rs`, `emptypages.rs`, `population.rs`):** 4-state WDDM VRAM hysteresis, D3D12 Tight Alignment Tier 1 (`4 KiB`), `3×` static BLAS compaction, placed-texture unmap eviction, empty-page RAM trimming, and a 3-tier 5-channel Adaptive FPS Hydration controller that trims parked vehicles first under heavy city load while keeping live road traffic intact.
+- **Native PC Controls, Live Prompts & `BTA6_QoL`:** Full Primary + Alternate key remapping (including `I/J/K/L` right-stick look) with live on-screen keycap updates, conflict-free `WASD` menu/phone gating, left-hand vehicle bindings (`E`/`H`/`T`/`Z`/`X`/`G`/`N`/`K`/`B`/`F`/`, . /`), bundled `BTA6_QoL` hot-reload config inside the Launcher's `Mods` tab, bidirectional `F10 ↔ Launcher` batch sync, **Safe Start** recovery banner, `10 MiB` automatic `launcher.log` rotation, and privacy-clean builds compiled with `--remap-path-prefix`.
+
+---
+
+## Key Reversible Environment Switches
+
+All runtime optimizations are reversible without recompiling:
+
+| Variable | Default | Purpose |
 | :--- | :---: | :--- |
-| **Perfil de Console** | `Series S` (`≤ 10 GB` VRAM) · `Series X` (`≥ 12 GB`) | Evita estouro de VRAM em placas de 8 GB |
-| **Upscaler** | `FSR` (AMD) · `DLSS` (NVIDIA) · `XeSS` (Intel) | Reconstrução nativa da sua GPU (opções incompatíveis bloqueadas) |
-| **Modo do Upscaler** | `Ultra Quality` (`0.77`, AMD) · `Quality` (RTX/Arc) | Máxima nitidez sem pesar como 4K nativo |
-| **Nitidez (`Sharpening`)** | `0.1` | Nitidez limpa em rostos e cabelos sem shimmer artificial |
-| **Frame Generation** | `Off` *(opcional `2x` se desejar)* | Prioriza fluidez real nativa sem latência ou artefatos |
-| **Limite de FPS** | `60` | Precisão de `±0,1 ms` via Windows High-Res Waitable Timer |
-| **Texturas / Sombras / RT** | `Default` + `SSRO = 4` | Melhor equilíbrio nativo com água, cabelos e rostos limpos |
+| `LARP_FSR_VERSION` | `auto` *(3.1 on non-RDNA4, 4.1 on RDNA4)* | Force a specific FidelityFX upscaler provider (`3.1`, `4.1`, `2.3`, or `auto`). |
+| `LARP_FG_DISPLAY_CAP` | `1` *(ON)* | Scales native frame pacing by active FG multiplier so `frame_rate` caps **displayed** FPS (`0` = pre-FG cap). |
+| `LARP_XESS_NATIVE_REACTIVE` | `1` *(ON)* | Forwards the title's native `R8_UNORM` reactive mask (`0xD8`) to XeSS at `0 ms` / `0 B` (`0` disables). |
+| `LARP_XESS_AUTO_RESPONSIVE` | `0` *(opt-in)* | Synthetic responsive mask for XeSS (OFF by default to preserve XeSS 2.0 ML temporal denoising). |
+| `LARP_LOADING_SETTLE_RT` | `1` *(ON)* | Holds the re-armable 0 B RT convergence veil through AMD `RT_HOLD` + `36` denoiser frames (`0` disables). |
+| `LARP_ADAPTIVE_FPS` | `1` *(ON)* | 3-tier Adaptive FPS Hydration controller (`0` disables). |
+| `LARP_PROMOTE_BINDINGS` | `1` *(ON)* | Promotes static CBVs/SRVs/tables directly into D3D12 Root Signatures (`VSH2`, `0` disables). |
+| `LARP_NATIVE_F16` | `auto` *(`2` on SM 6.2+)* | Native 16-bit `half` ALU ops in compatible shaders (`0` off, `1` conservative, `2` full). |
+| `LARP_POOL_TIGHT` | `auto` *(Tier 1+)* | `4 KiB` D3D12 Tight Alignment for placed textures (`0` disables). |
+| `LARP_PACK_COPIES` | `auto` *(AMD `< 17 GB`)* | Packs small `<= 192 KiB` buffers into `256 KiB` heaps (`0` disables). |
+| `LARP_PLACED_UNMAP_EVICT` | `1` *(ON)* | Fence-safe eviction of placed textures on pager unmap (`0` disables). |
+| `LARP_FRAME_WAITABLE_TIMER` | `1` *(ON)* | Per-thread high-resolution Windows Waitable Timer (`±0.1 ms` pacing, `0` disables). |
+| `LARP_CARD_TIMES` | `0` *(opt-in)* | Built-in hardware D3D12 command/queue profiler for diagnostics (`1` enables). |
+
+---
 
 <details>
-<summary><strong>Modo Avançado (Desenvolvedores): Compilar pelo código-fonte manualmente</strong></summary>
+<summary><strong>Building From Source (Developers)</strong></summary>
 
-Requer [Git](https://git-scm.com/download/win), [Rust](https://rustup.rs/) `1.88+`, [Visual Studio Build Tools C++](https://visualstudio.microsoft.com/visual-cpp-build-tools/) e Node.js `22+`:
+Requires [Git](https://git-scm.com/download/win), [Rust](https://rustup.rs/) `1.88+`, [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/), and Node.js `22+`:
 
 ```powershell
 git clone https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6.git
 cd Bizarelli-tunga-automoveis-BTA6
 
-# 1. Compilar o runtime BTA6 otimizado para a sua CPU
-$env:RUSTFLAGS = "-C target-cpu=native"
+# 1. Build the BTA6 D3D12/HLE runtime
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
 cargo build --release -p larp
 
-# 2. Compilar o Biza's Launcher
+# 2. Build Biza's Launcher
 cd launcher
 npm install
 npm run build
@@ -96,103 +149,29 @@ cd src-tauri
 cargo build --release
 ```
 
-Ou utilize o script portátil [`PLAY_BTA6.ps1`](PLAY_BTA6.ps1):
+Or launch via the portable helper script [`PLAY_BTA6.ps1`](PLAY_BTA6.ps1):
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\PLAY_BTA6.ps1 -Target "D:\Caminho\Para\Sua\PastaRaiz"
+powershell -ExecutionPolicy Bypass -File .\PLAY_BTA6.ps1 -Target "D:\Path\To\Your\LocalFiles"
 ```
 </details>
 
 ---
 
-## Apoie o Projeto
+## Support the Project
 
-O **BTA6** e o **Biza's Launcher** são mantidos de forma independente, gratuita e open-source. Se o projeto melhorou a fluidez e a qualidade gráfica no seu PC e você quiser apoiar novas otimizações (de forma totalmente voluntária):
+**BTA6** and **Biza's Launcher** are free, independent, and open-source. If this project improved performance or stability on your PC and you want to voluntarily support ongoing engineering:
 
 - **LivePix:** https://livepix.gg/bizarelli
-- **Chave Pix (aleatória):** `58b8280d-4fef-415c-a23b-ecebdd71267a`
+- **Pix Key (BR):** `58b8280d-4fef-415c-a23b-ecebdd71267a`
 
 <p>
-  <img src="docs/pix-qr.png" alt="QR Code Pix BTA6" width="200" />
+  <img src="docs/pix-qr.png" alt="Voluntary Pix Support QR Code" width="180" />
 </p>
 
 ---
 
-## Comparativo Técnico e Gráfico Atualizado
+## License & Open-Source Ecosystem
 
-### Bancada de Medição (Hardware Piso — 8 GB VRAM)
-- **CPU:** AMD Ryzen 7 5700X (8c/16t Zen 3)
-- **GPU:** AMD Radeon RX 6600 **8 GB** (RDNA 2, SAM/ReBAR ON)
-- **RAM:** 32 GB DDR4-3600 · **OS:** Windows 11 Pro x64
-- **Carga de teste:** Perfil `series-s` · `1366×768` (1:1 nativo) · **DXR / Ray Tracing ON (`SSRO=4`)** · **FSR 3.1 `ultra quality`, `sharpening=0.1`** · **`FG=off` (100% FPS nativo)** · cache quente em estresse dinâmico 3D contínuo (`182 s`, incluindo movimentação, combate, pausa/despausa dentro da água e navegação em baía aberta).
+Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [`LICENSE`](LICENSE), [`NOTICE.md`](NOTICE.md), and [`CHANGELOG.md`](CHANGELOG.md) for full licensing and attribution notices.
 
-### 1. Evolução de Desempenho Nativo (`FG=off`) & Estabilidade
-
-| Métrica (Estresse Multi-Bioma & Cidade, DXR ON, `FG=off`) | Baseline Inicial (`ad46860`) | Release `v2.4.0` (Wave 8) | **BTA6 `v2.5.0` (Waves 9–14 + PGO + QoL Pack)** | Ganho Verificado |
-| :--- | :---: | :---: | :---: | :---: |
-| **FPS Médio Nativo (`FG=off`, dia / noite tempestade / baía)** | `35.60 FPS` | `40.11` *(dia)* · `45.73` *(noite)* · `39.55` *(baía)* | **`45.93 FPS`** *(dia)* · **`57.23 FPS`** *(noite)* · **`51.75 FPS`** *(baía)* | **`+10,3` a `+16,1 FPS` nativos vs baseline (`+5,8` a `+12,2` vs v2.4)** |
-| **FPS Médio & 1% Low em Chuva Densa (Cenário Urbano)** | `~28 FPS` | `36.67 FPS` *(1% `28.26`)* | **`43.58 FPS`** *(1% **`35.43–36.33 FPS`**)* | **`+6,91 FPS` médios e `+8,07 FPS` no 1% Low com chuva nativa nítida** |
-| **Folhagem Densa / Pântano (Estresse de Vegetação)** | `26.10 FPS` | `29.41 FPS` *(1% `26.25`)* | **`36.30 FPS`** *(1% **`32.34 FPS`**, VRAM `-207 MB`)* | **`+6,89 FPS` médios e `+6,09 FPS` no 1% Low** |
-| **Latência de Preparo CPU (`prep_ms_avg` / `prep_ms_max`)** | `>10 ms` | `6.17 ms` / `13.5 ms` | **`5.47–5.81 ms`** / **`9.8 ms`** (`-27,4%` pico) | **Submit zero-alloc (`SUBMIT_BATCH` + `FastMap` + `4 KiB` write-in-place)** |
-| **VRAM em Uso (`PeakVRAM` na RX 6600 8 GB)** | `6.265+ MB` *(estouro)* | `5.641 – 6.546 MB` | **`5.652 – 6.205 MB`** (`99,97% Hardware: Independent Flip`) | **Folga permanente em 8 GB VRAM + zero travamento em sessões longas** |
-| **Estabilidade em CPUs 6-Core / `<= 8` Threads** | `154` hitches | `154` hitches *(pacer ON)* | **`71` hitches (`-54%`)**, recorde `1% Low` / `0,1% Low` | **Guardrail automático no `Auto-Calibrar PC` (`frame_pacing=off` em `<= 8` threads)** |
-| **Fidelidade Visual (`NVIDIA FLIP`, `Errors`, `DevRemoved`)** | Rastro na água, flash/mancha | `FLIP = 0.0162`, `Errors=0` | **Máscaras FSR nativas do motor (`reactive` + `transparency`), `Errors=0`, `DevRemoved=0`** | **Chuva, água, cabelos, rostos e prompts PC ao vivo 100% fiéis** |
-
-### 2. Arquitetura das Otimizações Implementadas
-
-| Subsistema | O que foi implementado | Benefício Direto |
-| :--- | :--- | :--- |
-| **Máscaras Nativas FidelityFX, `4 KiB` Write-in-Place, Submit Zero-Alloc & PGO 6-Biomas (Waves 9–12)** | Ativa as máscaras nativas `reactive` + `transparency_and_composition` do executável (com compensação de `pre_exposure` exclusiva do FSR e `-0,08 ms` GPU), reduz `heapfeed/direct.rs` para `4 KiB` (`70–98,2%` write-in-place), converte `SUBMIT_BATCH` (`host.rs`) e `COMPUTE_SCRATCH` (`barriers.rs`) para buffers `thread_local!` zero-alloc com `FastMap` (`SplitMix64`) + cache MRU, e aplica perfil **PGO 6-Biomas + Fat LTO + `x86-64-v3`**. | Recorde absoluto de FPS nativo em **todos os biomas** (`45.93` dia, `57.23` noite/tempestade, `51.75` baía, `43.58` chuva densa, `36.30` folhagem), `prep_ms_max -27,4%` (`9.8 ms`) e `99,97% Hardware: Independent Flip`. |
-| **Controles PC Estilo Dota 2, Prompts Dinâmicos ao Vivo & `BTA6 QoL Pack` (Waves 13–14.2)** | Slots **Primária + Alternativa** em todas as ações (inclusive Analógico Direito **`I/J/K/L`**) com redesenho ao vivo dos ícones de tecla na tela (`Shift / ↵`, `J / Q`) sem reiniciar, presets 1-clique no `F10`, Toast HUD discreto, correção da buzina (`E`/`Ctrl` em carros), ações de veículo na mão esquerda (`H`/`T`/`Z`/`X`), `WASD` como setinhas restrito ao Pause/Menus/`F10`/Celular via bridge nativo, e mod nativo **`BTA6_QoL.asi`** (Piloto Automático no celular com GPS, Cruise Control, Portas `G`, Vidros `N`, Motor Ligado `F` Tap/Hold, Setas) com hot-reload na aba `Mods` do Launcher. | Conforto nativo de PC para dirigir, navegar menus/celular e jogar minigames sem conflitos de tecla e com configuração instantânea ao vivo. |
-| :--- | :--- | :--- |
-| **Promoção de Bindings na Root Signature (`LARP_PROMOTE_BINDINGS=1`) + Top-4 Compute `cs_6_6` + `ViewShadow` + `FlatBundleCache` + `Pool::Bind` Cap (Wave 8A–8E)** | Promove CBVs, SRVs, tabelas de descritores e bundles direto na Root Signature D3D12 (`VSH2`), adiciona espelho CPU-only `ViewShadow` (spec D3D12 para `CopyDescriptors`), adaptação `2D → 2DArray` (`array_view`), `FlatBundleCache` zero-alloc em stack, `StagedMemo` 2-way, `CachedCbv` com revalidação cross-epoch, `PLACED_SHARDS` 64-way, Top-4 compute shaders (`2dc364df`, `34fb51b8`, `940c2635`, `f0c91b4d`) e `SPARE_MOST_TIGHT = 32 MiB` + `trim_idle_bind_spares()` em `host.rs`. | **1ª quebra de `40+ FPS` nativos em Downtown Dia (`40.11 FPS`, `415 peds`)**, novo recorde na baía (`39.55 FPS`, `1% 34.18`), **`Pool::Bind` reduzido para `130–159 MB`** (`-16` a `-30 MB` abaixo da v2.3) e `0` erros/regressões visuais. |
-| **SM 6.2 FP16 Nativo (`LARP_NATIVE_F16=2`), 4096 Stripes & AVX2 Shadow Diff (Waves 6A–6B)** | Tradução direta de instruções 16-bit para operações nativas SM 6.2 `half` (auto-ativado em GPUs com `Native16BitShaderOpsSupported`), 4096 stripes de descritores com `WaitOnAddress`, diff AVX2 de shadow heap, full-TLAS Radeon e guarda de jitter TAA. | **`+7%` a `+14%` FPS nativo real** (`+2.2` a `+4.8 FPS`, `FG=off`), menor uso de registradores na GPU e fidelidade idêntica (`FLIP = 0.0155`). |
-| **D3D12 Tight Alignment Tier 1 (`LARP_POOL_TIGHT`), WDDM Idle Residency & 3× BLAS Compaction (Waves 6C-1–6C-2A)** | Empacotamento de texturas placed em fronteiras de `4 KiB` via D3D12 Agility SDK `1.620+`, blocos compactos `32 MiB` (`< 10 GiB`), rebaixamento automático de residência WDDM em texturas frias (`resource/idle.rs`) e compactação adaptativa `3×` de BLAS estáticas sob pressão. | **`757–1.182 MB`** de padding de alinhamento economizados no streaming, **`1.637 MB`** salvos em `7.424` BLAS estáticas, `-252 MB` VRAM na baía e `-550 MB` Peak RSS. |
-| **Streaming & Hot Paths Lock-Free + `IndirectPin` (Waves 6D-1–7B)** | Diferimento por endereço em `texevents.rs` (`#2796`), priorização de caudas realtime no DirectStorage (`#3791`), `IndirectPin` zero-refcount em `execute_indirect`, reembolso de cota (`#4678`), `SplitMix64`, prefetch L1 em `draw::stand`, fast-path atômico em `object.rs` (`#4696`), `texevents::left` no-op em release (`#3592`) e `rr.rs` zero-alloc. | Recorde histórico simultâneo em **todos os 7 checkpoints** (`45.91 FPS` noite/tempestade, `39.24 FPS` baía, `34.86 FPS` pós-stress com `412 peds` e `1% low 31.03 FPS`). |
-| **Empacotamento AMD `copyheaps` (`LARP_PACK_COPIES=1`) + `memory_saver` + `pager` UI Guard (Wave 5A)** | Empacota 4 buffers pequenos (`<= 192 KiB`) em heaps compartilhados de `256 KiB` em GPUs AMD `< 17 GiB` (eliminando o desperdício de `4×` do padding do driver AMD), amplia `ALIAS_SHARE_UNDER` até `16 GB`, protege categorias de mapa/UI (`<= 64 MiB`), decodifica BCPack em faixas na stack (`8 MiB → 8 KiB/thread`) e solta sombras ociosas em RAM mais cedo em PCs `<= 24 GiB`. | Corta `~200 MB` de VRAM "invisível" (`named by no pool`) e `~86 MB` de `Copies` na RX 6600, sem jamais travar carregamento de mapa ou UI. |
-| **Slabs RT `2 MiB`, Segregação Total de BLAS & Pool `Bind` de `32 MiB` (Wave 5B)** | Reduz slabs compartilhados de Ray Tracing para `2 MiB` em GPUs `< 10 GiB` (2 slabs por heap `CardTilesFixed` de `4 MiB`), seleciona o slab mais cheio (*busiest-first*), direciona cópias compactadas do próprio título para `COMPACTED_SLABS` (`LARP_RT_COMPACT_SEGREGATE=1`), e substitui buffers fixos de `1 MiB` por lista de comando por um pool compartilhado de `32 MiB` (`256 KiB` inicial). | **`414 MB`** economizados em `2.304` BLAS estáticos, `RayTracing` reduzido para **`287 MB`**, `card_mb` estabilizado em **`5.837 MB`** (**`702 MB` de folga livre** em 8 GB VRAM) com **`42,45 FPS`** médios nativos (`FG=off`). |
-| **Evicção de Texturas em Sessões Longas (`LARP_PLACED_UNMAP_EVICT=1`)** | Quando o pager desmapeia memória de bairros/objetos antigos, o motor desanexa o intervalo GPU em lote, invalida views staged e aposenta as cópias D3D12 atrás das submissões em voo (`placed_evicted_held=0`), aliado a `LARP_RESIDENCY_PRIORITY=1` (`HIGH`), `LARP_VRAM_DRAIN_RECOVER=1` e `texheap` em 3 faixas (`32/64/128 MiB`). | Mantém a VRAM em platô estável por horas seguidas (`-453 MB` Peak RSS, `-47%` pior frame) e impede a queda progressiva para `~8 FPS` e flashes de texturas reutilizadas. |
-| **Água, Reflexos & Zero Mancha Pós-Pause** | **1)** `rt.rs` rearma `LARP_RT_HOLD_FRAMES` apenas após telas de loading reais (`≥ 256` BLAS builds), nunca em pause/mapa/celular (eliminando a mancha de `~1 s` na água ao despausar); **2)** `AliasPolicy` (`LARP_ALIAS_OWN=26`) isola `R11G11B10_FLOAT` da água por `+12 MB`; **3)** barreiras WAR/RAW em cópias de format-alias (`texture.rs`) evitam texels obsoletos no cache TCC/L2 da AMD; **4)** resolve de água em resolução total (`draw/water.rs`) + máscara auto-reativa FSR (`reactive.rs`). | Água cristalina, refração subaquática limpa e reflexos RT estáveis desde o primeiro frame ao sair do pause — sem borrões, manchas azul-ciano ou rastros ao mover a câmera. |
-| **Cabelos, Rostos, Chuva & Estradas** | **1)** `LARP_TEXTURE_BIAS=auto` suaviza o bias secundário (`-1.371 → -0.791`) para rostos e micro-texturas nítidos sem moiré; **2)** `hair_tile_shadows` ativa sombras solares em cabelo em qualquer qualidade de sombra local; **3)** `hairtables.rs` copia LUTs de cor de cabelo no momento de gravação (zero flicker cinza); **4)** amortecedor de alta frequência em `reactive.rs` preserva TAA em fios finos de cabelo/barba; **5)** Rain Fix, gradientes explícitos de normais em asfalto molhado (`sampleGrad`), proteção de 12 pixel shaders de bake e derivadas `ddx/ddy`. | Fidelidade visual de port nativo para PC em personagens, chuva, estradas noturnas e janelas distantes, com `0` erros e `92/92` shaders de precisão ativos. |
-| **Precisão de Frame Pacing (`LARP_FRAME_WAITABLE_TIMER=1`)** | Timer de alta resolução por thread (`CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)`, margem de spin `600 µs`) ativo por padrão + pacer adaptativo de blocking-flip (`LARP_FRAME_PACING=1`, opt-in para não cobrar `-2,5 FPS` em cenários GPU-bound). | Cap de `60 FPS` com precisão de **`±0,1 ms`** (`16.5–16.9 ms`), elevando `WorldFPS min` para `32,3 FPS` sem perda de desempenho nativo. |
-| **Proteção de Mips de Personagens (`LARP_MIP_CAP_MODE=peds`, opt-in)** | Hook em `tex_stream_budget_fit` que trava texturas `.ttpf` de personagens/rostos/roupas em mip 0 com histerese de streaming no mundo sob pressão de 8 GB VRAM. | Disponível via variável de ambiente para quem deseja nitidez absoluta em personagens mesmo sob pressão máxima de VRAM. |
-| **Biza's Launcher v2.5 (*São Gonçalo Neon* — À Prova de Usuário)** | Identidade visual própria (*São Gonçalo Neon*: obsidiana + esmeralda + ciano + dourado), **detecção automática do idioma do Windows (`Auto`)**, auto-resolução de pasta raiz (`resolve_game_dir`), quarentena não-destrutiva (**"Isolar e abrir pasta"** em `System`), configuração ao vivo do **`BTA6 QoL Pack`** na aba `Mods`, remapeamento Primária + Alternativa com preview ao vivo (`Tela: ...`) inclusive para `I/J/K/L`, guardrails por GPU/CPU (`Auto-Calibrar PC` com guardrail 6-core), modo offline-first e atualizador SHA-256 sem loop para Launcher e Engine. | Qualquer pessoa instala no seu idioma, isola conflitos antigos com total transparência, personaliza controles/QoL ao vivo, calibra e joga sem comandos. |
-
-### 3. Variáveis de Ambiente Principais (todas reversíveis sem recompilar)
-
-| Variável | Padrão | Função |
-| :--- | :---: | :--- |
-| `LARP_PROMOTE_BINDINGS` | `1` *(binário)* | Promove CBVs, SRVs, descritores e bundles diretamente para a Root Signature D3D12 (`VSH2`, `0` desliga). |
-| `LARP_NATIVE_F16` | `auto` *(`2` em SM 6.2+)* | Ativa matemática nativa 16-bit (`half` ALU) em shaders compatíveis (`0` desliga, `1` conservador, `2` completo). |
-| `LARP_POOL_TIGHT` | `auto` *(ON Tier 1+)* | Alinhamento `4 KiB` D3D12 Tight Alignment para texturas placed (`757–1.182 MB` de padding salvos; `0` desliga). |
-| `LARP_RESIDENCY_IDLE_LOW` | `auto` *(ON `<10 GB`)* | Rebaixa prioridade WDDM de texturas committed frias sob pressão de VRAM (`0` desliga). |
-| `LARP_STAND_PREFETCH` | `1` *(binário)* | Prefetch L1 de 2 entradas à frente no loop quente `draw::stand` (`0` desliga). |
-| `LARP_PACK_COPIES` | `auto` *(ON em AMD `<17 GB`)* | Empacota 4 buffers pequenos (`<= 192 KiB`) em heaps de `256 KiB` eliminando padding 4× AMD (`0` desliga). |
-| `LARP_RT_SLAB_MB` / `LARP_RT_COMPACT_SEGREGATE` | `2` (`<10 GB`) / `1` | Slabs RT de `2 MiB` em GPUs 8 GB + segregação de BLAS compactados em `COMPACTED_SLABS` (*busiest-first*). |
-| `LARP_MEMORY_SAVER` | `auto` *(ON `<=24 GB` RAM)* | Solta cópias ociosas em RAM após `5s/3s` em vez de `10s/5s` (`1` força ON, `0` desliga). |
-| `LARP_PLACED_UNMAP_EVICT` | `1` *(binário)* | Evicta texturas D3D12 colocadas quando o pager desmapeia a memória (`0` desliga). |
-| `LARP_ALIAS_OWN` | `26` *(auto)* | Isola formato `26` (`R11G11B10_FLOAT`, cor amostrada pela água) no alias pool cobrando só seus bytes (`""` desliga). |
-| `LARP_ALIAS_TILED_SAFE` | `1` *(binário)* | Isolamento cirúrgico de sobreposições parciais em RT/UAV HDR/RG/RGB10A2 no `AliasPool` (`0` legado, `2` estrito). |
-| `LARP_FSR_AUTO_REACTIVE` | `1` *(binário)* | Gera máscara reativa temporal para FSR 3.1/4.x com amortecedor de alta frequência para cabelos (`0` desliga). |
-| `LARP_FRAME_WAITABLE_TIMER` | `1` *(binário)* | Windows High-Resolution Waitable Timer por thread (`±0,1 ms` no cap de FPS, `0` desliga). |
-| `LARP_FRAME_PACING` | `0` *(opt-in)* | Pacer adaptativo de blocking-flip (`1` ativa `-68%` delta frame-a-frame em troca de `~2 FPS` em carga GPU-bound). |
-| `LARP_TEXTURE_BIAS` | `auto` | Atenua secondary LOD bias negativo (`-1.371 → -0.791`) para rostos/cabelos nítidos sem moiré (`off` / `full`). |
-| `LARP_MIP_CAP_MODE` | `off` *(opt-in)* | `peds` trava rostos/roupas de personagens em mip 0 sob pressão de 8 GB VRAM com histerese no mundo. |
-| `LARP_RESIDENCY_PRIORITY` / `LARP_VRAM_DRAIN_RECOVER` | `1` *(binário)* | Prioridade `HIGH` em superfícies quentes + monitoramento dual DXGI com drenagem sob pressão WDDM. |
-| `LARP_LAZY_PIPELINES` | `1` *(binário)* | Startup seletivo rápido (`40–280 ms` quente) compilando o restante assincronamente sob demanda. |
-
----
-
-## Licença, Agradecimentos e Inspirações
-
-Licenciado sob **GPL-3.0-or-later** (ver [`LICENSE`](LICENSE), [`NOTICE.md`](NOTICE.md) e [`CHANGELOG.md`](CHANGELOG.md)).
-
-O **BTA6 (Bizarelli Tunga Automóveis 6)** é fruto de estudo contínuo em engenharia de compiladores, gráficos D3D12/DXR e otimização nativa para PC. Nosso agradecimento e menção honrosa aos projetos, comunidades e criadores que serviram de fundação técnica, estudo ou inspiração:
-
-- **LARP** — criado e mantido pela comunidade **larpcity** (fundações arquiteturais da camada de tradução D3D12/HLE sob `GPL-3.0-or-later`).
-- **Vodka** — criado e mantido por **skuza-oss** e contribuidores (pipeline gráfico, shaders de precisão, otimizações de CPU/VRAM e arquitetura de launcher).
-- **vodka-rdna** — criado por **VGLALALA** (workarounds e ajustes específicos para arquiteturas AMD RDNA).
-- **PengVIn** — criado pela equipe e comunidade **PengVIn** (pesquisa de desempenho D3D12, VKD3D-Proton e otimizações multiplataforma).
-- **Kerosene** — criado por **ACDevkit** (base estrutural open-source sob licença MIT que inspirou o módulo integrado BTA6 Lab).
-- **ViceHook** — criado por **0x000NULL** (arquitetura MIT de hooks `.asi` e camada de overlay Direct2D/DirectWrite).
-- **Boxon** — criado por **CaullenOmdahl** (troca técnica, auditoria arquitetural de gargalos em D3D12.X / RDNA2 e sugestão de rastreamento estruturado por Issues).
-- **Ecossistema Open-Source** — agradecimentos à comunidade de engenharia gráfica e de sistemas open-source (**Rust**, **Tauri**, **SDL3**, **DirectX 12 Agility SDK**, **AMD FidelityFX FSR 3.1**, **Intel XeSS**, **NVIDIA Streamline/DLSS**, **SafetyHook** e **Zydis**).
+Built with the open-source graphics and systems ecosystem: **Rust**, **Tauri**, **SDL3**, **DirectX 12 Agility SDK**, **AMD FidelityFX SDK**, **Intel XeSS SDK**, **NVIDIA Streamline**, **SafetyHook**, and **Zydis**.
