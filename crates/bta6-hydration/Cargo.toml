@@ -1,0 +1,13 @@
+[package]
+name = "bta6-hydration"
+description = "Sovereign BTA6 runtime governors: 4-state WDDM VRAM hysteresis, post-FG & menu pacing, 5-channel adaptive FPS hydration, and express DirectStorage policies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

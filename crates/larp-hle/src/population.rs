@@ -22,19 +22,12 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
-const MAX_DENSITY_SCALE: f32 = 1.5;
+use bta6_hydration::adaptive::{
+    AdaptiveFilter, AdaptiveScales, EVAL_INTERVAL_S, MAX_VALID_FRAME_MS, MIN_VALID_FRAME_MS,
+    scales_for_pressure,
+};
 
-const MIN_VALID_FRAME_MS: f32 = 2.0;
-const MAX_VALID_FRAME_MS: f32 = 180.0;
-const EVAL_INTERVAL_S: f32 = 0.25;
-const ATTACK_RATE: f32 = 1.25;
-const RECOVERY_RATE: f32 = 0.16;
-const HOLD_SEC: f32 = 2.5;
-const TIER1_PARKED_FLOOR: f32 = 0.25;
-const TIER1_SCENARIO_FLOOR: f32 = 0.25;
-const TIER2_TRAFFIC_FLOOR: f32 = 0.55;
-const TIER2_CROWD_FLOOR: f32 = 0.60;
-const DRAIN_MIN_PRESSURE: f32 = 0.45;
+const MAX_DENSITY_SCALE: f32 = 1.5;
 
 struct HookTargets {
     crowd_cap: &'static AtomicU32,
@@ -44,65 +37,12 @@ struct HookTargets {
     traffic_parked: &'static AtomicU32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct AdaptiveScales {
-    crowd_cap: f32,
-    crowd: f32,
-    crowd_scenario: f32,
-    traffic: f32,
-    traffic_parked: f32,
-}
-
-impl Default for AdaptiveScales {
-    fn default() -> Self {
-        Self {
-            crowd_cap: 1.0,
-            crowd: 1.0,
-            crowd_scenario: 1.0,
-            traffic: 1.0,
-            traffic_parked: 1.0,
-        }
-    }
-}
-
-fn smoothstep(t: f32) -> f32 {
-    let x = t.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-/// Computes per-tier multipliers (`0.0..=1.0`) from normalized `pressure ∈ [0, 1]`.
-/// Tier 1 (parked cars & idle scenario peds) sheds first (`0.0..0.60`), leaving
-/// live road traffic and main sidewalk peds untouched under light load.
-fn scales_for_pressure(pressure: f32) -> AdaptiveScales {
-    let p = pressure.clamp(0.0, 1.0);
-    if p <= 0.001 {
-        return AdaptiveScales::default();
-    }
-    let t1 = smoothstep(p / 0.60);
-    let t2 = smoothstep((p - 0.35) / 0.65);
-    let crowd = lerp(1.0, TIER2_CROWD_FLOOR, t2);
-    let traffic = lerp(1.0, TIER2_TRAFFIC_FLOOR, t2);
-    AdaptiveScales {
-        crowd_cap: crowd,
-        crowd,
-        crowd_scenario: lerp(1.0, TIER1_SCENARIO_FLOOR, t1),
-        traffic,
-        traffic_parked: lerp(1.0, TIER1_PARKED_FLOOR, t1),
-    }
-}
-
 struct Hydrator {
     last_frame: Option<Instant>,
     accum_ms: f32,
     accum_frames: u32,
     accum_s: f32,
-    ema_ms: f32,
-    pressure: f32,
-    hold_left_s: f32,
+    filter: AdaptiveFilter,
     active_logged: bool,
 }
 
@@ -113,43 +53,14 @@ impl Hydrator {
             accum_ms: 0.0,
             accum_frames: 0,
             accum_s: 0.0,
-            ema_ms: 0.0,
-            pressure: 0.0,
-            hold_left_s: 0.0,
+            filter: AdaptiveFilter::new(),
             active_logged: false,
         }
     }
 
-    /// Advances the asymmetric PI hysteresis controller by `window_s` seconds
-    /// given the measured mean frame time `avg_ms`, `target_ms`, and VRAM
-    /// pressure tier (`3 == Drain`). Returns the new pressure `∈ [0.0, 1.0]`.
+    #[inline]
     fn step(&mut self, avg_ms: f32, window_s: f32, target_ms: f32, vram_tier: u8) -> f32 {
-        self.ema_ms = if self.ema_ms <= 0.0 {
-            avg_ms
-        } else if avg_ms > self.ema_ms {
-            // Fast asymmetric attack so sudden city/storm spikes are caught within 250 ms.
-            self.ema_ms * 0.45 + avg_ms * 0.55
-        } else {
-            // Smooth recovery filter to prevent oscillation from a single fast frame.
-            self.ema_ms * 0.75 + avg_ms * 0.25
-        };
-        let draining = vram_tier >= 3;
-        let over_ratio = (self.ema_ms - target_ms) / target_ms.max(8.0);
-        if over_ratio > 0.03 {
-            let rate = ATTACK_RATE * (0.5 + over_ratio.min(1.5));
-            self.pressure = (self.pressure + rate * window_s).min(1.0);
-            self.hold_left_s = HOLD_SEC;
-        } else if draining {
-            self.pressure = self.pressure.max(DRAIN_MIN_PRESSURE);
-            self.hold_left_s = HOLD_SEC;
-        } else if self.ema_ms <= target_ms * 0.97 {
-            if self.hold_left_s > 0.0 {
-                self.hold_left_s = (self.hold_left_s - window_s).max(0.0);
-            } else if self.pressure > 0.0 {
-                self.pressure = (self.pressure - RECOVERY_RATE * window_s).max(0.0);
-            }
-        }
-        self.pressure
+        self.filter.step(avg_ms, window_s, target_ms, vram_tier)
     }
 }
 
@@ -259,15 +170,21 @@ impl PopulationState {
     }
 
     fn target_frame_ms(&self) -> f32 {
-        let cap = self.target_fps_cap.load(Ordering::Acquire).clamp(20, 144);
+        let raw_cap = self.target_fps_cap.load(Ordering::Acquire);
+        // `0` denotes `frame_rate = unlimited`: target smooth 60+ displayed FPS
+        // under FG (~33.9 native = 29.5 ms) or 60 native (16.95 ms) without FG.
+        if raw_cap == 0 {
+            return if self.fg_active.load(Ordering::Acquire) { 29.5 } else { 16.95 };
+        }
+        let cap = raw_cap.clamp(20, 144);
         if self.fg_active.load(Ordering::Acquire) {
-            // With post-FG display cap (60 FPS displayed = 33.33 ms native),
-            // give a tiny margin (34.0 ms = ~58.8 FPS shown) so locked 60 FPS
-            // keeps 100% density while still shedding on real Vice City dips.
+            // Native frames run unthrottled by default (XeLL enforces the FG
+            // safety ceiling): keep native hydrated above ~33.9 FPS (~67.8 FPS
+            // displayed with 2x FG) so dense city driving stays smoothly > 60 FPS.
             if cap <= 60 {
-                34.0
+                29.5
             } else {
-                (2000.0 / cap as f32).clamp(13.8, 31.25)
+                (2000.0 / cap as f32).clamp(13.8, 29.5)
             }
         } else {
             match cap {
@@ -307,7 +224,7 @@ impl PopulationState {
 
         let target_ms = self.target_frame_ms();
         let vram_tier = larp_gpu::cardmem::vram_pressure_tier();
-        let prev_p = h.pressure;
+        let prev_p = h.filter.pressure;
         let next_p = h.step(avg_ms, window_s, target_ms, vram_tier);
         let active_now = next_p >= 0.15;
         if active_now && !h.active_logged {
@@ -525,6 +442,9 @@ mod tests {
 
     #[test]
     fn adaptive_hydrator_sheds_parked_and_scenario_first_then_recovers_cleanly() {
+        use bta6_hydration::adaptive::{
+            DRAIN_MIN_PRESSURE, TIER1_PARKED_FLOOR, TIER2_CROWD_FLOOR, TIER2_TRAFFIC_FLOOR,
+        };
         let mut h = Hydrator::new();
         let target_ms = 31.25; // 2x FG -> 64+ shown FPS
 
@@ -532,7 +452,7 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(h.step(24.0, 0.25, target_ms, 0), 0.0);
         }
-        let calm = scales_for_pressure(h.pressure);
+        let calm = scales_for_pressure(h.filter.pressure);
         assert_eq!(calm.traffic_parked, 1.0);
         assert_eq!(calm.traffic, 1.0);
 
@@ -548,21 +468,21 @@ mod tests {
         for _ in 0..16 {
             h.step(46.0, 0.25, target_ms, 2);
         }
-        let sc_heavy = scales_for_pressure(h.pressure);
+        let sc_heavy = scales_for_pressure(h.filter.pressure);
         assert!((sc_heavy.traffic_parked - TIER1_PARKED_FLOOR).abs() < 0.02);
         assert!((sc_heavy.traffic - TIER2_TRAFFIC_FLOOR).abs() < 0.02);
         assert!((sc_heavy.crowd - TIER2_CROWD_FLOOR).abs() < 0.02);
 
         // Recovery: holds during HOLD_SEC, then smoothly returns to 0.0 (100% density).
-        let before_hold = h.pressure;
+        let before_hold = h.filter.pressure;
         for _ in 0..8 {
             h.step(22.0, 0.25, target_ms, 0);
         }
-        assert!(h.pressure >= before_hold - 0.01, "must hold to prevent yo-yo");
+        assert!(h.filter.pressure >= before_hold - 0.01, "must hold to prevent yo-yo");
         for _ in 0..40 {
             h.step(22.0, 0.25, target_ms, 0);
         }
-        assert_eq!(h.pressure, 0.0, "must fully recover to 100% density");
+        assert_eq!(h.filter.pressure, 0.0, "must fully recover to 100% density");
 
         // VRAM Drain proactively engages Tier 1 shedding even before frame time collapses.
         let p_drain = h.step(26.0, 0.25, target_ms, 3);

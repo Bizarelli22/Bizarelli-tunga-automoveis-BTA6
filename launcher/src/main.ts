@@ -1427,7 +1427,7 @@ function renderWhenBadge(def: Definition): string {
       ? ['Ao vivo', 'Aplica imediatamente em jogo (F10) ou ao abrir']
       : def.when === 'reset'
         ? ['Reset frame', 'Reconstrói alvos do renderizador ao aplicar em jogo']
-        : ['Próx. abertura', 'Requer abrir o jogo novamente para ter efeito']
+        : ['Requer reinício', 'Esta opção só entra em vigor ao reiniciar o jogo']
   return `<span class="when-badge when-${esc(def.when)}" title="${esc(tip)}">${esc(label)}</span>`
 }
 
@@ -1507,13 +1507,15 @@ function renderQuickGraphicsInner(): string {
       : `${displayToken(up === 'default' ? hardware?.recommendedUpscaler ?? 'fsr' : up)} · ${displayToken(upMode === 'default' ? 'performance' : upMode)}`
 
   const fgMult = safeStartPending ? 1 : fg === '2x' ? 2 : fg === '3x' ? 3 : fg === '4x' ? 4 : 1
-  const nativeCapNum = fpsCap === 'default' ? 30 : Number(fpsCap)
+  const nativeCapNum = fpsCap === 'default' || fpsCap === 'unlimited' ? NaN : Number(fpsCap)
   const capSummary =
     fpsCap === 'default'
       ? 'Auto'
-      : fgMult > 1 && Number.isFinite(nativeCapNum)
-        ? `${nativeCapNum} Nativo (até ${nativeCapNum * fgMult})`
-        : `${fpsCap} Nativo`
+      : fpsCap === 'unlimited'
+        ? 'Ilimitado'
+        : fgMult > 1 && Number.isFinite(nativeCapNum)
+          ? `${nativeCapNum} Nativo (até ${nativeCapNum * fgMult})`
+          : `${fpsCap} Nativo`
   const fgEffectiveText = safeStartPending
     ? 'FG Off (Safe Start 1×)'
     : `FG ${fg === 'default' ? 'Off' : displayToken(fg)}`
@@ -4115,14 +4117,17 @@ function applyBestPreset(enableDlssFg = false): void {
   const vram = vramGiB()
   const resTier = effectiveResolutionTier()
   const xessReady = packages.some(pkg => pkg.id === 'xess' && pkg.status !== 'Missing')
-  const smoothPacing = (hardware?.logicalCores ?? 12) >= 12 ? 'on' : 'off'
+  const logicalThreads = hardware?.logicalCores ?? 12
+  const smoothPacing = logicalThreads >= 12 ? 'on' : 'off'
+  const recSubrenderWorkers = logicalThreads >= 16 ? 8 : logicalThreads >= 10 ? 6 : 4
+  const recTexUpgrades = logicalThreads >= 16 ? '10' : logicalThreads >= 10 ? '5' : '2'
 
-  // 4-Tier Hardware × Resolution Aware Calibration (1080p / 1440p / 4K):
+  // 4-Tier Hardware × CPU × RAM × Resolution Aware Calibration (1080p / 1440p / 4K):
   // - 4K ALWAYS enforces Series X (Series S crashes at native 4K) + safe shadow/volumetrics caps
   //   and picks Performance (1080p internal) on <15.5 GB or Balanced (1252p internal) on >=15.5 GB.
   // - 1440p keeps Whole-Block sharpness (100% draw, small_cull_threshold=0, grass_lod=0.5)
   //   with Quality upscaling (960p internal) on >=8 GB and Balanced on <=6 GB.
-  // - 1080p keeps the proven 4-tier VRAM ladder.
+  // - 1080p keeps the proven 4-tier VRAM ladder + CPU-aware streaming/worker scaling.
   const tierPreset: 'low' | 'medium' | 'high' | 'ultra' =
     vram > 0 && vram < 7.0
       ? 'low'
@@ -4143,18 +4148,20 @@ function applyBestPreset(enableDlssFg = false): void {
         ? '1 level down'
         : 'default'
   const resTag = resTier === '4k' ? ' · 4K Fluido' : resTier === '1440p' ? ' · 1440p Fluido' : ''
+  const cpuTag = ` · ${logicalThreads}T`
   const profileLabel =
     (tierPreset === 'ultra'
       ? 'Series X · Ultra Seguro'
       : tierPreset === 'high'
-        ? 'Series X · High'
+        ? 'Series X · High Seguro'
         : tierPreset === 'low'
-          ? 'Series S · Low (<=6 GB)'
+          ? 'Series S · 6 GB Otimizado'
           : recConsole === 'series-x'
-            ? 'Series X · Quarteirão Inteiro'
-            : 'Series S · Quarteirão Inteiro 8 GB') + resTag
+            ? 'Series X · Downtown Seguro'
+            : 'Series S · 8 GB Downtown VRAM-Safe') + resTag + cpuTag
 
   config.launch.console = recConsole
+  config.launch.subrenderWorkers = recSubrenderWorkers
   // Prevent VI-Ultrawide from silently downgrading standard 16:9 monitors (like 1366x768)
   // below 1080p, which drops internal upscaler resolution to ~592p and makes wires/hair blocky.
   const screenRatio = window.screen.width > 0 && window.screen.height > 0
@@ -4170,15 +4177,19 @@ function applyBestPreset(enableDlssFg = false): void {
   }
   if (vram >= 15.5) {
     config.launch.keptMipsMb = 1024
+    config.launch.streamBudget = null
   } else if (vram >= 11.0) {
-    config.launch.keptMipsMb = 512
+    config.launch.keptMipsMb = 384
+    config.launch.streamBudget = 2400
   } else if (vram >= 7.0) {
     // 8 GB cards: keep 64 MiB resident + 1350 MiB stream budget so card_mb stays below
     // target_mb (cardmem level=0, zero -2 mip horizon blur, minimal PCIe shared spillover).
     config.launch.keptMipsMb = 64
     config.launch.streamBudget = 1350
   } else {
-    config.launch.keptMipsMb = null
+    // <= 6 GB cards: tight streaming budget + 32 MiB kept mips prevents WDDM PCIe lock.
+    config.launch.keptMipsMb = 32
+    config.launch.streamBudget = 1000
   }
   if (nvidia && enableDlssFg) {
     config.launch.useMfgUnlocker = true
@@ -4192,14 +4203,21 @@ function applyBestPreset(enableDlssFg = false): void {
     pendingSettingWrites.manual_mip_bias = 'default'
     delete values.manual_mip_bias
 
-    // Clean visual presentation & CPU-aware frame pacing + disable blurry DoF & stock VRS.
+    // Clean visual presentation & CPU-aware streaming/pacing + disable blurry DoF & stock VRS.
     const cleanVisuals: Record<string, string> = {
       frame_pacing: smoothPacing,
+      max_tex_upgrades_per_frame: recTexUpgrades,
       depth_of_field: 'off',
       vrs_enabled: 'off',
       dark_edges: 'off',
       vignette: 'off',
       aim_vignette: 'off',
+    }
+    // 4-core / <=8-thread CPUs: trim crowd/traffic slightly so high-speed map streaming
+    // keeps plenty of CPU headroom without sacrificing VRAM or visual sharpness.
+    if (logicalThreads <= 8) {
+      cleanVisuals.crowd_density = '60%'
+      cleanVisuals.traffic_density = '70%'
     }
     if (resTier === '4k') {
       cleanVisuals.volumetrics_raymarch_resolution_unclamped = 'off'
@@ -4282,7 +4300,7 @@ function applyBestPreset(enableDlssFg = false): void {
       const recUp = 'fsr'
       const keepGen = prevGen === 'xess' || xessReady ? 'xess' : 'fsr'
       const nextFg = hadFg ? '2x' : 'off'
-      const mode = pickMode('ultra quality')
+      const mode = pickMode('quality')
       pendingSettingWrites.upscaler = recUp
       pendingSettingWrites.upscaler_mode = mode
       pendingSettingWrites.upscaler_sharpening = '0.1'
@@ -4733,11 +4751,24 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'apply-all-settings': {
+      const startKeysPending = Object.keys(pendingSettingWrites).filter(
+        k => definitions.get(k)?.when === 'start',
+      )
       await flushSettingWrites('Alterações aplicadas')
       await saveConfig('Configurações sincronizadas')
       await refreshSettingsAudit()
       if (process?.active && process.kind === 'play') {
-        setNotice('Alterações salvas sem duplicatas. Opções marcadas como "Próx. abertura" entram em vigor ao reiniciar o jogo e clicar em Jogar.', false)
+        if (startKeysPending.length > 0) {
+          setNotice(
+            `Alterações salvas sem duplicatas. Reinicie o jogo para aplicar: ${startKeysPending.join(', ')}.`,
+            false,
+          )
+        } else {
+          setNotice(
+            'Alterações salvas e sincronizadas com o F10 sem duplicatas (opções "Requer reinício" entram na próxima abertura).',
+            false,
+          )
+        }
       } else {
         selectTab('Play')
         setNotice('Todas as configurações aplicadas e sincronizadas sem duplicatas — pronto para Jogar.', false)

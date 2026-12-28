@@ -6,20 +6,20 @@
 
 <p align="center">
   <a href="https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6/releases/latest">
-    <img src="https://img.shields.io/badge/DOWNLOAD%20BIZA'S%20LAUNCHER-v2.6.0%20(Windows%20x64)-22c55e?style=for-the-badge&logo=windows" alt="Download Biza's Launcher v2.6.0" />
+    <img src="https://img.shields.io/badge/DOWNLOAD%20BIZA'S%20LAUNCHER-v2.7.0%20(Windows%20x64)-22c55e?style=for-the-badge&logo=windows" alt="Download Biza's Launcher v2.7.0" />
   </a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg" alt="GPL-3.0-or-later" /></a>
-  <a href="#quick-start-no-command-line-needed"><img src="https://img.shields.io/badge/Setup-100%25%20Visual%20Launcher-eab308.svg" alt="Visual Setup" /></a>
-  <a href="#verified-v260-benchmarks--fps-targets"><img src="https://img.shields.io/badge/Graphics-D3D12%20SM%206.6%20%2B%20DXR-E63946.svg" alt="D3D12 DXR" /></a>
+  <a href="ARCHITECTURE.md"><img src="https://img.shields.io/badge/Architecture-Sovereign%20Modular%20Crates-8b5cf6.svg" alt="Sovereign Modular Crates" /></a>
+  <a href="#verified-benchmarks--fps-targets"><img src="https://img.shields.io/badge/Graphics-D3D12%20SM%206.6%20%2B%20DXR-E63946.svg" alt="D3D12 DXR" /></a>
   <a href="#hardware--display-compatibility-matrix"><img src="https://img.shields.io/badge/VRAM-6--24%20GB%20Universal-2A9D8F.svg" alt="6-24 GB Universal" /></a>
 </p>
 
-**BTA6** is an independent, open-source (`GPL-3.0-or-later`) **Direct3D 12 / HLE compatibility runtime**, shader translator, and portable desktop frontend (**Biza's Launcher**) written in Rust and Tauri for Windows x64.
+**BTA6** is an independent, open-source (`GPL-3.0-or-later`) **Direct3D 12 / HLE compatibility runtime**, shader translator, sovereign runtime governor suite ([`crates/bta6-hydration`](crates/bta6-hydration/), [`crates/bta6-calibration`](crates/bta6-calibration/), [`mods/bta6-qol`](mods/bta6-qol/)), and portable desktop frontend (**Biza's Launcher**) written in Rust and Tauri for Windows x64 — see [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full modular layout.
 
-It focuses on **high native frame rates**, **locked post-Frame Generation display pacing (`60 / 120 / 144 Hz`)**, **stable long-session VRAM management on 6–24 GB GPUs**, **hardware-aware upscaling (`FSR 3.1 / 4.1`, `DLSS`, `XeSS 2.0`)**, and **native PC ergonomics** — all configurable visually with zero command-line setup.
+It focuses on **high unthrottled native frame rates with safe Frame Generation pacing (`unlimited` + `60 FPS` Pause/Menu cap, `60 / 120 / 144 Hz`)**, **stable long-session VRAM/RAM management on 6–24 GB GPUs**, **express high-priority DirectStorage streaming**, **hardware-aware upscaling (`FSR 3.1 / 4.1`, `DLSS`, `XeSS 2.0`)**, and **native PC ergonomics** — all configurable visually with zero command-line setup.
 
 > [!IMPORTANT]
 > **Independent Open-Source & Clean-Room Notice:** This repository contains **only** the open-source D3D12/HLE runtime, shader translation layer, Biza's Launcher source code, and technical documentation. **No proprietary executables, media, assets, encryption keys, or copyrighted third-party files are included, hosted, or redistributed.** Users must supply their own legally owned local files. This is an independent engineering project with no affiliation with any hardware vendor, console manufacturer, or software publisher (see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md)).
@@ -67,7 +67,7 @@ It focuses on **high native frame rates**, **locked post-Frame Generation displa
 
 ---
 
-## Verified `v2.6.0` Benchmarks & FPS Targets
+## Verified Benchmarks & FPS Targets
 
 ### Test Bench (Entry 8 GB VRAM Hardware Floor)
 - **CPU:** AMD Ryzen 7 5700X (8c/16t) · **GPU:** AMD Radeon RX 6600 **8 GB** (RDNA2, SAM/ReBAR ON)
@@ -81,7 +81,8 @@ It focuses on **high native frame rates**, **locked post-Frame Generation displa
 | **`v2.6.0` `XeSS 2.0` Quality + Native Reactive Mask** | `1280×720` | `36.8–37.2` | `73.4–74.3` | `40.5–45.3 ms` | **`0`** | Native `R8_UNORM` mask (`0 ms` / `0 B` extra) |
 | **`v2.6.0` Auto `FSR 3.1.6` Quality (Uncapped Post-FG)** | `1280×720` | **`38.8–39.7`** | **`77.9–78.9`** | **`26.3–37.8 ms`** | **`0`** | Peak smoothness (`-8 MB` VRAM via built-in RCAS) |
 | **`v2.6.0` Auto `FSR 3.1.6` Ultra Quality (`+33%` pixels)** | **`1472×832`** | **`34.9–35.8`** *(peak `46.7` / `31.9` at `6,800` draws)* | **`69.7–71.2`** *(peak `83.9` / `65.0` at `6,800` draws)* | **`31.2–45.9 ms`** | **`0`** | Crisp sub-pixel geometry, hair, foliage & horizon + native reactive/transparency masks |
-| **`v2.6.0` Default — Locked 60 Hz Display Cap (`LARP_FG_DISPLAY_CAP=1`)** | **`1472×832`** | **`30.0–30.4`** | **Locked `59.0–60.0`** *(menus `60.0`)* | `43.8–50.2 ms` | **`0–1`** | **`-107 MB` VRAM** (`Streamed -154 MB`), `0.1 ms` GPU headroom in open areas, zero thermal waste |
+| **`v2.7.0` Downtown VRAM-Safe Medium (`FSR 3.1.6` Quality, `reactiveness=0.35`, `unlimited` + `60 FPS` Menu Cap)** | `1280×720` | **`33.1`** *(dense `6,791` draws/frame)* | **`66.2 FPS`** *(`99th = 31.3 ms`, `max = 32.2 ms`)* | **`32.2 ms`** | **`0`** | Express DirectStorage worker + `Place::Pc` false-Drain fix + `G02` Wave64-safe compute `quad_lanes` (`-1.4 GB` Downtown VRAM) |
+| **`v2.6.0` Optional Strict Locked 60 Hz (`LARP_FG_DISPLAY_CAP=1`)** | **`1472×832`** | **`30.0–30.4`** | **Locked `59.0–60.0`** *(menus `60.0`)* | `43.8–50.2 ms` | **`0–1`** | Opt-in strict 60 Hz cap (`-107 MB` VRAM, zero thermal waste) |
 
 ### 2. Multi-Biome Native FPS Evolution (`FG=off`, `1366×768` 1:1, DXR ON, RX 6600 8 GB)
 
@@ -95,14 +96,15 @@ It focuses on **high native frame rates**, **locked post-Frame Generation displa
 
 ---
 
-## Core Features & Engineering Highlights (`v2.6.0`)
+## Core Features & Engineering Highlights (`v2.7.0`)
 
-- **Smart Upscaling & Clean Visuals:** Auto-selects native `FSR 3.1.6` on RDNA2/RDNA3/NVIDIA/Intel (keeping hardware `FSR 4.1.2` on RDNA4), forwards native title reactive & transparency masks to both FSR and Intel XeSS (`0 ms` / `0 B` extra), wires HDR-safe AMD RCAS/CAS (`0.1`) into XeSS/DLSS, fixes monotonic `SLOD2–4` distances (`8/16/32`), disables blurry stock VRS (`vrs_enabled=off`), and uses exact F16 precision for character facial rigs.
+- **Sovereign Modular Crates & Clean-Room QoL Source (`ARCHITECTURE.md`):** Dedicated [`crates/bta6-hydration`](crates/bta6-hydration/) (VRAM hysteresis, post-FG/menu pacing, adaptive FPS, express streaming & RAM reclamation), [`crates/bta6-calibration`](crates/bta6-calibration/) (`4×3×2` hardware matrix + Zero-Placebo/Anti-Inversion SSoT shared with Biza's Launcher), and [`mods/bta6-qol`](mods/bta6-qol/) (`BTA6_QoL.asi` full Rust source).
+- **Compute Correctness & Smart Upscaling:** Divergent compute `quad_lanes` recovery + unconditional AMD Wave64 `ballot.x/y` safety (`25,753/25,985` shaders clean), auto-native `FSR 3.1.6` on non-RDNA4 with official `velocity_factor = 1.0` + `reactiveness_scale = 0.35` (keeping hardware `FSR 4.1.2` on RDNA4), native title reactive/transparency masks for FSR & Intel XeSS (`0 ms` / `0 B` extra), HDR-safe AMD RCAS/CAS (`0.1`), monotonic `SLOD2–4` (`8/16/32`), `vrs_enabled = off`, and exact F16 facial rigs.
 - **Zero-Rainbow Re-Armable RT Convergence Veil (`planes.rs`):** Holds a `0 B` convergence veil across both initial 3D boot (`WORLD_DRAW_THRESHOLD = 250`) and subsequent save reloads (`RT_CONVERGE_FRAMES = 36`), eliminating colored RTGI denoiser blotches on world reveal.
-- **Locked Post-FG Display Pacing (`frame.rs`, `xefg.rs`):** High-resolution Windows Waitable Timers (`±0.1 ms`) combined with live FG-multiplier awareness keep `60 / 120 / 144 FPS` caps accurate on screen without dropping menus below `60 FPS` or triggering 40 FPS VBlank quantization.
-- **AMD Windows TDR & DirectStorage Hardening (`code.rs`, `mips.rs`, `dstorage.rs`):** Neutralizes the 4 LOD-crossfade dither pixel shaders behind `0x887A0006` resets on AMD Windows without discarding geometry, adds `no_room` compaction cooldown, and falls back seamlessly from `libdeflate` to `zlib-rs` on non-standard trailing-padding streams.
-- **Long-Session VRAM & RAM Stability (`cardmem.rs`, `emptypages.rs`, `population.rs`):** 4-state WDDM VRAM hysteresis, D3D12 Tight Alignment Tier 1 (`4 KiB`), `3×` static BLAS compaction, placed-texture unmap eviction, empty-page RAM trimming, and a 3-tier 5-channel Adaptive FPS Hydration controller that trims parked vehicles first under heavy city load while keeping live road traffic intact.
-- **Native PC Controls, Live Prompts & `BTA6_QoL`:** Full Primary + Alternate key remapping (including `I/J/K/L` right-stick look) with live on-screen keycap updates, conflict-free `WASD` menu/phone gating, left-hand vehicle bindings (`E`/`H`/`T`/`Z`/`X`/`G`/`N`/`K`/`B`/`F`/`, . /`), bundled `BTA6_QoL` hot-reload config inside the Launcher's `Mods` tab, bidirectional `F10 ↔ Launcher` batch sync, **Safe Start** recovery banner, `10 MiB` automatic `launcher.log` rotation, and privacy-clean builds compiled with `--remap-path-prefix`.
+- **Unthrottled Native + Safe FG & Menu Pacing (`bta6-hydration::pacing`, `frame.rs`, `xefg.rs`):** True `frame_rate = unlimited` with automatic `60 FPS` Pause/Menu capping (`LARP_MENU_CAP=60`, instant release on the 1st 3D frame), XeLL post-FG safety ceiling (`LARP_FG_MAX_FPS=120`), optional strict post-FG lock (`LARP_FG_DISPLAY_CAP=1`), and high-resolution Windows Waitable Timers (`±0.1 ms`).
+- **Express Streaming, RAM Reclamation & AMD TDR Hardening (`bta6-hydration::streaming`, `dstorage.rs`, `code.rs`, `mips.rs`):** Dedicated high-priority Express DirectStorage worker (`LARP_DSTORAGE_EXPRESS_WORKER=1`), pressure-triggered bounce/zlib RAM reclamation (`LARP_DSTORAGE_ZLIB_RECLAIM=1`, Issue `#5`), `libdeflate → zlib-rs` fallback, 4-shader AMD Windows TDR fix (`0x887A0006`), `no_room` compaction cooldown, and clean-room `pipelines-list/created-pipelines.bin` PSO metadata bundled in `bta6-win64.zip`.
+- **Long-Session VRAM & RAM Stability (`bta6-hydration::vram`, `cardmem.rs`, `emptypages.rs`, `population.rs`):** 4-state WDDM VRAM hysteresis with `Place::Pc` false-drain exclusion, elastic heap reserves (`256 → 128 → 64 MiB`), D3D12 Tight Alignment Tier 1 (`4 KiB`), `3×` static BLAS compaction, placed-texture unmap eviction, empty-page RAM trimming, and 3-tier 5-channel Adaptive FPS Hydration.
+- **Native PC Controls, `4×3×2` Auto-Calibrate & `BTA6_QoL`:** Full Primary + Alternate key remapping (`I/J/K/L` right-stick look) with live dynamic keycap prompts, conflict-free `WASD` menu/phone gating, left-hand vehicle bindings, `4×3×2` hardware Auto-Calibrate + Zero-Placebo/Anti-Inversion audit, bidirectional `F10 ↔ Launcher` sync with explicit **Restart required** badges, **Safe Start** recovery banner, `10 MiB` `launcher.log` rotation, and privacy-clean `--remap-path-prefix` builds.
 
 ---
 
@@ -113,7 +115,11 @@ All runtime optimizations are reversible without recompiling:
 | Variable | Default | Purpose |
 | :--- | :---: | :--- |
 | `LARP_FSR_VERSION` | `auto` *(3.1 on non-RDNA4, 4.1 on RDNA4)* | Force a specific FidelityFX upscaler provider (`3.1`, `4.1`, `2.3`, or `auto`). |
-| `LARP_FG_DISPLAY_CAP` | `1` *(ON)* | Scales native frame pacing by active FG multiplier so `frame_rate` caps **displayed** FPS (`0` = pre-FG cap). |
+| `LARP_FG_DISPLAY_CAP` | `0` *(opt-in)* | When `1`, scales native frame pacing by active FG multiplier so `frame_rate` strictly locks **displayed** FPS (`0` = unthrottled native + XeLL ceiling). |
+| `LARP_FG_MAX_FPS` | `120` | XeLL post-FG safety ceiling (`0` = unlocked under `frame_rate = unlimited`). |
+| `LARP_MENU_CAP` | `60` | Healthy FPS cap on static Pause/Menu screens under `unlimited` mode (`0`/`off` disables; instant release on 1st 3D frame). |
+| `LARP_DSTORAGE_EXPRESS_WORKER` | `1` *(ON)* | Dedicates worker `0` to drain `Realtime`/`High` DirectStorage queues ahead of low-priority bursts (`0` disables). |
+| `LARP_DSTORAGE_ZLIB_RECLAIM` | `1` *(ON)* | Pressure-triggered DirectStorage bounce/zlib RAM reclamation under `Tight`/`Drain` (`0` disables, Issue `#5`). |
 | `LARP_XESS_NATIVE_REACTIVE` | `1` *(ON)* | Forwards the title's native `R8_UNORM` reactive mask (`0xD8`) to XeSS at `0 ms` / `0 B` (`0` disables). |
 | `LARP_XESS_AUTO_RESPONSIVE` | `0` *(opt-in)* | Synthetic responsive mask for XeSS (OFF by default to preserve XeSS 2.0 ML temporal denoising). |
 | `LARP_LOADING_SETTLE_RT` | `1` *(ON)* | Holds the re-armable 0 B RT convergence veil through AMD `RT_HOLD` + `36` denoiser frames (`0` disables). |

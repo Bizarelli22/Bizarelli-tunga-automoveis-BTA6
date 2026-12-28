@@ -93,6 +93,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bta6-calibration"
+version = "0.1.0"
+
+[[package]]
+name = "bta6-hydration"
+version = "0.1.0"
+
+[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -274,6 +282,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "bta6-hydration",
  "cc",
  "larp-core",
  "larp-formats",
@@ -292,6 +301,7 @@ name = "larp-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bta6-hydration",
  "larp-core",
  "larp-deflate",
  "larp-formats",

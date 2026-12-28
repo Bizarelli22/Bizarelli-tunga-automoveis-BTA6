@@ -106,22 +106,22 @@ fn parse_clamped_f32(raw: &str, min: f32, max: f32) -> Option<f32> {
     Some(v.clamp(min, max))
 }
 
-fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context) {
-    // Zero-GPU-cost FSR 3.1 anti-ghosting defaults reducing silhouette dragging on
-    // water reflections and vehicle edges during rapid mouse camera rotation.
-    // Opt-out via `LARP_FSR_ANTI_GHOST=0`, or override any parameter individually.
-    let anti_ghost_defaults = !matches!(
-        std::env::var("LARP_FSR_ANTI_GHOST").ok().as_deref().map(str::trim),
-        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
-    );
-    const SPECS: &[(&str, u64, f32, f32, Option<f32>)] = &[
-        ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0, Some(0.25)),
-        ("LARP_FSR_REACTIVE_SCALE", KEY_REACTIVENESS_SCALE, 0.0, 4.0, Some(1.00)),
+fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context, running_version: Option<&str>) {
+    // FSR 3.1.x (analytical) discards temporal AA on stochastic alpha hair,
+    // hair-cast shadows, and overhead power lines when the title's native
+    // reactive mask runs at full 1.0 weight. Calibrating `reactiveness_scale`
+    // to `0.35` on FSR 3.1.x only (leaving ML FSR 4.1.x untouched and keeping
+    // AMD's official `velocity_factor = 1.0`) resolves sub-pixel stippling at
+    // 0.00 ms GPU / 0 B VRAM. Every knob stays overridable via `LARP_FSR_*`.
+    let is_fsr31 = running_version.is_some_and(|v| v.starts_with("3.1"));
+    let specs: [(&str, u64, f32, f32, Option<f32>); 5] = [
+        ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0, None),
+        ("LARP_FSR_REACTIVE_SCALE", KEY_REACTIVENESS_SCALE, 0.0, 4.0, if is_fsr31 { Some(0.35) } else { None }),
         ("LARP_FSR_SHADING_CHANGE_SCALE", KEY_SHADING_CHANGE_SCALE, 0.0, 4.0, None),
         ("LARP_FSR_ACCUMULATION_PER_FRAME", KEY_ACCUMULATION_ADDED_PER_FRAME, 0.05, 1.0, None),
         ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0, None),
     ];
-    for &(env_name, key, min_v, max_v, default_val) in SPECS {
+    for &(env_name, key, min_v, max_v, default_val) in &specs {
         let (mut val, source) = match std::env::var(env_name) {
             Ok(raw) => match parse_clamped_f32(&raw, min_v, max_v) {
                 Some(v) => (v, "env"),
@@ -130,11 +130,10 @@ fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context) {
                     continue;
                 }
             },
-            Err(_) if anti_ghost_defaults => match default_val {
+            Err(_) => match default_val {
                 Some(v) => (v, "bta6_default"),
                 None => continue,
             },
-            Err(_) => continue,
         };
         let desc = ConfigureKeyValue {
             header: Header::new(ffx::CONFIGURE_UPSCALE_KEYVALUE),
@@ -398,8 +397,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
-    apply_tuning_overrides(api, &mut context);
     let running = ffx::provider(&mut context);
+    apply_tuning_overrides(api, &mut context, running.as_deref());
     tracing::info!(
         flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),

@@ -640,15 +640,21 @@ fn scheduler() -> Option<&'static Scheduler> {
                 },
                 |n| n.clamp(1, 64),
             );
+        let express_on = express_worker_enabled();
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
+                let express = bta6_hydration::streaming::is_express_worker(i, workers, express_on);
                 std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .name(if express {
+                        "dstorage 0 (express)".to_owned()
+                    } else {
+                        format!("dstorage {i}")
+                    })
+                    .spawn(move || work(scheduler, express))
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::debug!(workers = started, express = express_on && workers >= 2, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -680,8 +686,45 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Opt-out toggle (`LARP_DSTORAGE_ZLIB_RECLAIM`, default ON): tightens per-thread
+/// DirectStorage bounce/decompression buffer retention under `Tight` (`128 KiB`)
+/// and `Drain` (`0 B`) VRAM/WDDM pressure so steady-state RAM drops cleanly after
+/// world loads (Issue #5).
+fn zlib_reclaim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_DSTORAGE_ZLIB_RECLAIM").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        );
+        tracing::info!(on, "dstorage: pressure-triggered bounce/zlib RAM reclamation (LARP_DSTORAGE_ZLIB_RECLAIM)");
+        on
+    })
+}
+
+/// Opt-out toggle (`LARP_DSTORAGE_EXPRESS_WORKER`, default ON): dedicates
+/// worker 0 (when >= 2 workers exist; zero extra threads, 0 MB VRAM/RAM) to
+/// prefer `High` / `Realtime` streaming queues (road/collision/SLOD geometry)
+/// ahead of background mip streams, preventing high-speed map pop-in on 4-6c
+/// CPUs while still helping normal/low queues whenever high-priority queues
+/// are empty.
+fn express_worker_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_DSTORAGE_EXPRESS_WORKER").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        );
+        tracing::info!(on, "dstorage: high-priority express streaming worker (LARP_DSTORAGE_EXPRESS_WORKER)");
+        on
+    })
+}
+
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// When `express` is true, worker 0 drains `High`/`Realtime` queues (`class >= 2`)
+/// first so high-speed world/road streaming never starves behind low-priority
+/// background reads on 4–6 core CPUs (falling back to normal scheduling when idle).
+fn work(scheduler: &'static Scheduler, express: bool) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
@@ -695,7 +738,12 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let next = if express {
+            lanes.start_express().or_else(|| lanes.start())
+        } else {
+            lanes.start()
+        };
+        let Some(mut job) = next else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -763,6 +811,46 @@ impl Lanes {
             })
             .min()?;
         (now().saturating_sub(first) >= BARRIER_AGE_US).then_some(id)
+    }
+
+    /// Express fast-path for worker 0: picks any ready `High` or `Realtime`
+    /// (`class >= 2`) request that fits the staging budget so road/map geometry
+    /// streaming at high speed never waits behind low-priority texture bursts.
+    /// Returns `None` when no high-priority read is ready (caller falls back to
+    /// ordinary [`start`]).
+    fn start_express(&mut self) -> Option<Job> {
+        let staged = self.staged;
+        let staging = self.staging;
+        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let id = self
+            .lanes
+            .iter()
+            .filter(|(_, l)| l.class >= 2)
+            .filter_map(|(&id, l)| {
+                let (seq, req, _, _) = l.reads.front()?;
+                fits(staging_bytes(req)).then_some((std::cmp::Reverse(l.class), *seq, id))
+            })
+            .min()
+            .map(|(_, _, id)| id)?;
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let req_staging = staging_bytes(&request);
+        lane.running.insert(seq, request.address_destination());
+        self.staged += req_staging;
+        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        lane.clock = lane.clock.saturating_add(size);
+        self.clock[class] = self.clock[class].saturating_add(size.saturating_mul(COST[class]));
+        self.now = self.now.max(self.clock[class]);
+        self.lane_now[class] = self.lane_now[class].max(lane.clock);
+        Some(Job {
+            lane: id,
+            seq,
+            request,
+            into,
+            staging: req_staging,
+            queued,
+        })
     }
 
     fn start(&mut self) -> Option<Job> {
@@ -1363,9 +1451,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                const TLS_BOUNCE_MAX: usize = 4 << 20;
-                const TLS_BOUNCE_TRIM: usize = 512 << 10;
-                if size <= TLS_BOUNCE_MAX {
+                let trim_cap = bta6_hydration::streaming::tls_bounce_trim_bytes(
+                    larp_gpu::cardmem::vram_pressure_tier(),
+                    zlib_reclaim_enabled(),
+                );
+                if size <= bta6_hydration::streaming::TLS_BOUNCE_MAX {
                     thread_local! {
                         static BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
                     }
@@ -1375,9 +1465,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                         if res.is_ok() {
                             out.copy_from_slice(&data[..size]);
                         }
-                        if data.capacity() > TLS_BOUNCE_TRIM {
+                        if data.capacity() > trim_cap {
                             data.clear();
-                            data.shrink_to(TLS_BOUNCE_TRIM);
+                            data.shrink_to(trim_cap);
                         }
                         res.map(|()| size)
                     })
@@ -2055,5 +2145,33 @@ mod queue_tests {
         let written = inflate_libdeflate(&padded, &mut out)
             .expect("libdeflate fallback to zlib-rs must rescue valid zlib stream");
         assert_eq!(&out[..written], b"BTA6-BVH4-OK");
+    }
+
+    #[test]
+    fn express_worker_prioritizes_high_and_realtime_queues_then_falls_back_cleanly() {
+        let mut lanes = test_lanes(32 << 20);
+        // Priority classes: -1=Low(0), 0=Normal(1), 1=High(2), 2=Realtime(3).
+        lanes.lanes.insert(1, Lane::new(-1, 16)); // Low
+        lanes.lanes.insert(2, Lane::new(0, 16)); // Normal
+        lanes.lanes.insert(3, Lane::new(1, 16)); // High (map/road geometry)
+        lanes.lanes.insert(4, Lane::new(2, 16)); // Realtime
+        push_read(&mut lanes, 1, 1 << 20);
+        push_read(&mut lanes, 2, 1 << 20);
+        push_read(&mut lanes, 3, 1 << 20);
+        push_read(&mut lanes, 4, 1 << 20);
+
+        // Express picks Realtime first, then High, then returns None so worker falls back to Normal/Low.
+        let j1 = lanes.start_express().expect("realtime picked first");
+        assert_eq!(j1.lane, 4);
+        lanes.finish(&j1, Ok(()));
+
+        let j2 = lanes.start_express().expect("high picked second");
+        assert_eq!(j2.lane, 3);
+        lanes.finish(&j2, Ok(()));
+
+        assert!(lanes.start_express().is_none());
+        let j3 = lanes.start().expect("fallback serves normal/low queues");
+        assert!(j3.lane == 1 || j3.lane == 2);
+        lanes.finish(&j3, Ok(()));
     }
 }

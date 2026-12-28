@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -196,19 +196,21 @@ struct Clock {
     first: u64,
 }
 
-/// Opt-out toggle (`LARP_FG_DISPLAY_CAP`, default ON): when Frame Generation is
-/// actively generating (`mult > 1`), paces native frames at `interval * mult` so
-/// the configured `frame_rate` cap (e.g. 60 FPS) locks **displayed** FPS instead
-/// of overshooting to 70–85+ FPS on a 60 Hz monitor (menus stay at full 60 FPS).
+/// Opt-in toggle (`LARP_FG_DISPLAY_CAP=1`, default OFF): when enabled and Frame
+/// Generation is actively generating (`mult > 1`), paces native frames at
+/// `interval * mult` so `frame_rate = 60` locks displayed FPS to 60 (30 native).
+/// Default OFF keeps native frames unthrottled (better 1% low, lower input
+/// latency, cleaner motion vectors) while `xefg.rs` enforces the post-FG safety
+/// ceiling natively inside XeLL (`LARP_FG_MAX_FPS`).
 fn fg_display_cap_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !matches!(
+        let on = matches!(
             std::env::var("LARP_FG_DISPLAY_CAP").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+            Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES")
         );
-        if !on {
-            tracing::info!("frame pacing: post-FG display FPS cap disabled (LARP_FG_DISPLAY_CAP=0)");
+        if on {
+            tracing::info!("frame pacing: strict post-FG display FPS cap enabled (LARP_FG_DISPLAY_CAP=1)");
         }
         on
     })
@@ -226,13 +228,9 @@ fn live_fg_display_multiplier() -> u32 {
     1
 }
 
-fn effective_clock_interval(base: Duration, fg_mult: u32, cap_enabled: bool) -> (Duration, u32) {
-    if cap_enabled && fg_mult > 1 {
-        (base.saturating_mul(fg_mult), fg_mult)
-    } else {
-        (base, 1)
-    }
-}
+use bta6_hydration::pacing::{
+    effective_clock_interval, parse_menu_cap_env, update_menu_state,
+};
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
@@ -264,16 +262,70 @@ fn paced_start(previous: Option<Instant>, interval: Duration, now: Instant) -> I
 /// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
+static UNLIMITED: AtomicBool = AtomicBool::new(false);
+
+static LAST_ORIGIN_DRAWN: AtomicU64 = AtomicU64::new(0);
+static MENU_LOW_STREAK: AtomicU64 = AtomicU64::new(0);
+static IN_MENU_CAP: AtomicBool = AtomicBool::new(false);
+
+fn menu_cap_interval() -> Option<Duration> {
+    static INTERVAL: OnceLock<Option<Duration>> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let raw = std::env::var("LARP_MENU_CAP").ok();
+        parse_menu_cap_env(raw.as_deref())
+    })
+}
+
+/// True when `unlimited` mode should yield to a healthy menu cap (frozen/pause
+/// screens) so the GPU stays cool instead of bursting to 240+ FPS.
+fn unlimited_menu_cap_active() -> Option<Duration> {
+    if is_unlimited() && IN_MENU_CAP.load(Ordering::Acquire) {
+        menu_cap_interval()
+    } else {
+        None
+    }
+}
+
+/// Enables or disables completely unlocked frame pacing (`frame_rate = unlimited`).
+/// Also synchronizes XeLL's optional FG safety ceiling via [`crate::xefg::set_unlimited`].
+pub fn set_unlimited(on: bool) {
+    let prev = UNLIMITED.swap(on, Ordering::Release);
+    if prev != on {
+        tracing::info!(unlimited = on, "frame pacing: unlimited FPS mode updated");
+    }
+    crate::xefg::set_unlimited(on);
+}
+
+/// True when `frame_rate = unlimited` is active (bypasses layer frame wait & pacer).
+pub fn is_unlimited() -> bool {
+    UNLIMITED.load(Ordering::Acquire)
+}
 
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
-/// emitted during the same settings commit (#219).
+/// emitted during the same settings commit (#219). Passing `Some(0)` enables
+/// completely unlocked `unlimited` mode.
 pub fn apply_live_fps(fps: Option<u32>) {
-    let Some(fps) = fps.filter(|&f| f > 0) else {
-        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
-        LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
-        return;
-    };
+    match fps {
+        Some(0) => {
+            LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+            LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+            set_unlimited(true);
+            *PACER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            tracing::info!("frame interval: applied live unlimited FPS (all software limiters unlocked)");
+            return;
+        }
+        None => {
+            LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+            LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+            set_unlimited(false);
+            return;
+        }
+        Some(_) => {
+            set_unlimited(false);
+        }
+    }
+    let fps = fps.unwrap();
     let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
     let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
     LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
@@ -424,11 +476,29 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let menu_cap = unlimited_menu_cap_active();
+    let unlimited = is_unlimited() && menu_cap.is_none();
+    let (mut tick, mut wait) = if unlimited {
+        (last(kind).load(Ordering::Relaxed).saturating_add(1), Duration::ZERO)
+    } else if let Some(cap_iv) = menu_cap {
+        // Healthy 60 FPS pace on Pause/Menu screens while `unlimited` is on.
+        let now = Instant::now();
+        let prev = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        let w = paced_start(prev, cap_iv, now).saturating_duration_since(now);
+        (last(kind).load(Ordering::Relaxed).saturating_add(1), w)
+    } else {
+        next_tick(kind)
+    };
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let interval = clock_interval();
+    let interval = if unlimited {
+        Duration::ZERO
+    } else if let Some(cap_iv) = menu_cap {
+        cap_iv
+    } else {
+        clock_interval()
+    };
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
+    let _timed = crate::framewaits::call(if !unlimited && menu_cap.is_none() && limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -438,12 +508,14 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && even_pacing() && limit >= interval;
+    let even = !unlimited && menu_cap.is_none() && origin && even_pacing() && limit >= interval;
     if even {
         let last = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         wait = paced_start(last, interval, now).saturating_duration_since(now);
-    } else if limit >= wait
+    } else if !unlimited
+        && menu_cap.is_none()
+        && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
@@ -451,9 +523,11 @@ pub(crate) extern "system" fn wait(
     }
     // Smooth Frame Pacing (#2566, LARP_FRAME_PACING): adaptive blocking-flip
     // hold when GPU/CPU-bound below the title's cap; automatically suspends
-    // while DLSS/FSR/XeSS Frame Generation is active.
+    // while DLSS/FSR/XeSS Frame Generation or `unlimited` mode is active.
     let fg_active = crate::dlssfg::running().is_some() || crate::xefg::presents();
-    let adaptive_flip = kind == FLIP
+    let adaptive_flip = !unlimited
+        && menu_cap.is_none()
+        && kind == FLIP
         && limit >= interval
         && framepace::enabled()
         && !fg_active;
@@ -483,7 +557,7 @@ pub(crate) extern "system" fn wait(
             }
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
-        if even {
+        if even || (menu_cap.is_some() && origin) {
             let mut last = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
             *last = Some(paced_start(*last, interval, Instant::now()));
         }
@@ -497,6 +571,14 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        // Track frozen/Pause/Menu screens so `unlimited` caps menus cleanly at 60 FPS
+        // and releases immediately on the first 3D world frame.
+        let drawn_now = crate::draw::drawn();
+        let prev_drawn = LAST_ORIGIN_DRAWN.swap(drawn_now, Ordering::Relaxed);
+        let mut streak = MENU_LOW_STREAK.load(Ordering::Relaxed);
+        let in_menu = update_menu_state(prev_drawn, drawn_now, &mut streak);
+        MENU_LOW_STREAK.store(streak, Ordering::Relaxed);
+        IN_MENU_CAP.store(in_menu, Ordering::Release);
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
@@ -619,5 +701,33 @@ mod tests {
         );
         // Opt-out LARP_FG_DISPLAY_CAP=0 keeps native interval untouched.
         assert_eq!(effective_clock_interval(SIXTIETH, 2, false), (SIXTIETH, 1));
+    }
+
+    #[test]
+    fn live_fps_zero_toggles_unlimited_mode_cleanly() {
+        apply_live_fps(Some(0));
+        assert!(is_unlimited());
+        apply_live_fps(Some(60));
+        assert!(!is_unlimited());
+        apply_live_fps(None);
+        assert!(!is_unlimited());
+    }
+
+    #[test]
+    fn menu_cap_engages_after_low_draw_streak_and_releases_on_first_world_frame() {
+        let mut streak = 0;
+        let mut drawn = 10_000;
+        for _ in 0..7 {
+            let next = drawn + 11;
+            assert!(!update_menu_state(drawn, next, &mut streak));
+            drawn = next;
+        }
+        // 8th consecutive low-draw frame engages healthy 60 FPS menu cap.
+        let next = drawn + 11;
+        assert!(update_menu_state(drawn, next, &mut streak));
+        drawn = next;
+        // First 3D world frame (>= 350 draws) releases immediately to unlimited.
+        assert!(!update_menu_state(drawn, drawn + 2_500, &mut streak));
+        assert_eq!(streak, 0);
     }
 }

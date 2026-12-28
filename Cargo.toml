@@ -10,6 +10,10 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+# Sovereign BTA6 crates
+bta6-calibration = { path = "crates/bta6-calibration" }
+bta6-hydration = { path = "crates/bta6-hydration" }
+
 # Internal crates
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }

@@ -1,0 +1,10 @@
+[package]
+name = "bta6-calibration"
+description = "Sovereign BTA6 Single Source of Truth for 4x3x2 hardware auto-calibration, valid enum bounds, and zero-placebo/anti-inversion settings.ini audit rules."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]

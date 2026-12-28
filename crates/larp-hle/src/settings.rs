@@ -234,12 +234,22 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => {
+            let trimmed = text.trim();
+            if s.key == "frame_rate"
+                && (trimmed.eq_ignore_ascii_case("unlimited")
+                    || trimmed.eq_ignore_ascii_case("off")
+                    || trimmed == "0")
+            {
+                Some(0.0)
+            } else {
+                trimmed
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|r| (1..=1000).contains(r))
+                    .map(f64::from)
+            }
+        }
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
@@ -968,19 +978,37 @@ pub unsafe fn applying(block: *mut u8) {
                 if first {
                     o.title = Some(was);
                 }
+                let block_v = if o.def.key == "frame_rate" && v <= 0.0 {
+                    // Keep title's internal timer divisor strictly positive while
+                    // unlocking the layer's frame wait and XeLL ceiling completely.
+                    larp_gpu::frame::set_unlimited(true);
+                    crate::population::set_target_fps(Some(0));
+                    240.0
+                } else {
+                    if o.def.key == "frame_rate" {
+                        larp_gpu::frame::set_unlimited(false);
+                        crate::population::set_target_fps(Some(v.round() as u32));
+                    }
+                    v
+                };
                 // SAFETY: as above, and writable (the caller).
-                unsafe { put(block, o.def.target, v) };
+                unsafe { put(block, o.def.target, block_v) };
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
                         o.def.key,
-                        o.number(v),
+                        if o.def.key == "frame_rate" && v <= 0.0 {
+                            "unlimited".to_owned()
+                        } else {
+                            o.number(v)
+                        },
                         o.number(was)
                     ));
                 }
-                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
+                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != block_v {
                     println!(
-                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
+                        "frame rate     the title's settings held a cap of {was} frames a second: made {} (LARP_FRAME_RATE)",
+                        if v <= 0.0 { "unlimited".to_owned() } else { format!("{v}") }
                     );
                 }
             }
@@ -1235,17 +1263,26 @@ pub unsafe fn asking(manager: usize) {
         } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
+            let is_unlimited_fps = o.def.key == "frame_rate" && v <= 0.0;
+            let block_v = if is_unlimited_fps { 240.0 } else { v };
             // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
+            unsafe { put(block, o.def.target, block_v) };
+            given.push(format!(
+                "{}={}",
+                o.def.key,
+                if is_unlimited_fps { "unlimited".to_owned() } else { o.number(v) }
+            ));
             if o.def.key == "frame_rate" {
-                live_frame_rate = Some(Some(v.round() as u32));
+                let fps = if is_unlimited_fps { 0 } else { v.round() as u32 };
+                live_frame_rate = Some(Some(fps));
+                crate::population::set_target_fps(Some(fps));
             }
             if is_draw_scale_controlled(o.def.key) && pick.is_none() {
                 recalc_draw_scale = true;
             }
         } else if o.def.key == "frame_rate" {
             live_frame_rate = Some(None);
+            crate::population::set_target_fps(None);
         }
     }
     if recalc_draw_scale {

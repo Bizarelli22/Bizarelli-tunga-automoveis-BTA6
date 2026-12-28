@@ -292,13 +292,69 @@ unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
 }
 
 /// The running context: XeSS FG's and XeLL's, the present id both carry, the flags it was made with.
+/// Safe post-FG displayed FPS ceiling enforced natively inside XeLL
+/// (`LARP_FG_MAX_FPS`, default `120`; `0`/`off` disables). Prevents runaway
+/// frame-generation bursts in light scenes/interiors (e.g. 180-300+ generated
+/// FPS saturating the proxy swap chain) without throttling normal 35-55 FPS
+/// native gameplay or fighting a second software pacer.
+const DEFAULT_FG_MAX_FPS: u32 = 120;
+const FG_ERROR_COOLDOWN_FRAMES: u32 = 30;
+
+fn fg_max_fps_env_explicit() -> bool {
+    std::env::var("LARP_FG_MAX_FPS")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn fg_max_fps() -> u32 {
+    static MAX: OnceLock<u32> = OnceLock::new();
+    *MAX.get_or_init(|| match std::env::var("LARP_FG_MAX_FPS").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => 0,
+        Some(v) if !v.is_empty() => v.parse::<u32>().ok().map_or(DEFAULT_FG_MAX_FPS, |n| {
+            if n == 0 { 0 } else { n.clamp(60, 360) }
+        }),
+        _ => DEFAULT_FG_MAX_FPS,
+    })
+}
+
+/// Minimum displayed-frame interval (microseconds) passed to `XeLL` so
+/// generated output never exceeds `fg_max_fps` while keeping native rates free.
+/// Empirically verified on `libxell.dll` + `libxess_fg.dll`: XeLL internally
+/// multiplies `minimum_interval_us` by the active FG multiplier, so passing
+/// `1_000_000 / fg_max_fps` caps **displayed** FPS at `fg_max_fps` (e.g. `8333`
+/// -> `120` displayed FPS = up to `60` native FPS at 2x, `30` native at 4x).
+fn xell_min_interval_us(fg_max_fps: u32, multiplier: u32) -> u32 {
+    if fg_max_fps == 0 || multiplier <= 1 {
+        return 0;
+    }
+    (1_000_000u64 / u64::from(fg_max_fps)) as u32
+}
+
+/// Live-updates XeLL's `minimum_interval_us` when `frame_rate = unlimited` is
+/// toggled at runtime: releases XeLL's default 120 FPS safety cap (`0`) unless
+/// the user explicitly pinned `LARP_FG_MAX_FPS` via environment variable.
+pub(crate) fn set_unlimited(on: bool) {
+    let mut running = held();
+    let Some(r) = running.as_mut() else { return };
+    let Some(api) = api() else { return };
+    let target_fps = if on && !fg_max_fps_env_explicit() { 0 } else { fg_max_fps() };
+    let min_interval_us = xell_min_interval_us(target_fps, r.actual_mult);
+    // SAFETY: live XeLL context; bit 0 keeps low-latency mode enabled.
+    unsafe { (api.xell_sleep_mode)(r.xell, &SleepParams { minimum_interval_us: min_interval_us, bits: 1 }) };
+    tracing::info!(unlimited = on, fg_max_fps = target_fps, xell_min_interval_us = min_interval_us, "XeSS frame generation: updated XeLL ceiling");
+}
+
 struct Running {
     fg: Handle,
     xell: Handle,
     id: u32,
     flags: u32,
+    actual_mult: u32,
     enabled: bool,
     tagged: bool,
+    /// Frames remaining to hold FG paused after a `frame_gen_result < 0` error
+    /// so a stressed swap chain recovers cleanly instead of retrying every frame.
+    error_cooldown: u32,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     meter: Meter,
@@ -457,6 +513,19 @@ pub(crate) fn swap_chain(
     }
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
+    // Apply single-pacer FG safety ceiling inside XeLL so light interiors/menus
+    // cannot burst past `LARP_FG_MAX_FPS` (default 120) while leaving native
+    // gameplay unthrottled (and completely unlocked when `frame_rate = unlimited`).
+    let max_fps = if crate::frame::is_unlimited() && !fg_max_fps_env_explicit() {
+        0
+    } else {
+        fg_max_fps()
+    };
+    let min_interval_us = xell_min_interval_us(max_fps, actual);
+    if min_interval_us > 0 {
+        // SAFETY: live XeLL context; bit 0 keeps low-latency mode enabled.
+        unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: min_interval_us, bits: 1 }) };
+    }
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
@@ -469,10 +538,23 @@ pub(crate) fn swap_chain(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
         most = props.max_supported_interpolations.saturating_add(1),
-        multiplier = interpolated.saturating_add(1),
+        multiplier = actual,
+        fg_max_fps = max_fps,
+        xell_min_interval_us = min_interval_us,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        actual_mult: actual,
+        enabled: false,
+        tagged: false,
+        error_cooldown: 0,
+        slept: None,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -516,6 +598,12 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    if r.error_cooldown > 0 {
+        r.error_cooldown -= 1;
+        let _ = crate::dlssfg::take_for_xefg();
+        set_enabled(api, r, false);
+        return None;
+    }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
@@ -641,6 +729,7 @@ pub(crate) fn after_present() {
         if SAID.fetch_add(1, Relaxed) < 20 {
             tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         }
+        r.error_cooldown = FG_ERROR_COOLDOWN_FRAMES;
         set_enabled(api, r, false);
         return;
     }
@@ -649,5 +738,22 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xell_safety_ceiling_caps_displayed_fps_because_xell_scales_by_multiplier() {
+        // 120 displayed FPS ceiling -> 8,333 us per displayed frame (XeLL scales x2 -> 60 native, x4 -> 30 native).
+        assert_eq!(xell_min_interval_us(120, 2), 8_333);
+        assert_eq!(xell_min_interval_us(120, 4), 8_333);
+        // 90 displayed FPS ceiling -> 11,111 us per displayed frame.
+        assert_eq!(xell_min_interval_us(90, 2), 11_111);
+        // Disabled (0) or non-FG multiplier (<= 1) imposes no XeLL wait interval.
+        assert_eq!(xell_min_interval_us(0, 2), 0);
+        assert_eq!(xell_min_interval_us(120, 1), 0);
     }
 }

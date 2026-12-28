@@ -358,16 +358,9 @@ pub struct SettingsAuditReport {
     pub fixable: bool,
 }
 
-fn is_4k_resolution(resolution: &str) -> bool {
-    resolution
-        .split_once(['x', 'X'])
-        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
-        .is_some_and(|(w, h)| w >= 3840 || h >= 2160)
-}
-
 /// Read-only audit of `settings.ini` against duplicate keys and known crash/bleed
-/// traps for the active console profile and resolution (e.g. 4K + Series S,
-/// `rt_local_shadows >= high`, `local_shadow_quality = ultra` in 4K).
+/// traps for the active console profile and resolution (delegated to the shared
+/// sovereign `bta6-calibration` Single Source of Truth).
 pub fn audit_settings_ini(
     data_dir: &Path,
     console: &str,
@@ -383,50 +376,11 @@ pub fn audit_settings_ini(
         }
     }
     let vals = parse(&text);
-    let mut risky_issues = Vec::new();
-    let is_4k = is_4k_resolution(resolution);
-    if is_4k && console == "series-s" {
-        risky_issues.push(
-            "4K com perfil Series S pode crashar nativamente — troque o Console para Series X (12+ GB VRAM)."
-                .to_owned(),
-        );
-    }
-    if matches!(
-        vals.get("rt_local_shadows").map(String::as_str),
-        Some("high" | "ultra")
-    ) {
-        risky_issues.push(
-            "rt_local_shadows = high/ultra causa crash nativo conhecido — reduza para medium ou low."
-                .to_owned(),
-        );
-    }
-    if is_4k && vals.get("local_shadow_quality").map(String::as_str) == Some("ultra") {
-        risky_issues.push(
-            "local_shadow_quality = ultra em 4K causa crash nativo — reduza para high.".to_owned(),
-        );
-    }
-    if console == "series-s"
-        && vals.get("global_illumination_quality").map(String::as_str) == Some("ultra")
-    {
-        risky_issues.push(
-            "global_illumination_quality = ultra no Series S causa vazamento de luz azul — reduza para high."
-                .to_owned(),
-        );
-    }
-    if vals
-        .get("manual_mip_bias")
-        .and_then(|v| v.parse::<f32>().ok())
-        .is_some_and(|v| v < 0.0)
-    {
-        risky_issues.push(
-            "manual_mip_bias negativo gera double-bias com FSR/XeSS/DLSS (fios desfiando/cintilação) — deixe em Auto."
-                .to_owned(),
-        );
-    }
-    let fixable = !duplicate_keys.is_empty() || !risky_issues.is_empty();
+    let outcome = bta6_calibration::audit::evaluate_settings(&vals, console, resolution);
+    let fixable = !duplicate_keys.is_empty() || !outcome.risky_issues.is_empty();
     Ok(SettingsAuditReport {
         duplicate_keys,
-        risky_issues,
+        risky_issues: outcome.risky_issues,
         fixable,
     })
 }
@@ -444,29 +398,8 @@ pub fn sanitize_settings_ini(
         atomic_write(&ini.with_extension("ini.bak"), before.as_bytes())?;
     }
     let vals = parse(&before);
-    let mut fixes = Values::new();
-    let is_4k = is_4k_resolution(resolution);
-    if matches!(
-        vals.get("rt_local_shadows").map(String::as_str),
-        Some("high" | "ultra")
-    ) {
-        fixes.insert("rt_local_shadows".into(), "medium".into());
-    }
-    if is_4k && vals.get("local_shadow_quality").map(String::as_str) == Some("ultra") {
-        fixes.insert("local_shadow_quality".into(), "high".into());
-    }
-    if console == "series-s"
-        && vals.get("global_illumination_quality").map(String::as_str) == Some("ultra")
-    {
-        fixes.insert("global_illumination_quality".into(), "high".into());
-    }
-    if vals
-        .get("manual_mip_bias")
-        .and_then(|v| v.parse::<f32>().ok())
-        .is_some_and(|v| v < 0.0)
-    {
-        fixes.insert("manual_mip_bias".into(), DEFAULT.into());
-    }
+    let mut fixes = bta6_calibration::audit::evaluate_settings(&vals, console, resolution)
+        .recommended_fixes;
     // Rewriting deduplicates every key present in `fixes` plus all duplicate lines
     // via a canonical pass over parsed keys.
     for (k, v) in &vals {
@@ -486,18 +419,20 @@ mod tests {
         fs::create_dir_all(ini.parent().unwrap()).unwrap();
         fs::write(
             &ini,
-            "[picture]\nframe_rate = 30\nframe_rate = 60\n[untested]\nrt_local_shadows = ultra\nlocal_shadow_quality = ultra\nmanual_mip_bias = -0.5\n",
+            "[picture]\nframe_rate = 30\nframe_rate = 60\n[untested]\nrt_local_shadows = ultra\nlocal_shadow_quality = ultra\nshadow_alpha_shadow_quality = ultra\nbvh_quality = medium\nmanual_mip_bias = -0.5\n",
         )
         .unwrap();
 
         let report = audit_settings_ini(temp.path(), "series-s", "3840x2160").unwrap();
         assert_eq!(report.duplicate_keys, vec!["frame_rate".to_owned()]);
-        assert!(report.risky_issues.len() >= 4, "{:?}", report.risky_issues);
+        assert!(report.risky_issues.len() >= 6, "{:?}", report.risky_issues);
         assert!(report.fixable);
 
         let cleaned = sanitize_settings_ini(temp.path(), "series-s", "3840x2160").unwrap();
         assert_eq!(cleaned.get("rt_local_shadows").map(String::as_str), Some("medium"));
         assert_eq!(cleaned.get("local_shadow_quality").map(String::as_str), Some("high"));
+        assert_eq!(cleaned.get("shadow_alpha_shadow_quality").map(String::as_str), Some("high"));
+        assert_eq!(cleaned.get("bvh_quality").map(String::as_str), Some("low"));
         assert!(!cleaned.contains_key("manual_mip_bias"));
         assert!(ini.with_extension("ini.bak").is_file());
         let after = audit_settings_ini(temp.path(), "series-x", "3840x2160").unwrap();

@@ -127,13 +127,21 @@ impl Figures {
     }
 
     /// The free space the streamed textures' heaps are held at while the
-    /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// use is near the target (`crate::mips` `Store::trim`): shrinks elastically
+    /// under `OnDemand` / `Tight` / `Drain` pressure so 6-8 GB cards reclaim up
+    /// to 192 MiB of idle heap headroom without touching visible texture quality.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for_state(self.budget, vram_state())
     }
 }
+
+pub(crate) use bta6_hydration::vram::VramState;
+use bta6_hydration::vram::{
+    self as hydration_vram, POST_DRAIN_GROWTH_HOLD_MS,
+    next_vram_state, reserve_for_state, unplanned_shared_bytes,
+};
+#[cfg(test)]
+use bta6_hydration::vram::{RESERVE_TIGHT, should_drain_vram};
 
 /// The least margin between the budget and the target. (A sixteenth of the
 /// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
@@ -141,9 +149,6 @@ impl Figures {
 /// room.)
 /// (Upstream PR #5691.)
 const MARGIN_LEAST: u64 = 160 << 20;
-/// The bounds of [`Figures::reserve`].
-const RESERVE_LEAST: u64 = 256 << 20;
-const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -178,30 +183,9 @@ fn auto_card_headroom_enabled() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_AUTO_CARD_HEADROOM", "adaptive DXGI WDDM anti-paging headroom")
 }
 
-/// Computes a safe effective budget from the OS-reported DXGI budget `system`
-/// when no explicit `--card-budget` was provided (DXVK-inspired safety reserve):
-/// - <= 8.5 GiB (6–8 GB cards, where DXGI already reserves ~1–1.5 GiB for WDDM):
-///   reserve `max(10%, 640 MiB)` (clamped >= 4 GiB if system >= 4 GiB) so the card
-///   retains full texture sharpness instead of staying locked in streaming pressure
-///   level 2 while still protected by WDDM drain recovery.
-/// - 8.5..=13 GiB (10–12 GB cards): reserve `512 MiB`
-/// - > 13 GiB (16–24+ GB cards): reserve `256 MiB`
+#[inline]
 fn auto_effective_budget(system: u64) -> u64 {
-    const MIB: u64 = 1 << 20;
-    const GIB: u64 = 1 << 30;
-    if !auto_card_headroom_enabled() || system == 0 {
-        return system;
-    }
-    if system <= (85 * GIB) / 10 {
-        let by_pct = (system / 100) * 90;
-        let by_fixed = system.saturating_sub(640 * MIB);
-        let floor = system.min(4096 * MIB);
-        by_pct.min(by_fixed).max(floor)
-    } else if system <= 13 * GIB {
-        system.saturating_sub(512 * MIB)
-    } else {
-        system.saturating_sub(256 * MIB)
-    }
+    hydration_vram::auto_effective_budget(system, auto_card_headroom_enabled())
 }
 
 /// Opt-out toggle (`LARP_VRAM_DRAIN_RECOVER`, default ON) for detecting WDDM
@@ -222,106 +206,9 @@ static DRAIN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static DRAIN_EVENTS: AtomicU64 = AtomicU64::new(0);
 static LAST_DRAIN_FRAME: AtomicU64 = AtomicU64::new(0);
 
-/// 4-state VRAM pressure machine translated from PengVIn's `pager_vram.rs`
-/// (`Open / OnDemand / Tight / Drain` + `Growth` 1s pause / 3s slow ramp) to
-/// Windows DXGI WDDM (`LOCAL` + `NON_LOCAL` segments).
-///
-/// Prevents the binary drain-lock hysteresis where WDDM demotes hot surfaces
-/// to PCIe shared memory and elastic growth immediately re-consumes freed
-/// headroom before demoted pages can re-promote back into local VRAM.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VramState {
-    Open = 0,
-    OnDemand = 1,
-    Tight = 2,
-    Drain = 3,
-}
-
-impl VramState {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Open,
-            1 => Self::OnDemand,
-            2 => Self::Tight,
-            _ => Self::Drain,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "Open",
-            Self::OnDemand => "OnDemand",
-            Self::Tight => "Tight",
-            Self::Drain => "Drain",
-        }
-    }
-}
-
 static VRAM_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(VramState::Open as u8);
 static LAST_SHARED_MB: AtomicU64 = AtomicU64::new(0);
 static GROWTH_UNLOCK_MS: AtomicU64 = AtomicU64::new(0);
-
-/// Cooldown (ms) after leaving `Drain` before elastic streaming growth may
-/// resume (PengVIn `Growth::paused` 1s recovery floor, adapted for WDDM
-/// re-promotion stability).
-const POST_DRAIN_GROWTH_HOLD_MS: u64 = 1_500;
-
-/// Pure decision function for WDDM drain/recovery mode (inspired by PengVIn's
-/// `Pressure::Drain` state machine): triggers when local VRAM crosses 94% of
-/// effective budget, or when shared (non-local PCIe) usage surges by >= 384 MiB
-/// above steady baseline while local VRAM is above 82% of budget.
-fn should_drain_vram(local_used: u64, budget: u64, shared_used: u64, shared_baseline: u64) -> bool {
-    if budget == 0 {
-        return false;
-    }
-    if local_used >= (budget / 100) * 94 {
-        return true;
-    }
-    const SHARED_SURGE: u64 = 384 << 20;
-    shared_baseline != u64::MAX
-        && shared_used > shared_baseline.saturating_add(SHARED_SURGE)
-        && local_used >= (budget / 100) * 82
-}
-
-/// Pure 4-state hysteresis transition for Windows WDDM VRAM pressure.
-/// - Enters `Drain` immediately on local cliff (>=94%) or PCIe shared surge.
-/// - Exits `Drain` -> `Tight` only once local drops <= 86% AND shared surge
-///   cools below +192 MiB (leaving genuine room for WDDM re-promotion).
-/// - Holds `Tight` above 86% local or +192 MiB shared; `OnDemand` at 78..86%;
-///   `Open` below 78% with calm shared usage.
-fn next_vram_state(
-    prev: VramState,
-    local_used: u64,
-    budget: u64,
-    shared_used: u64,
-    shared_baseline: u64,
-) -> VramState {
-    if budget == 0 {
-        return VramState::Open;
-    }
-    if should_drain_vram(local_used, budget, shared_used, shared_baseline) {
-        return VramState::Drain;
-    }
-    const SHARED_COOL: u64 = 192 << 20;
-    let shared_elevated =
-        shared_baseline != u64::MAX && shared_used > shared_baseline.saturating_add(SHARED_COOL);
-    let local_pct = ((u128::from(local_used) * 100) / u128::from(budget)) as u64;
-    if prev == VramState::Drain {
-        // Hysteresis floor: stay in Drain until real headroom exists for WDDM page-in.
-        if local_pct > 86 || shared_elevated {
-            return VramState::Drain;
-        }
-        return VramState::Tight;
-    }
-    if local_pct >= 86 || shared_elevated {
-        VramState::Tight
-    } else if local_pct >= 78 {
-        VramState::OnDemand
-    } else {
-        VramState::Open
-    }
-}
 
 /// Current 4-state WDDM VRAM pressure state.
 pub(crate) fn vram_state() -> VramState {
@@ -375,12 +262,14 @@ fn refresh_look(l: &mut Look) {
         && let Some(f) = l.figures
     {
         LAST_SHARED_MB.store(shared_used >> 20, Relaxed);
+        let planned_pc = crate::hostmem::now().total(crate::hostmem::Place::Pc);
+        let unplanned_shared = unplanned_shared_bytes(shared_used, planned_pc);
         if frame >= 180 && shared_used > 0 {
-            let _ = SHARED_BASELINE.fetch_min(shared_used, Relaxed);
+            let _ = SHARED_BASELINE.fetch_min(unplanned_shared, Relaxed);
         }
         let baseline = SHARED_BASELINE.load(Relaxed);
         let prev = vram_state();
-        let next = next_vram_state(prev, f.used, f.budget, shared_used, baseline);
+        let next = next_vram_state(prev, f.used, f.budget, unplanned_shared, baseline);
         VRAM_STATE.store(next as u8, Relaxed);
         let draining = next == VramState::Drain;
         let was = DRAIN_ACTIVE.swap(draining, Relaxed);
@@ -392,6 +281,8 @@ fn refresh_look(l: &mut Look) {
                 budget_mb = f.budget >> 20,
                 system_mb = f.system >> 20,
                 shared_mb = shared_used >> 20,
+                planned_pc_mb = planned_pc >> 20,
+                unplanned_shared_mb = unplanned_shared >> 20,
                 shared_base_mb = if baseline == u64::MAX { 0 } else { baseline >> 20 },
                 high_prio = crate::residency::high_priority_count(),
                 "card memory: WDDM drain recovery entered (evacuating idle layer heaps to prevent PCIe 8-FPS lock)"
@@ -403,6 +294,8 @@ fn refresh_look(l: &mut Look) {
                 local_mb = f.used >> 20,
                 budget_mb = f.budget >> 20,
                 shared_mb = shared_used >> 20,
+                planned_pc_mb = planned_pc >> 20,
+                unplanned_shared_mb = unplanned_shared >> 20,
                 shared_base_mb = if baseline == u64::MAX { 0 } else { baseline >> 20 },
                 "card memory: WDDM drain recovery exited (headroom restored; holding elastic growth briefly for page-in)"
             );
@@ -785,10 +678,11 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Whether Ray Reconstruction or frame generation (DLSS-G, FSR-FG, or XeSS-FG)
+/// is active and therefore requires `UPSCALER_ROOM` (512 MiB) headroom on cards
+/// under `SHARE_UNDER` ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    crate::rr::ready() || crate::dlssfg::generated_each() > 0 || crate::xefg::on()
 }
 
 fn placement_room() -> u64 {
@@ -960,6 +854,37 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn planned_pc_ram_placement_does_not_trigger_false_wddm_drain() {
+        let mib = 1u64 << 20;
+        let budget = 6400 * mib;
+        let local_healthy = 5700 * mib; // 89% of budget -> Tight, NOT Drain
+        // 360 MiB baseline + 550 MiB intentionally placed in Place::Pc (SAM/ReBAR)
+        let planned_pc = 550 * mib;
+        let shared_total = 910 * mib;
+        let unplanned = unplanned_shared_bytes(shared_total, planned_pc);
+        assert_eq!(unplanned, 360 * mib);
+        assert_eq!(
+            next_vram_state(VramState::Tight, local_healthy, budget, unplanned, 360 * mib),
+            VramState::Tight
+        );
+        // Genuine involuntary WDDM spillover (+400 MiB beyond planned_pc) still enters Drain.
+        let spilled = unplanned_shared_bytes(shared_total + 400 * mib, planned_pc);
+        assert_eq!(
+            next_vram_state(VramState::Tight, local_healthy, budget, spilled, 360 * mib),
+            VramState::Drain
+        );
+    }
+
+    #[test]
+    fn elastic_reserve_reclaims_idle_heap_headroom_under_vram_pressure() {
+        assert_eq!(reserve_for_state(EIGHT_GB_BUDGET, VramState::Open), EIGHT_GB_BUDGET / 16);
+        assert_eq!(reserve_for_state(EIGHT_GB_BUDGET, VramState::OnDemand), EIGHT_GB_BUDGET / 24);
+        assert_eq!(reserve_for_state(EIGHT_GB_BUDGET, VramState::Tight), RESERVE_TIGHT);
+        assert_eq!(reserve_for_state(EIGHT_GB_BUDGET, VramState::Drain), RESERVE_TIGHT);
+        assert!(reserve_for_state(EIGHT_GB_BUDGET, VramState::Open) - RESERVE_TIGHT >= 192 << 20);
+    }
 
     #[test]
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {

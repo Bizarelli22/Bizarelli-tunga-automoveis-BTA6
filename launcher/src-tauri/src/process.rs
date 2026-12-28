@@ -533,7 +533,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
     }
-    if !launch.allow_tearing {
+    let unlimited_fps = saved_settings
+        .get("frame_rate")
+        .is_some_and(|v| v.eq_ignore_ascii_case("unlimited"));
+    if !launch.allow_tearing && !(unlimited_fps && !launch.vsync) {
         child.env("LARP_NO_TEARING", "1");
     }
     if launch.vsync {

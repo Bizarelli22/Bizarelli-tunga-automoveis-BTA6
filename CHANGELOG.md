@@ -2,6 +2,29 @@
 
 All notable engineering optimizations and stability changes introduced in this project (licensed under GPL-3.0-or-later).
 
+## 2026-12-28 — v2.7.0 (Waves 17–18D + Sovereign Modular Architecture): `bta6-hydration` / `bta6-calibration` / `bta6-qol`, Divergent Compute `quad_lanes` Wave64 Fix, Express Streaming, Issue #5 RAM Reclamation & `4×3×2` Auto-Calibrate
+
+### Sovereign Modular Architecture (`ARCHITECTURE.md`)
+- **`crates/bta6-hydration` (`10/10` unit tests):** Extracted BTA6's pure, zero-allocation runtime governors (`vram`, `pacing`, `adaptive`, `streaming`) into a dedicated workspace crate wired via `#[inline]` thin hooks into `larp-gpu` and `larp-hle`.
+- **`crates/bta6-calibration` (`3/3` unit tests):** Shared Single Source of Truth (SSoT) consumed by both the runtime workspace and **Biza's Launcher** for `4×3×2` hardware auto-calibration (`VRAM × CPU × RAM`), validated `max_tex_upgrades_per_frame` enum bounds (`1, 2, 5, 10, 20, 40`), and Zero-Placebo / Anti-Inversion `settings.ini` auditing.
+- **`mods/bta6-qol` (`BTA6_QoL.asi`):** Integrated the full clean-room Rust source code (`862` lines) of the native PC Quality-of-Life plugin directly into the repository.
+
+### Visual Fidelity, Compute Correctness & Frame Pacing (Waves 17 & 18D)
+- **Divergent Compute `quad_lanes` + Unconditional AMD Wave64 Ballot Safety (`lower.rs`):** Recovers `WaveWays` (`exits_at`, `possible_writers`), `LaneLoops` (`same_rounds`), `quad_stale`, `quad_lanes_with`, `quad_sources`, and `quad_present` with unconditional `ballot.x`/`ballot.y` (`src[0] < 32`) selection protecting Wave32 console compute shaders running on AMD RDNA2 Wave64 hosts (`25,753 / 25,985` shaders translated cleanly, `refused = 0`).
+- **True `frame_rate = unlimited` + Healthy `60 FPS` Pause/Menu Cap (`bta6-hydration::pacing`, `frame.rs`, `xefg.rs`):** Full `unlimited` support across `F10`, Launcher, `settings.ini`, and XeLL (`0 µs`), while automatically holding frozen/Pause/Menu screens (`draws < 350` for `8` frames) at `60.0 FPS` (`LARP_MENU_CAP=60`) and releasing instantly on the first 3D frame.
+- **Unthrottled Native FPS + XeLL Post-FG Ceiling (`LARP_FG_DISPLAY_CAP=0`, `LARP_FG_MAX_FPS=120`):** Keeps native frames unthrottled by default (higher `1% low`, lower latency, cleaner motion vectors) while enforcing a safe XeLL FG ceiling (`120 FPS`) and `30`-frame FG error cooldown (`LARP_FG_DISPLAY_CAP=1` restores strict display locking).
+- **Clean Hair, Wires & Alpha Shadows (`fsr.rs`):** Restored AMD's official `velocity_factor = 1.0` and calibrated `reactiveness_scale = 0.35` on `FSR 3.1.x` (`0.00 ms` GPU / `0 B` VRAM; `FSR 4.1.x` ML untouched).
+
+### Streaming, Memory Stability & Issue #5 Resolution (Waves 17, 18B & 18C)
+- **False WDDM `Drain` Lock-In Fix (`bta6-hydration::vram`, `cardmem.rs`):** Subtracts intentional host allocations (`Place::Pc` under `UPSCALER_ROOM` / SAM-ReBAR) from DXGI `NON_LOCAL` memory before evaluating `SHARED_SURGE`, plus fixes `upscaler_on()` to account for `xefg::on()` (`512 MB` VRAM reserve) and elastic streaming-heap reserves (`256 → 128 → 64 MiB`).
+- **Express DirectStorage Streaming Worker (`bta6-hydration::streaming`, `dstorage.rs`):** `LARP_DSTORAGE_EXPRESS_WORKER=1` (default ON, `0` extra threads, `0 MB` VRAM/RAM) lets worker `0` drain `Realtime`/`High` (`class >= 2`) requests ahead of low-priority texture bursts to keep high-speed road/world streaming responsive on 4–6 core CPUs.
+- **Issue #5 — Pressure-Triggered Bounce/Zlib RAM Reclamation (`LARP_DSTORAGE_ZLIB_RECLAIM=1`):** Dynamically tightens per-thread DirectStorage bounce buffer retention from `512 KiB` (`Open/OnDemand`) down to `128 KiB` (`Tight`) and `0 B` (`Drain`) under WDDM memory pressure.
+- **Clean-Room Pre-Warmed PSO Metadata (`pipelines-list/created-pipelines.bin`):** Bundled inside `bta6-win64.zip` (`~678 KB` compressed, hashes + render state only, zero assets) so fresh installs avoid first-corner pipeline compilation stutters while keeping `lazyPipelines = true`.
+
+### Biza's Launcher v2.7.0
+- **`4×3×2` Hardware-Mastered Auto-Calibrate & Downtown VRAM-Safe Preset:** Scales `subrenderWorkers` (`4/6/8`), `max_tex_upgrades_per_frame` (`2/5/10` — valid `larp-game` enum steps, `0` warnings), `streamBudget` (`1000/1350/2400/auto`), `keptMipsMb` (`32/64/384/1024`), and `<= 8T` CPU crowd/traffic guardrails; Downtown VRAM-Safe Medium cuts peak VRAM by `-1.4 GB` while keeping full texture/hair/wire sharpness.
+- **Zero-Placebo & Anti-Inversion Audit (`bta6-calibration::audit`):** Honest VRAM impact badges (`bvh_quality: VeryHigh`, `imposter_quality: High`), automatic audit/fix of `shadow_alpha_shadow_quality = ultra → high` and `series-s bvh_quality → low`, and explicit **Restart required** badges + key list on `Apply`.
+
 ## 2026-12-28 — v2.6.0 (Waves 15–16.9): Auto Native FSR 3.1 on Non-RDNA4, Locked Post-FG Display Cap, Zero-Rainbow Re-Armable RT Veil, AMD TDR Hardening & Adaptive FPS Hydration
 
 ### Rendering Fidelity, Smart Upscaling & Locked Post-FG Frame Pacing

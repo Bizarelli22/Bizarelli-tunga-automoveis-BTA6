@@ -1,0 +1,23 @@
+[package]
+name = "bta6-qol"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "BTA6 Quality of Life Pack (BTA6_QoL.asi) — hot-reloadable PC QoL plugin for ViceHook."
+
+[lib]
+name = "BTA6_QoL"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Build against a local checkout of the open-source ViceHook Rust SDK:
+#   vicehook = { path = "../vicehook/sdk/rust/vicehook" }
+# Or pass `--config 'patch.crates-io.vicehook.path="..."'` when building standalone.
+vicehook = { path = "../vicehook/sdk/rust/vicehook" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

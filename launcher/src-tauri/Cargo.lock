@@ -147,9 +147,10 @@ dependencies = [
 
 [[package]]
 name = "bizas-launcher"
-version = "2.5.0"
+version = "2.7.0"
 dependencies = [
  "anyhow",
+ "bta6-calibration",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -218,6 +219,10 @@ checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
 dependencies = [
  "tinyvec",
 ]
+
+[[package]]
+name = "bta6-calibration"
+version = "0.1.0"
 
 [[package]]
 name = "bumpalo"
