@@ -432,6 +432,11 @@ pub(crate) fn in_loading_screen() -> bool {
     IN_LOADING_SCREEN.load(Ordering::Relaxed)
 }
 
+/// True once the 3D world has settled past the initial loading/RT veil (`1` relaxed atomic load).
+pub(crate) fn world_entered() -> bool {
+    LOADING_WORLD_ENTERED.load(Ordering::Relaxed)
+}
+
 /// Keeps the loading slide over the brief initial `LARP_RT_HOLD_FRAMES` settling
 /// window (~1–2 s on AMD) so the player never sees initial RT-off lighting blotches.
 /// Opt-out via `LARP_LOADING_SETTLE_RT=0`.

@@ -15,6 +15,11 @@
 //!   stipple damping, and FSR 3.1.x temporal smoothing parameters with atomic
 //!   dirty generation tracking and `.ini` persistence.
 
+//! - [`esc_rig`]: Memory-safe `VirtualQuery` probe, `.rdata` vtable guard, top tab bar
+//!   geometry resolver, inline Settings `< >` stepper hit-zones, and lock-free `Esc` hover
+//!   action bridge (`0.00 ms` overhead).
+
+pub mod esc_rig;
 pub mod font;
 pub mod layout;
 pub mod mouse;

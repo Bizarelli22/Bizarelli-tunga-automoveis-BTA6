@@ -15,7 +15,11 @@
 //!   (`LARP_DSTORAGE_ZLIB_RECLAIM`).
 
 pub mod adaptive;
+pub mod copy_slab;
+pub mod diagnostics;
+pub mod owned_slab;
 pub mod pacing;
+pub mod residency;
 pub mod streaming;
 pub mod temporal;
 pub mod vram;

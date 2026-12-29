@@ -74,6 +74,8 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     pub auto_optimize_on_play: bool,
     pub close_on_play: Vec<String>,
+    /// Optional unfocused Alt+Tab FPS cap (`None` = off; `Some(20|30)` = `LARP_BG_CAP`).
+    pub bg_fps_cap: Option<u32>,
 }
 
 impl Default for LaunchOptions {
@@ -113,6 +115,7 @@ impl Default for LaunchOptions {
             mfg_unlocker: PathBuf::new(),
             auto_optimize_on_play: true,
             close_on_play: Vec::new(),
+            bg_fps_cap: None,
         }
     }
 }

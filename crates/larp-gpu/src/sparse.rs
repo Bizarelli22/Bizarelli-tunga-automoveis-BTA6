@@ -76,8 +76,14 @@ use windows::core::Interface;
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
-/// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+/// Pressure-aware idle grace window (us) before an unused mapped sparse chunk is unmapped.
+#[inline]
+fn idle_grace_us() -> u64 {
+    bta6_hydration::vram::sparse_idle_unmap_us(
+        crate::cardmem::vram_state(),
+        bta6_hydration::vram::sparse_fast_unmap_enabled(),
+    )
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -416,7 +422,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                NEXT_IDLE_US.store(front_at, Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -441,15 +447,16 @@ struct Op {
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
+    let idle_us = idle_grace_us();
     let now = if urgent {
         crate::host::now_us()
     } else {
-        let next = NEXT_IDLE_US.load(Ordering::Acquire);
-        if next == u64::MAX {
+        let head_at = NEXT_IDLE_US.load(Ordering::Acquire);
+        if head_at == u64::MAX {
             return;
         }
         let now = crate::host::now_us();
-        if now < next {
+        if now < head_at.saturating_add(idle_us) {
             return;
         }
         now
@@ -481,7 +488,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at.saturating_add(idle_us) > now {
                 break;
             }
             idle.pop_front();
@@ -514,7 +521,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at),
             Ordering::Release,
         );
     }

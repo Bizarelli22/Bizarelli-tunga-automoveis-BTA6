@@ -51,6 +51,26 @@ impl Default for VisualTuning {
 }
 
 impl VisualTuning {
+    /// Clamps every slider into its verified BTA6 safe range (replacing NaN/Inf with defaults).
+    #[inline]
+    pub fn clamped(self) -> Self {
+        let d = Self::default();
+        let clamp = |v: f32, min: f32, max: f32, def: f32| -> f32 {
+            if v.is_finite() { v.clamp(min, max) } else { def }
+        };
+        Self {
+            mask_falloff: clamp(self.mask_falloff, 0.0, 4.0, d.mask_falloff),
+            stipple_damp: clamp(self.stipple_damp, 0.0, 1.0, d.stipple_damp),
+            fsr_reactive_scale: clamp(self.fsr_reactive_scale, 0.05, 1.0, d.fsr_reactive_scale),
+            fsr_shading_scale: clamp(self.fsr_shading_scale, 0.20, 1.50, d.fsr_shading_scale),
+            exposure_ev: clamp(self.exposure_ev, -1.0, 1.0, d.exposure_ev),
+            contrast: clamp(self.contrast, 0.75, 1.25, d.contrast),
+            saturation: clamp(self.saturation, 0.70, 1.35, d.saturation),
+            shadow_lift: clamp(self.shadow_lift, -0.12, 0.12, d.shadow_lift),
+            bypass_compare: self.bypass_compare,
+        }
+    }
+
     /// True when any color/exposure/contrast/saturation/shadow-lift slider is
     /// non-neutral (so the fused `sharpen.rs` compute pass runs even if
     /// `upscaler_sharpening == 0.0`).
@@ -172,40 +192,39 @@ pub fn reset_defaults() {
     set_bypass_compare(false);
 }
 
-/// Loads persisted visual slider values from `path` (if present).
-pub fn load_ini(path: &Path) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
-    };
-    for line in text.lines() {
+/// Parses `visual_tuning.ini` text into a clamped [`VisualTuning`] snapshot
+/// (missing keys inherit verified BTA6 defaults). Single Source of Truth
+/// shared by both `bta6.exe` (`F10 -> Visual & Sombras`) and `BizasLauncher.exe`.
+pub fn parse_ini(text: &str) -> VisualTuning {
+    let mut v = VisualTuning::default();
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with(['#', ';', '[']) {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let Ok(val) = v.trim().parse::<f32>() else { continue };
+        let Some((k, raw)) = line.split_once('=') else { continue };
+        let val_str = raw.split(['#', ';']).next().unwrap_or("").trim();
+        let Ok(val) = val_str.parse::<f32>() else { continue };
         match k.trim() {
-            "mask_falloff" => { set_mask_falloff(val); }
-            "stipple_damp" => { set_stipple_damp(val); }
-            "fsr_reactive_scale" => { set_fsr_reactive_scale(val); }
-            "fsr_shading_scale" => { set_fsr_shading_scale(val); }
-            "exposure_ev" => { set_exposure_ev(val); }
-            "contrast" => { set_contrast(val); }
-            "saturation" => { set_saturation(val); }
-            "shadow_lift" => { set_shadow_lift(val); }
+            "mask_falloff" => v.mask_falloff = val,
+            "stipple_damp" => v.stipple_damp = val,
+            "fsr_reactive_scale" => v.fsr_reactive_scale = val,
+            "fsr_shading_scale" => v.fsr_shading_scale = val,
+            "exposure_ev" => v.exposure_ev = val,
+            "contrast" => v.contrast = val,
+            "saturation" => v.saturation = val,
+            "shadow_lift" => v.shadow_lift = val,
             _ => {}
         }
     }
+    v.clamped()
 }
 
-/// Saves current live visual slider values atomically to `path`.
-pub fn save_ini(path: &Path) -> std::io::Result<()> {
-    let v = current();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let body = format!(
-        "# BTA6 Live Visual & Shadow Tuning (auto-saved by F10 -> Visual & Sombras)\r\n\
+/// Formats a clamped [`VisualTuning`] snapshot as canonical `visual_tuning.ini`.
+pub fn format_ini(v: &VisualTuning) -> String {
+    let v = v.clamped();
+    format!(
+        "# BTA6 Live Visual & Shadow Tuning (synced between F10 -> Visual & Sombras and BizasLauncher)\r\n\
          [visual]\r\n\
          mask_falloff = {:.2}\r\n\
          stipple_damp = {:.2}\r\n\
@@ -223,13 +242,73 @@ pub fn save_ini(path: &Path) -> std::io::Result<()> {
         v.contrast,
         v.saturation,
         v.shadow_lift,
-    );
-    fs::write(path, body)
+    )
+}
+
+/// Reads and parses `visual_tuning.ini` from `path`, returning defaults when absent.
+pub fn read_ini_file(path: &Path) -> VisualTuning {
+    match fs::read_to_string(path) {
+        Ok(text) => parse_ini(&text),
+        Err(_) => VisualTuning::default(),
+    }
+}
+
+/// Writes `v` (clamped) to `path`, creating parent directories as needed.
+pub fn write_ini_file(path: &Path, v: &VisualTuning) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, format_ini(v))
+}
+
+/// Applies a [`VisualTuning`] snapshot to the live atomic state.
+pub fn apply_to_live(v: VisualTuning) {
+    let v = v.clamped();
+    set_mask_falloff(v.mask_falloff);
+    set_stipple_damp(v.stipple_damp);
+    set_fsr_reactive_scale(v.fsr_reactive_scale);
+    set_fsr_shading_scale(v.fsr_shading_scale);
+    set_exposure_ev(v.exposure_ev);
+    set_contrast(v.contrast);
+    set_saturation(v.saturation);
+    set_shadow_lift(v.shadow_lift);
+}
+
+/// Loads persisted visual slider values from `path` (if present).
+pub fn load_ini(path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    apply_to_live(parse_ini(&text));
+}
+
+/// Saves current live visual slider values atomically to `path`.
+pub fn save_ini(path: &Path) -> std::io::Result<()> {
+    write_ini_file(path, &current())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_and_format_ini_clamp_out_of_range_and_round_trip() {
+        let parsed = parse_ini(
+            "[visual]\n\
+             mask_falloff = 9.99 # over\n\
+             stipple_damp = -5.0\n\
+             fsr_reactive_scale = 0.22\n\
+             exposure_ev = nan\n\
+             shadow_lift = 0.05\n",
+        );
+        assert!((parsed.mask_falloff - 4.0).abs() < 1e-6);
+        assert!((parsed.stipple_damp - 0.0).abs() < 1e-6);
+        assert!((parsed.fsr_reactive_scale - 0.22).abs() < 1e-6);
+        assert!((parsed.exposure_ev - 0.0).abs() < 1e-6);
+        assert!((parsed.shadow_lift - 0.05).abs() < 1e-6);
+        let round = parse_ini(&format_ini(&parsed));
+        assert_eq!(round, parsed);
+    }
 
     #[test]
     fn visual_tuning_clamps_tracks_fsr_generation_and_persists_ini() {

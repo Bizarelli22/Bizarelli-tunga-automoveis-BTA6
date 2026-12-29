@@ -67,6 +67,16 @@ export interface LaunchOptions {
   mfgUnlocker: string
   autoOptimizeOnPlay: boolean
   closeOnPlay: string[]
+  bgFpsCap: number | null
+}
+
+export interface VramPreflight {
+  dedicatedMb: number
+  budgetMb: number
+  currentUsageMb: number
+  externalUsedMb: number
+  headroomMb: number
+  status: 'ok' | 'tight' | 'critical'
 }
 
 export interface Theme {

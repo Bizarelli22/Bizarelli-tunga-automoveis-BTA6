@@ -251,9 +251,22 @@ fn residency_priority_enabled() -> bool {
 }
 
 /// Marks a committed D3D12 resource as `D3D12_RESIDENCY_PRIORITY_HIGH` via
-/// `ID3D12Device1::SetResidencyPriority` (no retained COM reference, zero leak).
+/// `ID3D12Device1::SetResidencyPriority` (governed by `bta6_hydration::residency`).
 pub(crate) fn prioritize_high(device: &ID3D12Device, resource: &ID3D12Resource) {
+    prioritize_high_inner(device, resource, false);
+}
+
+/// Marks a critical DXR acceleration structure using the reserved RT headroom band.
+pub(crate) fn prioritize_high_rt(device: &ID3D12Device, resource: &ID3D12Resource) {
+    prioritize_high_inner(device, resource, true);
+}
+
+fn prioritize_high_inner(device: &ID3D12Device, resource: &ID3D12Resource, is_rt_critical: bool) {
     if !residency_priority_enabled() {
+        return;
+    }
+    let current = HIGH_PRIORITY_COUNT.load(Ordering::Relaxed);
+    if !bta6_hydration::residency::allow_high_priority(crate::cardmem::tight_budget(), current, is_rt_critical) {
         return;
     }
     let dev1 = PRIORITY_DEVICE.get_or_init(|| device.cast::<ID3D12Device1>().ok());
@@ -269,10 +282,11 @@ pub(crate) fn prioritize_high(device: &ID3D12Device, resource: &ID3D12Resource) 
 }
 
 /// Marks a placed buffer heap (e.g. `crate::copyheaps`) with elevated residency
-/// priority (between `NORMAL` and `HIGH`) so WDDM evicts cold streamed textures
-/// before active shader-written buffer heaps.
+/// priority (governed by `bta6_hydration::residency` on `<= 8 GB` cards).
 pub(crate) fn prioritize_heap_elevated(device: &ID3D12Device, heap: &ID3D12Heap) {
-    if !residency_priority_enabled() {
+    if !residency_priority_enabled()
+        || !bta6_hydration::residency::allow_copyheap_elevated(crate::cardmem::tight_budget())
+    {
         return;
     }
     let dev1 = PRIORITY_DEVICE.get_or_init(|| device.cast::<ID3D12Device1>().ok());

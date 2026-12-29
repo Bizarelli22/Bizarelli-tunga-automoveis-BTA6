@@ -17,6 +17,95 @@ pub struct Hardware {
     pub recommended_stream_mb: u64,
 }
 
+/// Real-time DXGI local VRAM pre-flight snapshot (read before launching `bta6.exe`).
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VramPreflight {
+    pub dedicated_mb: u64,
+    pub budget_mb: u64,
+    pub current_usage_mb: u64,
+    pub external_used_mb: u64,
+    pub headroom_mb: u64,
+    /// `"ok"`, `"tight"`, or `"critical"`.
+    pub status: String,
+}
+
+pub fn classify_vram_preflight(dedicated_mb: u64, budget_mb: u64, current_usage_mb: u64) -> VramPreflight {
+    let external_used_mb = dedicated_mb.saturating_sub(budget_mb);
+    let headroom_mb = budget_mb.saturating_sub(current_usage_mb);
+    let status = if dedicated_mb == 0 {
+        "ok"
+    } else if headroom_mb >= 6_200 || headroom_mb * 100 >= dedicated_mb * 75 {
+        "ok"
+    } else if headroom_mb >= 5_400 || headroom_mb * 100 >= dedicated_mb * 65 {
+        "tight"
+    } else {
+        "critical"
+    };
+    VramPreflight {
+        dedicated_mb,
+        budget_mb,
+        current_usage_mb,
+        external_used_mb,
+        headroom_mb,
+        status: status.to_owned(),
+    }
+}
+
+#[cfg(windows)]
+pub fn query_vram_preflight() -> Option<VramPreflight> {
+    use windows::{
+        Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1,
+            IDXGIAdapter3, IDXGIFactory1, IDXGIFactory6,
+        },
+        core::Interface,
+    };
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let preferred = factory.cast::<IDXGIFactory6>().ok();
+        let adapter = (0..)
+            .map_while(|index| {
+                preferred
+                    .as_ref()
+                    .map_or_else(
+                        || factory.EnumAdapters1(index),
+                        |f| {
+                            f.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                                index,
+                                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                            )
+                        },
+                    )
+                    .ok()
+            })
+            .find(|a| {
+                a.GetDesc1().ok().is_some_and(|desc| {
+                    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                        && (desc.DedicatedVideoMemory > 0
+                            || matches!(desc.VendorId, 0x10de | 0x1002 | 0x8086))
+                })
+            })?;
+        let desc = adapter.GetDesc1().ok()?;
+        let adapter3 = adapter.cast::<IDXGIAdapter3>().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        adapter3
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            .ok()?;
+        Some(classify_vram_preflight(
+            (desc.DedicatedVideoMemory as u64) >> 20,
+            info.Budget >> 20,
+            info.CurrentUsage >> 20,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_vram_preflight() -> Option<VramPreflight> {
+    None
+}
+
 pub fn vendor_slug(vendor_id: u32, gpu_name: Option<&str>) -> &'static str {
     match vendor_id {
         0x1002 => "amd",
@@ -175,5 +264,25 @@ pub fn detect() -> Hardware {
         recommended_console: "series-s".into(),
         recommended_upscaler: "fsr".into(),
         recommended_stream_mb: 1800,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vram_preflight_classifies_clean_vs_contended_8gb_desktop() {
+        let clean = classify_vram_preflight(8_146, 7_027, 0);
+        assert_eq!(clean.status, "ok");
+        assert_eq!(clean.external_used_mb, 1_119);
+        assert_eq!(clean.headroom_mb, 7_027);
+
+        let tight = classify_vram_preflight(8_146, 5_900, 0);
+        assert_eq!(tight.status, "tight");
+        assert_eq!(tight.external_used_mb, 2_246);
+
+        let crit = classify_vram_preflight(8_146, 5_100, 0);
+        assert_eq!(crit.status, "critical");
     }
 }

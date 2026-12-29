@@ -69,8 +69,13 @@ mod tests {
 
     #[test]
     fn fsr31_defaults_stay_within_anti_ghosting_and_anti_smear_guardrails() {
-        assert!(DEFAULT_FSR31_REACTIVE_SCALE >= 0.15 && DEFAULT_FSR31_REACTIVE_SCALE <= 0.35);
-        assert!(DEFAULT_FSR31_SHADING_CHANGE_SCALE >= 0.40 && DEFAULT_FSR31_SHADING_CHANGE_SCALE <= 0.60);
+        const {
+            assert!(DEFAULT_FSR31_REACTIVE_SCALE >= 0.15 && DEFAULT_FSR31_REACTIVE_SCALE <= 0.35);
+            assert!(
+                DEFAULT_FSR31_SHADING_CHANGE_SCALE >= 0.40
+                    && DEFAULT_FSR31_SHADING_CHANGE_SCALE <= 0.60
+            );
+        }
         assert!(parse_masked_sharpen_env(None));
         assert!(parse_masked_sharpen_env(Some("1")));
         assert!(!parse_masked_sharpen_env(Some("0")));

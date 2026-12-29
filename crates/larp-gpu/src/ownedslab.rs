@@ -27,7 +27,13 @@
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+
+#[cfg(test)]
+use bta6_hydration::owned_slab;
+use bta6_hydration::owned_slab::{
+    OwnedSlabPolicy, may_grow_owned, owned_slab_v2_enabled, select_owned_slab_policy,
+};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -35,18 +41,21 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 /// The bytes of a heap under normal VRAM headroom (`card_mb <= target_mb`).
-const HEAP: u64 = 16 << 20;
+#[cfg(test)]
+const HEAP: u64 = owned_slab::OWNED_HEAP_OPEN;
 /// Smaller heap used ONLY on tight-budget (`<= 8 GB`) cards once `card_mb`
-/// exceeds `target_mb`, avoiding extra `CreateHeap`/committed fallbacks during
-/// world load while still halving slab pinning under sustained VRAM pressure.
-const HEAP_PRESSURE: u64 = 8 << 20;
-/// The largest copy placed: one heap holds at least 8 copies even under pressure.
+/// exceeds `target_mb`.
+#[cfg(test)]
+const HEAP_PRESSURE: u64 = owned_slab::OWNED_HEAP_TIGHT;
+/// The largest copy placed: one heap holds at least 4 copies even under Drain (`4 MiB`).
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past the live-copy multiplier.
-const SLACK: u64 = 64 << 20;
-const SLACK_PRESSURE: u64 = 32 << 20;
+#[cfg(test)]
+const SLACK: u64 = owned_slab::OWNED_SLACK_OPEN;
+#[cfg(test)]
+const SLACK_PRESSURE: u64 = owned_slab::OWNED_SLACK_TIGHT;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -103,6 +112,7 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 
 /// Whether one more heap of `heap_bytes` may be made for a copy of `size` bytes,
 /// with `live` bytes of copies alive and `kept` bytes of heaps kept.
+#[cfg(test)]
 fn may_grow_with(live: u64, kept: u64, size: u64, heap_bytes: u64, under_pressure: bool) -> bool {
     let total_live = live.saturating_add(size);
     if under_pressure {
@@ -129,6 +139,7 @@ struct Now<H> {
 
 /// Returned from [`Slabs::place_with_gone`]: the placement plus any replaced
 /// heap to drop **outside** the `SLABS` mutex (vodka-rdna #78 / larp #6276).
+#[cfg(test)]
 struct Placing<H> {
     placed: Option<(H, u64, Placed)>,
     gone: Option<H>,
@@ -139,8 +150,105 @@ struct Placing<H> {
 struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
+    creating: bool,
 }
 
+struct CreatingGuard<'a, H> {
+    mutex: &'a Mutex<Slabs<H>>,
+    cv: &'a Condvar,
+    armed: bool,
+}
+
+impl<H> Drop for CreatingGuard<'_, H> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self.mutex.lock().unwrap_or_else(|e| e.into_inner());
+            g.creating = false;
+            drop(g);
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// Reserves a placed slot in `SLABS`, running kernel `CreateHeap` (`make`) and
+/// dropping any replaced heap **outside** the mutex so sibling translator threads
+/// never stall behind a single `CreateHeap` syscall (Wave 26 `T-W26-2`).
+fn place_out_of_lock<H: Clone>(
+    mutex: &Mutex<Slabs<H>>,
+    cv: &Condvar,
+    size: u64,
+    policy: OwnedSlabPolicy,
+    make: impl FnOnce(u64) -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    let mut g = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let counts = g.counts;
+        if let Some(n) = g.now.as_mut()
+            && let Some((at, end)) = fit_in(n.next, bytes, n.size)
+        {
+            n.next = end;
+            counts.live.fetch_add(bytes, Relaxed);
+            let placed = Placed {
+                book: n.book.clone(),
+                bytes,
+            };
+            return Some((n.heap.clone(), at, placed));
+        }
+        if g.creating {
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let gone = g.now.take().map(|n| n.heap);
+        let live = g.counts.live.load(Relaxed);
+        let kept = g.counts.kept.load(Relaxed);
+        if !may_grow_owned(live, kept, bytes, policy) {
+            drop(g);
+            drop(gone);
+            return None;
+        }
+        g.creating = true;
+        drop(g);
+        drop(gone);
+
+        let mut guard = CreatingGuard { mutex, cv, armed: true };
+        let heap = make(policy.heap_bytes)?;
+
+        let mut g = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.armed = false;
+        g.creating = false;
+        let counts = g.counts;
+        counts.kept.fetch_add(policy.heap_bytes, Relaxed);
+        let book = Arc::new(Book {
+            counts,
+            heap_bytes: policy.heap_bytes,
+        });
+        let Some((at, end)) = fit_in(0, bytes, policy.heap_bytes) else {
+            drop(g);
+            cv.notify_all();
+            return None;
+        };
+        counts.live.fetch_add(bytes, Relaxed);
+        let placed = Placed {
+            book: book.clone(),
+            bytes,
+        };
+        g.now = Some(Now {
+            heap: heap.clone(),
+            size: policy.heap_bytes,
+            next: end,
+            book,
+        });
+        drop(g);
+        cv.notify_all();
+        return Some((heap, at, placed));
+    }
+}
+
+#[cfg(test)]
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
@@ -199,7 +307,6 @@ impl<H: Clone> Slabs<H> {
         out
     }
 
-    #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
         self.place_with_gone(size, HEAP, false, true, |_| make()).placed
     }
@@ -208,7 +315,9 @@ impl<H: Clone> Slabs<H> {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     counts: &COUNTS,
     now: None,
+    creating: false,
 });
+static SLABS_CV: Condvar = Condvar::new();
 
 /// Whether owned-copy slab placement is enabled (`LARP_COPY_SLAB`, default on).
 fn enabled() -> bool {
@@ -223,6 +332,11 @@ pub(crate) fn drop_current_under_pressure() {
     drop(gone);
 }
 
+/// Diagnostic snapshot `(live_mb, kept_mb)` for the 30 s `cardmem::summary` line.
+pub(crate) fn diag_mb() -> (u64, u64) {
+    (COUNTS.live.load(Relaxed) >> 20, COUNTS.kept.load(Relaxed) >> 20)
+}
+
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
@@ -233,24 +347,9 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let tight = crate::cardmem::tight_budget();
     let figures = if tight { crate::cardmem::figures() } else { None };
     let vstate = crate::cardmem::vram_state();
-    // Tighten slab size/slack whenever card VRAM enters Tight/Drain (any VRAM tier,
-    // including 12 GB in 1440p/4K) or exceeds target on <= 8 GB cards, so normal
-    // gameplay keeps 16 MiB batching while pressure halves slab pinning.
-    let under_pressure = matches!(
-        vstate,
-        crate::cardmem::VramState::Tight | crate::cardmem::VramState::Drain
-    ) || figures.is_some_and(|f| f.used > f.target());
-    let heap_bytes = if under_pressure { HEAP_PRESSURE } else { HEAP };
-    // Under active WDDM Drain or severe VRAM oversubscription (> target + 256 MiB),
-    // stop creating new multi-MiB bump slabs so surviving copies never pin idle VRAM.
-    let allow_new_heap = vstate != crate::cardmem::VramState::Drain
-        && !figures.is_some_and(|f| f.used > f.target().saturating_add(256 << 20));
-    let out = SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place_with_gone(size, heap_bytes, under_pressure, allow_new_heap, make);
-    drop(out.gone);
-    out.placed
+    let (local_used, target) = figures.map_or((0, 0), |f| (f.used, f.target()));
+    let policy = select_owned_slab_policy(vstate, local_used, target, owned_slab_v2_enabled());
+    place_out_of_lock(&SLABS, &SLABS_CV, size, policy, make)
 }
 
 fn make(heap_bytes: u64) -> Option<ID3D12Heap> {
@@ -320,6 +419,7 @@ mod tests {
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            creating: false,
         };
         let a = slabs.place(1, || Some(1)).unwrap();
         let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
@@ -347,6 +447,7 @@ mod tests {
         let mut slabs = Slabs::<u32> {
             counts: c,
             now: None,
+            creating: false,
         };
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
@@ -410,7 +511,7 @@ mod tests {
     #[test]
     fn pressure_mode_uses_smaller_slab_and_returns_replaced_heap_off_lock() {
         let c = counts();
-        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let mut slabs = Slabs::<u32> { counts: c, now: None, creating: false };
         let first = slabs.place_with_gone(LARGEST, HEAP_PRESSURE, true, true, |_| Some(10));
         assert!(first.placed.is_some());
         assert_eq!(first.gone, None);
@@ -430,6 +531,53 @@ mod tests {
         // Pressure growth cap: 1.5x live + 32 MiB slack vs 2x + 64 MiB default.
         assert!(may_grow_with(0, 24 << 20, ALIGN, HEAP_PRESSURE, true));
         assert!(!may_grow_with(0, 32 << 20, ALIGN, HEAP_PRESSURE, true));
+        drop(live);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn out_of_lock_create_heap_never_holds_slabs_mutex_and_packs_under_drain() {
+        let c = counts();
+        let mutex = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+            creating: false,
+        });
+        let cv = Condvar::new();
+        let target = 5_950 * (1 << 20);
+        let drain_policy = select_owned_slab_policy(
+            crate::cardmem::VramState::Drain,
+            6_098 * (1 << 20),
+            target,
+            true,
+        );
+        assert_eq!(drain_policy.heap_bytes, owned_slab::OWNED_HEAP_DRAIN);
+        assert!(drain_policy.allow_new_heap);
+
+        let mut make_unlocked = false;
+        let first = place_out_of_lock(&mutex, &cv, LARGEST, drain_policy, |sz| {
+            assert_eq!(sz, owned_slab::OWNED_HEAP_DRAIN);
+            // Must NOT hold `SLABS.lock()` while running kernel `CreateHeap`.
+            make_unlocked = mutex.try_lock().is_ok();
+            Some(77)
+        })
+        .expect("4 MiB Drain slab must place copy without falling back to committed");
+        assert!(make_unlocked, "make() ran while SLABS mutex was still locked");
+        assert_eq!(first.0, 77);
+        assert_eq!(first.1, 0);
+        assert_eq!(c.kept.load(Relaxed), owned_slab::OWNED_HEAP_DRAIN);
+
+        // Next 3 copies of 1 MiB fit in the exact same 4 MiB Drain slab with zero CreateHeap calls.
+        let mut live = vec![first];
+        for k in 1..4u64 {
+            let p = place_out_of_lock(&mutex, &cv, LARGEST, drain_policy, |_| unreachable!()).unwrap();
+            assert_eq!(p.1, k * LARGEST);
+            live.push(p);
+        }
+        // Failed `make()` resets `creating = false` cleanly via CreatingGuard.
+        let failed = place_out_of_lock(&mutex, &cv, LARGEST, drain_policy, |_| None);
+        assert!(failed.is_none());
+        assert!(!mutex.lock().unwrap().creating);
         drop(live);
         assert_eq!(c.kept.load(Relaxed), 0);
     }

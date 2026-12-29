@@ -93,6 +93,7 @@ import type {
   SettingsTab,
   ShaderStats,
   SprintMode,
+  VramPreflight,
   StoredLogLine,
   Tab,
   UpdateInfo,
@@ -152,6 +153,7 @@ let boot: Bootstrap
 let config: Config
 let tab: Tab = 'Play'
 let hardware: Hardware | undefined
+let vramPreflight: VramPreflight | null = null
 let values: Values = {}
 let definitions = new Map<string, Definition>()
 let process: ProcessStatus | undefined
@@ -161,6 +163,20 @@ let modsList: ModEntry[] = []
 let modsLoading = false
 let qolConfig: QolConfig | null = null
 let qolSaveTimer: number | undefined
+interface VisualTuning {
+  maskFalloff: number
+  stippleDamp: number
+  fsrReactiveScale: number
+  fsrShadingScale: number
+  exposureEv: number
+  contrast: number
+  saturation: number
+  shadowLift: number
+}
+type VisualTuningKey = keyof VisualTuning
+let visualTuning: VisualTuning | null = null
+let visualTuningLoading = false
+let visualTuningSaveTimer: number | undefined
 let runtimeBusy = false
 let runtimeLoading = false
 let runtimeProgress: RuntimeProgress | undefined
@@ -1547,6 +1563,31 @@ function renderQuickGraphicsInner(): string {
         <span class="play-pill-label">Teto Nativo / FG</span>
         <strong class="play-pill-val"${safeStartPending ? ' style="color:#f59e0b;"' : ''}>${esc(capSummary)} · ${esc(fgEffectiveText)}</strong>
       </div>
+      ${
+        vramPreflight
+          ? (() => {
+              const freeGb = (vramPreflight.headroomMb / 1024).toFixed(2)
+              const extGb = (vramPreflight.externalUsedMb / 1024).toFixed(2)
+              const color =
+                vramPreflight.status === 'critical'
+                  ? '#ef4444'
+                  : vramPreflight.status === 'tight'
+                    ? '#f59e0b'
+                    : '#10b981'
+              const label =
+                vramPreflight.status === 'critical'
+                  ? `${freeGb} GB livre · Crítico`
+                  : vramPreflight.status === 'tight'
+                    ? `${freeGb} GB livre · Apertado`
+                    : `${freeGb} GB livre · OK`
+              const tip = `DXGI Local: ${vramPreflight.budgetMb} MB orçamento de ${vramPreflight.dedicatedMb} MB dedicados (~${extGb} GB em uso por Windows/apps externos). Use "Otimizar PC" para liberar VRAM.`
+              return `<div class="play-summary-pill" title="${esc(tip)}">
+        <span class="play-pill-label">VRAM Pré-Voo (DXGI)</span>
+        <strong class="play-pill-val" style="color:${color};">${esc(label)}</strong>
+      </div>`
+            })()
+          : ''
+      }
     </div>
     <div class="play-quick-actions">
       <button type="button" class="btn sm btn-calibrate" data-action="apply-best-preset" title="Aplica perfil seguro otimizado para sua GPU e VRAM (FPS nativo, zero regressão)">
@@ -1557,6 +1598,9 @@ function renderQuickGraphicsInner(): string {
       </button>
       <button type="button" class="btn sm" data-jump-settings="graphics">
         ${icons.settings}<span>Ajustar Gráficos &amp; Presets</span>
+      </button>
+      <button type="button" class="btn sm ghost" data-action="snapshot-saves" title="Cria backup instantâneo dos seus saves em backups/saves/ sem sobrescrever nada">
+        ${icons.folder}<span>Snapshot Save</span>
       </button>
       <button type="button" class="btn sm ghost" data-action="zip-logs" title="Gera um .zip sanitizado com logs, orçamento DXGI de VRAM e resumo de hitches (nada é enviado online)">
         ${icons.download}<span>Exportar Diagnóstico (.zip)</span>
@@ -1574,7 +1618,15 @@ function renderQuickGraphicsInner(): string {
           }</span>
         </span>
       </div>
-      <div class="mfg-inline-actions">
+      <div class="mfg-inline-actions" style="display:flex;align-items:center;gap:10px;">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg-muted);" title="Limita FPS automaticamente quando você dá Alt+Tab para esfriar a GPU (LARP_BG_CAP)">
+          <span>Alt+Tab:</span>
+          <select class="select-native" style="min-width:96px;padding:3px 8px;font-size:12px;" data-option="bgFpsCap">
+            <option value="0"${!config.launch.bgFpsCap ? ' selected' : ''}>Livre</option>
+            <option value="20"${config.launch.bgFpsCap === 20 ? ' selected' : ''}>20 FPS</option>
+            <option value="30"${config.launch.bgFpsCap === 30 ? ' selected' : ''}>30 FPS</option>
+          </select>
+        </label>
         <label class="switch" title="Ativar/desativar otimização automática reversível ao clicar em Jogar">
           <input type="checkbox" data-option="autoOptimizeOnPlay"${config.launch.autoOptimizeOnPlay ? ' checked' : ''}>
           <span class="switch-track"></span>
@@ -2819,10 +2871,14 @@ function drawSettingsTabContent(): void {
   }
 
   if (settingsTab === 'upscaling') {
+    if (!visualTuning && !visualTuningLoading && config.paths.dataDir) {
+      void refreshVisualTuning()
+    }
     host.innerHTML = `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
-      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`
+      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>
+      ${renderVisualTuningSection()}`
     return
   }
 
@@ -3777,8 +3833,196 @@ async function refreshReady(): Promise<void> {
   }
 }
 
+const VISUAL_TUNING_SLIDERS: Array<{
+  key: VisualTuningKey
+  label: string
+  desc: string
+  min: number
+  max: number
+  step: number
+  def: number
+}> = [
+  {
+    key: 'maskFalloff',
+    label: 'Proteção Reativa RCAS (Cabelo / Água)',
+    desc: 'Atenua a nitidez nas bordas móveis/reflexos sem borrar o horizonte (0.00 = sem proteção, padrão 2.85).',
+    min: 0.0,
+    max: 4.0,
+    step: 0.05,
+    def: 2.85,
+  },
+  {
+    key: 'stippleDamp',
+    label: 'Amortecedor de Pontilhado 1px (Sombras / Fios)',
+    desc: 'Suaviza o pontilhado fino em sombras, cabelo e fios mantendo contornos nítidos (padrão 0.88).',
+    min: 0.0,
+    max: 1.0,
+    step: 0.02,
+    def: 0.88,
+  },
+  {
+    key: 'fsrReactiveScale',
+    label: 'FSR 3.1 Reatividade Temporal',
+    desc: 'Controla o quanto FSR descarta histórico em cabelo/sombras (menor = mais suave; padrão 0.20).',
+    min: 0.05,
+    max: 1.0,
+    step: 0.01,
+    def: 0.2,
+  },
+  {
+    key: 'fsrShadingScale',
+    label: 'FSR 3.1 Sensibilidade de Sombreamento',
+    desc: 'Equilíbrio entre estabilidade de sombra e resposta de iluminação (padrão 0.45).',
+    min: 0.2,
+    max: 1.5,
+    step: 0.05,
+    def: 0.45,
+  },
+  {
+    key: 'exposureEv',
+    label: 'Exposição Pós-Upscale (EV)',
+    desc: 'Ajuste fino de brilho global sem custo extra de GPU (padrão 0.00).',
+    min: -1.0,
+    max: 1.0,
+    step: 0.02,
+    def: 0.0,
+  },
+  {
+    key: 'contrast',
+    label: 'Contraste',
+    desc: 'Multiplicador de contraste fundido no passe de nitidez (padrão 1.00).',
+    min: 0.75,
+    max: 1.25,
+    step: 0.01,
+    def: 1.0,
+  },
+  {
+    key: 'saturation',
+    label: 'Saturação de Cor',
+    desc: 'Intensidade cromática da imagem final (padrão 1.00).',
+    min: 0.7,
+    max: 1.35,
+    step: 0.01,
+    def: 1.0,
+  },
+  {
+    key: 'shadowLift',
+    label: 'Elevação de Sombras (Dark Gamma)',
+    desc: 'Clareia ou aprofunda tons escuros sem estourar o céu (padrão 0.00).',
+    min: -0.12,
+    max: 0.12,
+    step: 0.01,
+    def: 0.0,
+  },
+]
+
+async function refreshVisualTuning(): Promise<void> {
+  if (!config.paths.dataDir) return
+  visualTuningLoading = true
+  try {
+    const loaded = await invoke<VisualTuning>('load_visual_tuning', {
+      dataDir: config.paths.dataDir,
+    })
+    const changed = JSON.stringify(loaded) !== JSON.stringify(visualTuning)
+    visualTuning = loaded
+    if (changed && tab === 'Settings' && settingsTab === 'upscaling') {
+      refreshSettingsViewPreservingFocus()
+    }
+  } catch {
+    // Non-fatal: defaults remain active inside F10.
+  } finally {
+    visualTuningLoading = false
+  }
+}
+
+async function persistVisualTuning(label = 'Visual & Sombras salvo (visual_tuning.ini)'): Promise<void> {
+  if (!visualTuning || !config.paths.dataDir) return
+  savingCount++
+  updateSyncPill()
+  try {
+    visualTuning = await invoke<VisualTuning>('save_visual_tuning', {
+      dataDir: config.paths.dataDir,
+      tuning: visualTuning,
+    })
+    flashSaved(label)
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    savingCount = Math.max(0, savingCount - 1)
+    updateSyncPill()
+  }
+}
+
+function scheduleVisualTuningSave(label = 'Visual & Sombras salvo (Sync F10)', delay = 160): void {
+  window.clearTimeout(visualTuningSaveTimer)
+  visualTuningSaveTimer = window.setTimeout(() => {
+    void persistVisualTuning(label)
+  }, delay)
+}
+
+async function resetVisualTuning(): Promise<void> {
+  if (!config.paths.dataDir) return
+  savingCount++
+  updateSyncPill()
+  try {
+    visualTuning = await invoke<VisualTuning>('reset_visual_tuning', {
+      dataDir: config.paths.dataDir,
+    })
+    flashSaved('Visual & Sombras restaurado para padrão BTA6')
+    if (tab === 'Settings' && settingsTab === 'upscaling') {
+      drawSettingsTabContent()
+    }
+  } catch (error) {
+    setNotice(error, true)
+  } finally {
+    savingCount = Math.max(0, savingCount - 1)
+    updateSyncPill()
+  }
+}
+
+function renderVisualTuningSection(): string {
+  if (!config.paths.dataDir) return ''
+  const v = visualTuning
+  if (!v) {
+    return `
+      <div class="adv-section" style="margin-top:18px">
+        <h3 class="adv-section-title">Visual & Sombras (Sync F10 · visual_tuning.ini)</h3>
+        <p class="setting-desc">Carregando ajustes de <code>7952987A/visual_tuning.ini</code>…</p>
+      </div>`
+  }
+  const rows = VISUAL_TUNING_SLIDERS.map(s => {
+    const cur = Number.isFinite(v[s.key]) ? v[s.key] : s.def
+    const pct = Math.max(0, Math.min(100, ((cur - s.min) / (s.max - s.min)) * 100))
+    return `
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label-row"><span class="setting-label">${esc(s.label)}</span></div>
+          <p class="setting-desc">${esc(s.desc)}</p>
+        </div>
+        <div class="setting-control-cell">
+          <div class="kb-sens-control">
+            <input type="range" class="range" data-visual-range="${esc(s.key)}" min="${s.min}" max="${s.max}" step="${s.step}"
+              value="${cur.toFixed(2)}" style="--fill:${pct}%">
+            <input type="number" class="input num" data-visual-num="${esc(s.key)}" min="${s.min}" max="${s.max}" step="${s.step}"
+              value="${cur.toFixed(2)}">
+          </div>
+        </div>
+      </div>`
+  }).join('')
+  return `
+    <div class="adv-section" style="margin-top:18px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:6px">
+        <h3 class="adv-section-title" style="margin:0">Visual & Sombras — Sync Bidirecional F10 (<code>visual_tuning.ini</code>)</h3>
+        <button type="button" class="link-btn quiet" data-action="reset-visual-tuning">Restaurar Padrão BTA6</button>
+      </div>
+      <p class="setting-desc" style="margin:0 0 10px 0">Compartilha o mesmo arquivo <code>7952987A/visual_tuning.ini</code> usado ao vivo no painel <strong>F10 → Visual & Sombras</strong> (zero duplicação, 0 ms de custo extra na GPU).</p>
+      <div class="flat-rows">${rows}</div>
+    </div>`
+}
+
 async function refreshSettings(report = false): Promise<void> {
   if (savingCount > 0 || Object.keys(pendingSettingWrites).length > 0 || !config.paths.dataDir) return
+  void refreshVisualTuning()
   const request = ++settingsRequest
   try {
     const snapshot = await invoke<Values>('load_settings', { dataDir: config.paths.dataDir })
@@ -4100,6 +4344,9 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
   } else if (key === 'subrenderWorkers') {
     value = Number(target.value)
+  } else if (key === 'bgFpsCap') {
+    const n = Number(target.value)
+    value = Number.isFinite(n) && n > 0 ? n : null
   }
   if (
     typeof value === 'number' &&
@@ -4805,6 +5052,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'reset-tab':
       await resetActiveSettingsTab()
       break
+    case 'reset-visual-tuning':
+      await resetVisualTuning()
+      break
     case 'refresh-runtimes':
       await refreshRuntimes()
       break
@@ -4861,6 +5111,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'zip-logs': {
       const path = await invoke<string>('zip_logs', { config })
       setNotice(`Diagnóstico exportado (sanitizado, zero envio online): ${path}`)
+      break
+    }
+    case 'snapshot-saves': {
+      const msg = await invoke<string>('snapshot_saves', { dataDir: config.paths.dataDir })
+      flashSaved('Snapshot salvo')
+      setNotice(msg)
       break
     }
     case 'toggle-advanced-mode': {
@@ -5527,6 +5783,24 @@ function wireEvents(): void {
       qolConfig[key] = v
       target.value = v
       void persistQolConfig()
+    } else if (target.dataset.visualNum && visualTuning) {
+      const key = target.dataset.visualNum as VisualTuningKey
+      const spec = VISUAL_TUNING_SLIDERS.find(s => s.key === key)
+      const parsed = Number.parseFloat(target.value)
+      if (spec && Number.isFinite(parsed)) {
+        const clamped = Math.max(spec.min, Math.min(spec.max, parsed))
+        visualTuning[key] = Number(clamped.toFixed(2))
+        target.value = clamped.toFixed(2)
+        const rangeInput = document.querySelector<HTMLInputElement>(`input[data-visual-range="${key}"]`)
+        if (rangeInput) {
+          rangeInput.value = clamped.toFixed(2)
+          const pct = Math.max(0, Math.min(100, ((clamped - spec.min) / (spec.max - spec.min)) * 100))
+          rangeInput.style.setProperty('--fill', `${pct}%`)
+        }
+        void persistVisualTuning(`${spec.label}: ${clamped.toFixed(2)}`)
+      } else if (spec) {
+        target.value = visualTuning[key].toFixed(2)
+      }
     } else if (target.dataset.qolNum && qolConfig) {
       const key = target.dataset.qolNum as 'autoPilotSpeedKmh' | 'holdThresholdMs'
       const parsed = Number.parseInt(target.value, 10)
@@ -5611,6 +5885,19 @@ function wireEvents(): void {
         const numInput = document.querySelector<HTMLInputElement>(`input[data-kb-num="${key}"]`)
         if (numInput) numInput.value = String(bindingsState[key])
         scheduleBindingsSave(key === 'holdThresholdMs' ? 'Hold threshold saved' : 'Sensitivity saved')
+      }
+    } else if (target.dataset.visualRange && visualTuning) {
+      const key = target.dataset.visualRange as VisualTuningKey
+      const spec = VISUAL_TUNING_SLIDERS.find(s => s.key === key)
+      const parsed = Number.parseFloat(target.value)
+      if (spec && Number.isFinite(parsed)) {
+        const clamped = Math.max(spec.min, Math.min(spec.max, parsed))
+        visualTuning[key] = Number(clamped.toFixed(2))
+        const pct = Math.max(0, Math.min(100, ((clamped - spec.min) / (spec.max - spec.min)) * 100))
+        target.style.setProperty('--fill', `${pct}%`)
+        const numInput = document.querySelector<HTMLInputElement>(`input[data-visual-num="${key}"]`)
+        if (numInput) numInput.value = clamped.toFixed(2)
+        scheduleVisualTuningSave(`${spec.label}: ${clamped.toFixed(2)}`)
       }
     } else if (target.dataset.qolRange && qolConfig) {
       const key = target.dataset.qolRange as 'autoPilotSpeedKmh' | 'holdThresholdMs'
@@ -6264,6 +6551,13 @@ async function main(): Promise<void> {
   }
   if (!setupSeen) selectTab('Setup')
   else void refreshSetup()
+
+  void invoke<VramPreflight | null>('vram_preflight')
+    .then(result => {
+      vramPreflight = result
+      if (tab === 'Play') updateQuickGraphics()
+    })
+    .catch(() => {})
 
   void invoke<Hardware>('hardware_info')
     .then(result => {

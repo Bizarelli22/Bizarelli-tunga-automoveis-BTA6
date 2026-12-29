@@ -25,6 +25,11 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use bta6_ui::esc_rig::{
+    self, fallback_header_tab_delta, mem_readable, obj_ptr_ok, rect_area_at, rect_center_inside_y,
+    rect_inside, reset_mem_cache, resolve_top_tab_hit, settings_row_stepper_zone,
+    should_filter_by_highlight,
+};
 use larp_loader::callhook::{self, Regs};
 
 /// The build these offsets are of.
@@ -933,12 +938,40 @@ const MAP_DRAG_SENS: f32 = 2.5;
 
 const UI_SCREENS_LOOP: usize = 0x022b_f310;
 const UI_SCREENS_LOOP_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20];
+/// Per-frame `ui_subsystem::Update(ui_subsys, dt)` called from both the pause/frontend
+/// tick (`0x0cab1c5`) and the main game tick (`0x22afbc5`) on the UI thread.
+const UI_SUBSYSTEM_UPDATE: usize = 0x00ca_b2f0;
+const UI_SUBSYSTEM_UPDATE_PROLOGUE: [u8; 11] = [0x56, 0x48, 0x83, 0xec, 0x30, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x20];
+/// `fwuiFocusService::OnEvent` (`VTABLE_619e180 + 0x20`) and `fwuiFocusService::~fwuiFocusService`:
+/// captures every live `fwuiFocusService*` instance (across all 4 constructors in the binary,
+/// including Pause/Settings menus) and clears it deterministically on destruction.
+const FWUI_FOCUS_SVC_ON_EVENT: usize = 0x0583_f9b0;
+const FWUI_FOCUS_SVC_ON_EVENT_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+const FWUI_FOCUS_SVC_DTOR: usize = 0x022b_c100;
+const FWUI_FOCUS_SVC_DTOR_PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
+const UI_MGR_OFFSET: u64 = 0x2c8;
+const UI_MGR_FOCUS_SVC_OFF: u64 = 0x1118;
+/// Set to `1` at `0x1423bfa06` after `fwuiFocusService` is constructed and cleared
+/// to `0` at `0x1423bf67b` during shutdown (`0x1423bf550`).
+const UI_MGR_INITIALIZED_OFF: u64 = 0x113a;
+const FWUI_FOCUS_SVC_VTABLE: usize = 0x0619_e180;
+const FOCUS_CONTROLLER_VTABLE: usize = 0x061b_9f10;
+const FOCUS_MANAGER_VTABLE: usize = 0x0631_4eb0;
+/// `.rdata` virtual address bounds of `game_scarlett_master.exe` (build `b99f876b`):
+/// every legitimate `fwuiWidget` / `fwuiBehavior` vtable lives inside this range.
+const RDATA_START: usize = 0x05f4_1000;
+const RDATA_END: usize = 0x067e_1e00;
+/// `fwuiWidget::AsContainer(fwuiWidget*)` — exact engine RTTI check guarding
+/// `m_childrenCount (+0x16c)` and `m_children (+0x170)` (leaf widgets overlap
+/// `+0x16c/+0x170` with non-pointer fields).
+const FWUI_AS_CONTAINER: usize = 0x0059_3240;
+const FWUI_AS_CONTAINER_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d];
 const FWUI_GET_BOUNDS: usize = 0x0108_abf0;
 const FWUI_GET_BOUNDS_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x48];
-const FWUI_IS_FOCUSABLE_1: usize = 0x0232_f250;
-const FWUI_IS_FOCUSABLE_1_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d];
-const FWUI_IS_FOCUSABLE_2: usize = 0x02a2_95f0;
-const FWUI_IS_FOCUSABLE_2_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d];
+/// `fwuiWidget::IsFocusable(fwuiWidget*)` — checked by `CTRL_SET_TARGET` (`0x232f334`)
+/// and `MGR_SET_TARGET` (`0x2a28852`). Takes `fwuiWidget*`, never a focus behavior.
+const FWUI_WIDGET_IS_FOCUSABLE: usize = 0x00c8_0b90;
+const FWUI_WIDGET_IS_FOCUSABLE_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48];
 const FWUI_DYN_LIST_WIDGET: usize = 0x008e_84e0;
 const FWUI_DYN_LIST_WIDGET_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d];
 const FWUI_LIST_ITEM_ID0: usize = 0x02a2_bc50;
@@ -961,12 +994,21 @@ static MAP_ZOOM_HOOKED: AtomicBool = AtomicBool::new(false);
 static MAP_HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static MAP_RAYCAST_OK: AtomicBool = AtomicBool::new(false);
 static LOGGED_MAP: AtomicBool = AtomicBool::new(false);
+/// Re-entrancy guard around `apply_menu_hover_on_roots`.
+static HOVER_BUSY: AtomicBool = AtomicBool::new(false);
+/// Registry of live `fwuiFocusService*` instances captured via `OnEvent` and cleared in `dtor`.
+static LIVE_FOCUS_SVCS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 /// The menus' and the map's mouse is on (`MenuMouse`, its hooks tried).
 static MENUS_ON: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Active `get_map_cam` calls from the map's update on this thread: the real return.
     static MAP_CAM_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn rdata_vtable_ok(base: usize, vtbl: u64) -> bool {
+    esc_rig::rdata_vtable_ok(base, RDATA_START, RDATA_END, vtbl)
 }
 
 use crate::modules::gameinput::menumouse::{self as mm, UiMode};
@@ -1013,10 +1055,10 @@ impl HitTarget {
 }
 
 unsafe fn widget_from_holder(holder: u64) -> Option<u64> {
-    if !ptr_ok(holder) {
+    if !ptr_ok(holder) || !mem_readable(holder, 0x18) {
         return None;
     }
-    // SAFETY: a widget holder (`0x14530dc70` reads `+0x10`).
+    // SAFETY: a widget holder (`0x14530dc70` reads `+0x10`), memory range verified readable.
     let w = unsafe { ((holder + 0x10) as *const u64).read_unaligned() };
     ptr_ok(w).then_some(w)
 }
@@ -1353,20 +1395,27 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
 }
 
 unsafe fn focus_input_active(node: u64) -> bool {
-    // SAFETY: checked pointers; as `0x14232f2f0`.
+    // SAFETY: checked pointers + committed memory; as `0x14232f2f0`.
     unsafe {
-        ptr_ok(node) && {
+        obj_ptr_ok(node) && mem_readable(node, 0x50) && {
             let p = ((node + 0x48) as *const u64).read_unaligned();
-            ptr_ok(p) && ((p + 0x20) as *const u8).read() != 0
+            ptr_ok(p) && mem_readable(p, 0x24) && ((p + 0x20) as *const u8).read() != 0
         }
     }
 }
 
-unsafe fn top_root_widget(mut w: u64) -> u64 {
+unsafe fn top_root_widget(base: usize, mut w: u64) -> u64 {
     for _ in 0..16 {
-        // SAFETY: checked pointers; the parent at `+0x70`.
+        if !mem_readable(w, 0x78) {
+            break;
+        }
+        // SAFETY: checked committed memory; the parent at `+0x70`.
         let parent = unsafe { ((w + 0x70) as *const u64).read_unaligned() };
-        if !ptr_ok(parent) || parent == w {
+        if !obj_ptr_ok(parent) || parent == w || !mem_readable(parent, 0x78) {
+            break;
+        }
+        let vtbl = unsafe { (parent as *const u64).read_unaligned() };
+        if !rdata_vtable_ok(base, vtbl) {
             break;
         }
         w = parent;
@@ -1374,9 +1423,51 @@ unsafe fn top_root_widget(mut w: u64) -> u64 {
     w
 }
 
+/// Menu-safe widget visibility check: verifies committed readable memory AND
+/// exact `.rdata` vtable range before dereferencing widget visibility flags.
+unsafe fn menu_widget_visible(base: usize, w: u64) -> bool {
+    if !obj_ptr_ok(w) || !mem_readable(w, 0x160) {
+        return false;
+    }
+    // SAFETY: committed readable `fwuiWidget*` verified via `.rdata` vtable range.
+    unsafe {
+        let vtbl = (w as *const u64).read_unaligned();
+        rdata_vtable_ok(base, vtbl)
+            && ((w + 0x148) as *const u32).read_unaligned() & 0x400 == 0
+            && ((w + 0x153) as *const u8).read() == 1
+            && ((w + 0x155) as *const u8).read() == 1
+    }
+}
+
+/// Validates that `w` is a live `fwuiContainerWidget` (via engine RTTI `0x140593240`)
+/// and returns its readable child pointer array `(children, count)`. Leaf widgets
+/// overlap `+0x16c/+0x170` with non-pointer subclass data and return `None`.
+unsafe fn container_children(base: usize, w: u64) -> Option<(u64, usize)> {
+    if !unsafe { menu_widget_visible(base, w) } || !mem_readable(w, 0x178) {
+        return None;
+    }
+    // SAFETY: live visible `fwuiWidget*` with `.rdata` vtable; `FWUI_AS_CONTAINER` prologue checked.
+    unsafe {
+        let as_container: unsafe extern "C" fn(u64) -> u64 = std::mem::transmute(base + FWUI_AS_CONTAINER);
+        if as_container(w) == 0 {
+            return None;
+        }
+        let count = ((w + 0x16c) as *const i32).read_unaligned();
+        let children = ((w + 0x170) as *const u64).read_unaligned();
+        if !(1..=512).contains(&count) || !obj_ptr_ok(children) {
+            return None;
+        }
+        let n = count as usize;
+        mem_readable(children, n * 8).then_some((children, n))
+    }
+}
+
 unsafe fn widget_bounds(base: usize, w: u64) -> Option<[f32; 4]> {
+    if !unsafe { menu_widget_visible(base, w) } {
+        return None;
+    }
     let mut rect = Vec4::default();
-    // SAFETY: a live widget; the prologue checked.
+    // SAFETY: live readable `fwuiWidget*`; the prologue checked.
     unsafe {
         let get: unsafe extern "C" fn(u64, *mut [f32; 4]) = std::mem::transmute(base + FWUI_GET_BOUNDS);
         get(w, &mut rect.0);
@@ -1384,20 +1475,13 @@ unsafe fn widget_bounds(base: usize, w: u64) -> Option<[f32; 4]> {
     (rect.0.iter().all(|v| v.is_finite()) && rect.0[2] > 1e-4 && rect.0[3] > 1e-4).then_some(rect.0)
 }
 
-/// The area of `rect` (x, y, w, h) if it holds the point.
-fn rect_area_at(rect: [f32; 4], px: f32, py: f32) -> Option<f32> {
-    let [x, y, w, h] = rect;
-    const EPS: f32 = 0.001;
-    (w > 0.0 && h > 0.0 && px >= x - EPS && px <= x + w + EPS && py >= y - EPS && py <= y + h + EPS)
-        .then_some(w * h)
-}
-
 #[derive(Clone, Copy)]
 enum Hover {
     /// A focus controller's (`mgr == false`) or a focus manager's widget.
     Widget { mgr: bool, root: u64, widget: u64 },
-    /// An item of a list.
-    ListItem { mgr: bool, root: u64, list: u64, list_widget: u64, id0: i32 },
+    /// An item of a list, with optional inline `<` / `>` stepper click direction (`-1`, `0`, `+1`)
+    /// when hovering the right-edge stepper arrows on a Settings row.
+    ListItem { mgr: bool, root: u64, list: u64, list_widget: u64, id0: i32, row_step: i32 },
 }
 
 /// The smallest under the cursor wins.
@@ -1412,31 +1496,19 @@ fn consider(best: &mut Option<(f32, Hover)>, area: f32, hover: Hover) {
 /// omit it; focusing a header snaps list selection back to item 0).
 const ROW_HIGHLIGHT_VTABLE: u64 = 0x061a_0f90;
 
-/// Whether `r` lies entirely inside `clip` (with a 2 px tolerance); no clip = yes.
-/// Prevents hovering a partially scrolled row at a list's edge from causing the
-/// game to auto-scroll and oscillate between two rows under a still cursor.
-fn rect_inside(r: [f32; 4], clip: Option<[f32; 4]>) -> bool {
-    let Some([cx, cy, cw, ch]) = clip else { return true };
-    let [x, y, w, h] = r;
-    const SLACK: f32 = 2.0;
-    x >= cx - SLACK && y >= cy - SLACK && x + w <= cx + cw + SLACK && y + h <= cy + ch + SLACK
-}
-
 unsafe fn row_has_highlight(base: usize, row: u64) -> bool {
-    if !ptr_ok(row) {
+    let Some((children, count)) = (unsafe { container_children(base, row) }) else {
         return false;
-    }
+    };
     let target = (base as u64).wrapping_add(ROW_HIGHLIGHT_VTABLE);
-    // SAFETY: live widget checked with `ptr_ok`; child count/array at +0x16c/+0x170.
+    // SAFETY: `container_children` validated RTTI + readable `[children .. children + count*8)`.
     unsafe {
-        let count = ((row + 0x16c) as *const i32).read_unaligned();
-        let children = ((row + 0x170) as *const u64).read_unaligned();
-        if !(1..=64).contains(&count) || !ptr_ok(children) {
-            return false;
-        }
-        for i in 0..count as usize {
+        for i in 0..count.min(64) {
             let child = ((children + (i * 8) as u64) as *const u64).read_unaligned();
-            if ptr_ok(child) && (child as *const u64).read_unaligned() == target {
+            if obj_ptr_ok(child)
+                && mem_readable(child, 8)
+                && (child as *const u64).read_unaligned() == target
+            {
                 return true;
             }
         }
@@ -1451,54 +1523,270 @@ unsafe fn hovered_list_item(
     py: f32,
     depth: usize,
     clip: Option<[f32; 4]>,
-) -> Option<(i32, f32)> {
-    // SAFETY: live widgets; the prologues checked.
+    root_w: f32,
+) -> Option<(i32, f32, i32)> {
+    // SAFETY: `container_children` verifies RTTI `FWUI_AS_CONTAINER` + readable child array.
     unsafe {
-        if depth > 5 || !widget_visible(root) {
+        if depth > 5 {
             return None;
         }
-        let count = ((root + 0x16c) as *const i32).read_unaligned();
-        let children = ((root + 0x170) as *const u64).read_unaligned();
-        if !(1..=512).contains(&count) || !ptr_ok(children) {
+        let Some((children, count)) = container_children(base, root) else {
             return None;
-        }
+        };
         let dyn_list: unsafe extern "C" fn(u64) -> u64 = std::mem::transmute(base + FWUI_DYN_LIST_WIDGET);
         let item_id0: unsafe extern "C" fn(u64, i32) -> i32 = std::mem::transmute(base + FWUI_LIST_ITEM_ID0);
         let is_list = dyn_list(root) != 0;
-        // Only filter out non-highlight rows (Settings headers/separators) when the
-        // list actually uses the selectable highlight child vtable; other lists keep
-        // normal fallback hover behavior.
-        let filter_highlight = is_list
-            && (0..count as usize).any(|i| {
+        let mut visible_rows = 0usize;
+        let mut highlight_rows = 0usize;
+        if is_list {
+            for i in 0..count {
                 let c = ((children + (i * 8) as u64) as *const u64).read_unaligned();
-                widget_visible(c) && row_has_highlight(base, c)
-            });
-        let mut best: Option<(i32, f32)> = None;
-        for i in 0..count as usize {
+                if menu_widget_visible(base, c) {
+                    visible_rows += 1;
+                    if row_has_highlight(base, c) {
+                        highlight_rows += 1;
+                    }
+                }
+            }
+        }
+        let filter_highlight = is_list && should_filter_by_highlight(highlight_rows, visible_rows);
+        let mut best: Option<(i32, f32, i32)> = None;
+        let mut fallback: Option<(i32, f32, i32)> = None;
+        for i in 0..count {
             let child = ((children + (i * 8) as u64) as *const u64).read_unaligned();
-            if !widget_visible(child) {
+            if !menu_widget_visible(base, child) {
                 continue;
             }
-            if let Some((id, area)) = hovered_list_item(base, child, px, py, depth + 1, clip)
-                && best.is_none_or(|(_, a)| area < a)
+            if let Some((id, area, step)) = hovered_list_item(base, child, px, py, depth + 1, clip, root_w)
+                && best.is_none_or(|(_, a, _)| area < a)
             {
-                best = Some((id, area));
+                best = Some((id, area, step));
             }
             if is_list
                 && (!filter_highlight || row_has_highlight(base, child))
                 && let Some(bounds) = widget_bounds(base, child)
-                && rect_inside(bounds, clip)
                 && let Some(area) = rect_area_at(bounds, px, py)
-                && best.is_none_or(|(_, a)| area < a)
             {
                 let id = item_id0(root, i as i32);
                 if id != -1 {
-                    best = Some((id, area));
+                    let step = settings_row_stepper_zone(bounds, root_w, px, is_list && highlight_rows >= 2);
+                    if rect_inside(bounds, clip) {
+                        if best.is_none_or(|(_, a, _)| area < a) {
+                            best = Some((id, area, step));
+                        }
+                    } else if rect_center_inside_y(bounds, clip) && fallback.is_none_or(|(_, a, _)| area < a) {
+                        fallback = Some((id, area, step));
+                    }
                 }
+            }
+        }
+        best.or(fallback)
+    }
+}
+
+#[inline]
+unsafe fn node_vtable_ok(base: usize, node: u64, mgr: bool) -> bool {
+    if !obj_ptr_ok(node) || !mem_readable(node, 0x1b0) {
+        return false;
+    }
+    let expected = (base + if mgr { FOCUS_MANAGER_VTABLE } else { FOCUS_CONTROLLER_VTABLE }) as u64;
+    // SAFETY: `node` passed `mem_readable(node, 0x1b0)` in committed user memory.
+    unsafe { (node as *const u64).read_unaligned() == expected }
+}
+
+/// Validates a `fwuiWidget`'s `m_behaviors` pointer chain (`[w + 0x78]` -> `{ data, u16 count }`)
+/// before invoking any game helper that iterates `0x140c80c30` / `0x14230a660`.
+unsafe fn widget_behaviors_ok(w: u64) -> bool {
+    if !obj_ptr_ok(w) || !mem_readable(w, 0x80) {
+        return false;
+    }
+    // SAFETY: `w` passed `mem_readable(w, 0x80)`.
+    unsafe {
+        let beh = ((w + 0x78) as *const u64).read_unaligned();
+        if beh == 0 {
+            return true;
+        }
+        if !obj_ptr_ok(beh) || !mem_readable(beh, 0x10) {
+            return false;
+        }
+        let data = (beh as *const u64).read_unaligned();
+        let count = ((beh + 0x8) as *const u16).read_unaligned();
+        count == 0 || (count <= 256 && obj_ptr_ok(data) && mem_readable(data, (count as usize) * 8))
+    }
+}
+
+/// Safe wrapper around `fwuiWidget::IsFocusable` (`0x140c80b90`), guarding `[w + 0x78]`
+/// so malformed or non-widget pointers can never dereference invalid memory in `0x14230a660`.
+unsafe fn widget_is_focusable(base: usize, w: u64) -> bool {
+    if !unsafe { menu_widget_visible(base, w) && widget_behaviors_ok(w) } {
+        return false;
+    }
+    // SAFETY: `w` is a live visible `fwuiWidget*` with a valid behavior array; prologue checked.
+    unsafe {
+        let f: unsafe extern "C" fn(u64) -> u8 = std::mem::transmute(base + FWUI_WIDGET_IS_FOCUSABLE);
+        f(w) != 0
+    }
+}
+
+/// Pure-Rust, vtable- and bounds-checked equivalent of the game's recursive leaf check
+/// (`0x14232f2a0` for `FocusController`, `0x142a29660` for `FocusManager`) without invoking
+/// `0x14230a660` on a focus behavior pointer.
+unsafe fn node_has_focusable_leaf(expected_vtbl: u64, node: u64, mgr: bool, depth: usize) -> bool {
+    if depth > 6 || !obj_ptr_ok(node) || !mem_readable(node, 0x1b0) {
+        return false;
+    }
+    let (children_at, count_at, list_at) = if mgr { (0x58, 0x60, 0x198) } else { (0x60, 0x68, 0x1a8) };
+    // SAFETY: `node` passed `mem_readable(node, 0x1b0)`; vtable verified before field reads.
+    unsafe {
+        if (node as *const u64).read_unaligned() != expected_vtbl {
+            return false;
+        }
+        let count = ((node + count_at) as *const u16).read_unaligned() as usize;
+        if count == 0 {
+            return ((node + list_at) as *const u32).read_unaligned() != 0;
+        }
+        if count > 256 {
+            return false;
+        }
+        let children = ((node + children_at) as *const u64).read_unaligned();
+        if !obj_ptr_ok(children) || !mem_readable(children, count * 8) {
+            return false;
+        }
+        for i in 0..count {
+            let child = ((children + (i * 8) as u64) as *const u64).read_unaligned();
+            if node_has_focusable_leaf(expected_vtbl, child, mgr, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Fallback static-button hit-test for non-dynamic-list containers (e.g. pause/modal buttons
+/// or horizontal tab bars) whose child `fwuiWidget`s satisfy `fwuiWidget::IsFocusable`.
+unsafe fn hovered_focusable_widget(
+    base: usize,
+    root: u64,
+    px: f32,
+    py: f32,
+    depth: usize,
+    clip: Option<[f32; 4]>,
+    targets_seen: &mut usize,
+) -> Option<(u64, f32)> {
+    if depth > 5 || !unsafe { menu_widget_visible(base, root) } {
+        return None;
+    }
+    // SAFETY: `container_children` verifies `FWUI_AS_CONTAINER` + readable memory.
+    unsafe {
+        let mut best: Option<(u64, f32)> = None;
+        if let Some((children, count)) = container_children(base, root) {
+            for i in 0..count.min(256) {
+                let child = ((children + (i * 8) as u64) as *const u64).read_unaligned();
+                if !menu_widget_visible(base, child) {
+                    continue;
+                }
+                if let Some((w, area)) = hovered_focusable_widget(base, child, px, py, depth + 1, clip, targets_seen)
+                    && best.is_none_or(|(_, a)| area < a)
+                {
+                    best = Some((w, area));
+                }
+            }
+        }
+        if depth > 0 && widget_is_focusable(base, root) {
+            *targets_seen += 1;
+            if let Some(bounds) = widget_bounds(base, root)
+                && (rect_inside(bounds, clip) || rect_center_inside_y(bounds, clip))
+                && let Some(area) = rect_area_at(bounds, px, py)
+                && best.is_none_or(|(_, a)| area < a)
+            {
+                best = Some((root, area));
             }
         }
         best
     }
+}
+
+/// Counts direct visible children of a container widget (used to identify the active tab
+/// pill whose white selection background child is visible only on the selected tab).
+unsafe fn visible_child_count(base: usize, w: u64) -> usize {
+    let Some((children, count)) = (unsafe { container_children(base, w) }) else {
+        return 0;
+    };
+    let mut vis = 0usize;
+    // SAFETY: `container_children` validated readable `[children .. children + count*8)`.
+    unsafe {
+        for i in 0..count.min(32) {
+            let c = ((children + (i * 8) as u64) as *const u64).read_unaligned();
+            if menu_widget_visible(base, c) {
+                vis += 1;
+            }
+        }
+    }
+    vis
+}
+
+/// Safely scans `top_root_widget` (strictly via `container_children`) for a horizontal
+/// top tab bar (`ESQUEMA DE CONTROLE | CONTROLE | JOGABILIDADE | TELA | ...`) and returns
+/// `(on_tab_bar, tab_delta, tab_count, active_idx)`.
+unsafe fn scan_top_tab_bar(
+    base: usize,
+    w: u64,
+    root_b: [f32; 4],
+    px: f32,
+    py: f32,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<(bool, i32, usize, Option<usize>)> {
+    if depth > 6 || *budget == 0 || !unsafe { menu_widget_visible(base, w) } {
+        return None;
+    }
+    *budget -= 1;
+    if depth > 0
+        && let Some(wb) = unsafe { widget_bounds(base, w) }
+        && wb[1] > root_b[1] + root_b[3] * 0.24
+    {
+        return None;
+    }
+    let Some((children, count)) = (unsafe { container_children(base, w) }) else {
+        return None;
+    };
+    if (2..=32).contains(&count) {
+        let mut cands: [([f32; 4], bool, usize); 32] = [([0.0; 4], false, 0); 32];
+        let mut n = 0usize;
+        // SAFETY: `container_children` validated readable `[children .. children + count*8)`.
+        unsafe {
+            for i in 0..count {
+                let c = ((children + (i * 8) as u64) as *const u64).read_unaligned();
+                if !menu_widget_visible(base, c) {
+                    continue;
+                }
+                if let Some(b) = widget_bounds(base, c)
+                    && n < cands.len()
+                {
+                    let hl = row_has_highlight(base, c);
+                    let vis = visible_child_count(base, c);
+                    cands[n] = (b, hl, vis);
+                    n += 1;
+                }
+            }
+        }
+        if let Some((on_bar, delta, active)) = resolve_top_tab_hit(&cands[..n], root_b, px, py) {
+            return Some((on_bar, delta, n, active));
+        }
+    }
+    // SAFETY: `container_children` validated readable child pointers.
+    unsafe {
+        for i in 0..count.min(64) {
+            let c = ((children + (i * 8) as u64) as *const u64).read_unaligned();
+            if !menu_widget_visible(base, c) {
+                continue;
+            }
+            if let Some(res) = scan_top_tab_bar(base, c, root_b, px, py, depth + 1, budget) {
+                return Some(res);
+            }
+        }
+    }
+    None
 }
 
 /// Walks a focus controller's (`mgr == false`) or a sibling focus
@@ -1512,102 +1800,377 @@ unsafe fn walk_focus(
     node: u64,
     px: f32,
     py: f32,
+    root_w: f32,
     depth: usize,
     best: &mut Option<(f32, Hover)>,
+    targets_seen: &mut usize,
 ) {
-    let (children_at, count_at, list_at, focusable) =
-        if mgr { (0x58, 0x60, 0x198, base + FWUI_IS_FOCUSABLE_2) } else { (0x60, 0x68, 0x1a8, base + FWUI_IS_FOCUSABLE_1) };
-    // SAFETY: live focus nodes (checked as they are reached); prologues checked.
+    let (children_at, count_at, list_at) = if mgr { (0x58, 0x60, 0x198) } else { (0x60, 0x68, 0x1a8) };
+    let expected_vtbl = (base + if mgr { FOCUS_MANAGER_VTABLE } else { FOCUS_CONTROLLER_VTABLE }) as u64;
+    // SAFETY: live focus nodes verified via `mem_readable` + exact vtable + `m_active` + `focus_input_active`.
     unsafe {
-        if depth > 6 || !focus_input_active(node) {
+        if depth > 6
+            || !node_vtable_ok(base, node, mgr)
+            || ((node + 0x3c) as *const u8).read() == 0
+            || !focus_input_active(node)
+        {
             return;
         }
-        let focusable: unsafe extern "C" fn(u64) -> u8 = std::mem::transmute(focusable);
         let count = ((node + count_at) as *const u16).read_unaligned() as usize;
         let children = ((node + children_at) as *const u64).read_unaligned();
-        if (1..=256).contains(&count) && ptr_ok(children) {
+        if (1..=256).contains(&count) && obj_ptr_ok(children) && mem_readable(children, count * 8) {
             for i in 0..count {
                 let child = ((children + (i * 8) as u64) as *const u64).read_unaligned();
-                if !focus_input_active(child) {
+                if !node_vtable_ok(base, child, mgr)
+                    || ((child + 0x3c) as *const u8).read() == 0
+                    || !focus_input_active(child)
+                {
                     continue;
                 }
                 let Some(w) = widget_from_holder(((child + 0x30) as *const u64).read_unaligned()) else { continue };
-                if !widget_visible(w) {
+                if !menu_widget_visible(base, w) {
                     continue;
                 }
                 let sub = ((child + count_at) as *const u16).read_unaligned();
+                let mut sub_best: Option<(f32, Hover)> = None;
                 if sub > 0 {
-                    walk_focus(base, mgr, root, child, px, py, depth + 1, best);
-                }
-                if focusable(child) == 0 {
-                    continue;
-                }
-                if ((child + list_at) as *const u32).read_unaligned() != 0 {
-                    let clip = widget_bounds(base, w);
-                    if let Some((id0, area)) = hovered_list_item(base, w, px, py, 0, clip) {
-                        consider(best, area, Hover::ListItem { mgr, root, list: child, list_widget: w, id0 });
+                    walk_focus(base, mgr, root, child, px, py, root_w, depth + 1, &mut sub_best, targets_seen);
+                    if let Some((area, hover)) = sub_best {
+                        consider(best, area, hover);
                     }
-                } else if sub == 0
-                    && let Some(bounds) = widget_bounds(base, w)
+                }
+                if ((child + list_at) as *const u32).read_unaligned() != 0
+                    && node_has_focusable_leaf(expected_vtbl, child, mgr, 0)
+                {
+                    *targets_seen += 1;
+                    let clip = widget_bounds(base, w);
+                    if let Some((id0, area, row_step)) = hovered_list_item(base, w, px, py, 0, clip, root_w) {
+                        consider(best, area, Hover::ListItem { mgr, root, list: child, list_widget: w, id0, row_step });
+                    } else if let Some((cw, area)) = hovered_focusable_widget(base, w, px, py, 0, clip, targets_seen) {
+                        consider(best, area, Hover::Widget { mgr, root: child, widget: cw });
+                    }
+                } else if (sub == 0 || sub_best.is_none()) && widget_is_focusable(base, w) {
+                    *targets_seen += 1;
+                    if let Some(bounds) = widget_bounds(base, w)
+                        && let Some(area) = rect_area_at(bounds, px, py)
+                    {
+                        consider(best, area, Hover::Widget { mgr, root, widget: w });
+                    }
+                }
+            }
+        } else if let Some(w) = widget_from_holder(((node + 0x30) as *const u64).read_unaligned())
+            && menu_widget_visible(base, w)
+        {
+            if ((node + list_at) as *const u32).read_unaligned() != 0
+                && node_has_focusable_leaf(expected_vtbl, node, mgr, 0)
+            {
+                *targets_seen += 1;
+                let clip = widget_bounds(base, w);
+                if let Some((id0, area, row_step)) = hovered_list_item(base, w, px, py, 0, clip, root_w) {
+                    consider(best, area, Hover::ListItem { mgr, root, list: node, list_widget: w, id0, row_step });
+                } else if let Some((cw, area)) = hovered_focusable_widget(base, w, px, py, 0, clip, targets_seen) {
+                    consider(best, area, Hover::Widget { mgr, root, widget: cw });
+                }
+            } else if widget_is_focusable(base, w) {
+                *targets_seen += 1;
+                if let Some(bounds) = widget_bounds(base, w)
                     && let Some(area) = rect_area_at(bounds, px, py)
                 {
                     consider(best, area, Hover::Widget { mgr, root, widget: w });
                 }
             }
-        } else if ((node + list_at) as *const u32).read_unaligned() != 0
-            && focusable(node) != 0
-            && let Some(w) = widget_from_holder(((node + 0x30) as *const u64).read_unaligned())
-            && let Some((id0, area)) = hovered_list_item(base, w, px, py, 0, widget_bounds(base, w))
-        {
-            consider(best, area, Hover::ListItem { mgr, root, list: node, list_widget: w, id0 });
         }
     }
 }
 
-/// The title's screens take their focus (`0x1422bf310`, `ecx` the count,
-/// `rdx` the screens): first, what the cursor moved onto is selected.
-unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
-    if ui_mode() != UiMode::Menu {
+struct HoverBusyGuard;
+
+impl HoverBusyGuard {
+    fn acquire() -> Option<Self> {
+        (!HOVER_BUSY.swap(true, Ordering::AcqRel)).then_some(Self)
+    }
+}
+
+impl Drop for HoverBusyGuard {
+    fn drop(&mut self) {
+        HOVER_BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn push_unique_root(roots: &mut [(bool, u64); 64], len: &mut usize, mgr: bool, obj: u64) {
+    if *len >= roots.len() {
         return;
     }
-    let Some([nx, ny]) = mm::take_hover_if_moved() else { return };
+    if roots[..*len].iter().any(|&(_, existing)| existing == obj) {
+        return;
+    }
+    roots[*len] = (mgr, obj);
+    *len += 1;
+}
+
+/// Validates and appends a single 16-byte `fwui` wrapper (`{ obj: u64, kind: u8 }`).
+unsafe fn collect_wrapper(base: usize, wrapper: u64, roots: &mut [(bool, u64); 64], len: &mut usize) {
+    if !obj_ptr_ok(wrapper) || !mem_readable(wrapper, 16) {
+        return;
+    }
+    // SAFETY: live wrapper entry checked via `mem_readable` + exact target vtable.
+    unsafe {
+        let kind = ((wrapper + 8) as *const u8).read();
+        if kind > 1 {
+            return;
+        }
+        let mgr = kind == 1;
+        let obj = (wrapper as *const u64).read_unaligned();
+        if node_vtable_ok(base, obj, mgr)
+            && ((obj + 0x3c) as *const u8).read() != 0
+            && focus_input_active(obj)
+        {
+            push_unique_root(roots, len, mgr, obj);
+        }
+    }
+}
+
+fn register_live_focus_svc(svc: usize) -> Option<usize> {
+    if svc == 0 {
+        return None;
+    }
+    for (idx, slot) in LIVE_FOCUS_SVCS.iter().enumerate() {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == svc {
+            return None;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, svc, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn unregister_live_focus_svc(svc: usize) {
+    if svc == 0 {
+        return;
+    }
+    for slot in &LIVE_FOCUS_SVCS {
+        if slot.load(Ordering::Acquire) == svc {
+            let _ = slot.compare_exchange(svc, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+}
+
+unsafe extern "C" fn focus_svc_on_event_before(regs: *mut Regs) {
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: `callhook`'s saved registers.
-    let regs = unsafe { &*regs };
-    let count = regs.rcx as u32 as usize;
-    let screens = regs.rdx;
-    if base == 0 || !(1..=64).contains(&count) || !ptr_ok(screens) {
+    let svc = unsafe { (*regs).rcx };
+    if base == 0 || !obj_ptr_ok(svc) {
         return;
     }
+    // SAFETY: `rcx` is `this` of `fwuiFocusService::OnEvent`; verify exact vtable.
+    let vtbl_ok = unsafe { (svc as *const u64).read_unaligned() == (base + FWUI_FOCUS_SVC_VTABLE) as u64 };
+    if vtbl_ok && let Some(slot) = register_live_focus_svc(svc as usize) {
+        // SAFETY: vtable matched `fwuiFocusService`.
+        let stack_count = unsafe { ((svc + 0x5c) as *const u32).read_unaligned() };
+        tracing::info!(
+            slot,
+            svc = format_args!("{svc:#x}"),
+            stack_count,
+            "menu mouse: captured live fwuiFocusService via OnEvent"
+        );
+    }
+}
+
+unsafe extern "C" fn focus_svc_dtor_before(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers.
+    let svc = unsafe { (*regs).rcx as usize };
+    unregister_live_focus_svc(svc);
+}
+
+unsafe fn collect_roots_from_svc(base: usize, svc: u64, roots: &mut [(bool, u64); 64], len: &mut usize) -> usize {
+    if !obj_ptr_ok(svc) || !mem_readable(svc, 0x70) {
+        return 0;
+    }
+    // SAFETY: `svc` verified committed readable + exact `fwuiFocusService` vtable.
+    unsafe {
+        if (svc as *const u64).read_unaligned() != (base + FWUI_FOCUS_SVC_VTABLE) as u64 {
+            return 0;
+        }
+        let stack_count = ((svc + 0x5c) as *const u32).read_unaligned() as usize;
+        let stack = ((svc + 0x60) as *const u64).read_unaligned();
+        if !(1..=64).contains(&stack_count) || !obj_ptr_ok(stack) || !mem_readable(stack, stack_count * 8) {
+            return stack_count;
+        }
+        let before = *len;
+        // Inspect the top screen first; if a non-focusable overlay sits on top, fall back
+        // down the screen stack (mirroring `0x1422beda0`) until active focus roots are found.
+        for s_idx in (0..stack_count).rev() {
+            let screen = ((stack + (s_idx * 8) as u64) as *const u64).read_unaligned();
+            if !obj_ptr_ok(screen) || !mem_readable(screen, 0x38) {
+                continue;
+            }
+            let p_count = ((screen + 0x2c) as *const u32).read_unaligned() as usize;
+            let p_arr = ((screen + 0x30) as *const u64).read_unaligned();
+            if (1..=64).contains(&p_count) && obj_ptr_ok(p_arr) && mem_readable(p_arr, p_count * 8) {
+                for i in 0..p_count {
+                    let wrapper = ((p_arr + (i * 8) as u64) as *const u64).read_unaligned();
+                    collect_wrapper(base, wrapper, roots, len);
+                }
+            }
+            for (c_off, a_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
+                let i_count = ((screen + c_off) as *const u32).read_unaligned() as usize;
+                let i_arr = ((screen + a_off) as *const u64).read_unaligned();
+                if (1..=64).contains(&i_count) && obj_ptr_ok(i_arr) && mem_readable(i_arr, i_count * 16) {
+                    for i in 0..i_count {
+                        collect_wrapper(base, i_arr + (i * 16) as u64, roots, len);
+                    }
+                }
+            }
+            if *len > before {
+                break;
+            }
+        }
+        stack_count
+    }
+}
+
+unsafe fn apply_menu_hover_on_roots(
+    base: usize,
+    roots: &[(bool, u64)],
+    hover_seq: u64,
+    [nx, ny]: [f32; 2],
+    source: &'static str,
+) {
+    if roots.is_empty() {
+        esc_rig::clear_hovered_actions();
+        mm::mark_hover_applied(hover_seq);
+        return;
+    }
+    mm::set_hover_tick_active(true);
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the screens' live focus objects, checked as read; every
-        // function called had its prologue checked at install.
+        // SAFETY: every `(mgr, obj)` in `roots` was `mem_readable` + vtable-verified on the UI thread.
         unsafe {
-            let mut best = None;
-            for i in 0..count {
-                let wrapper = ((screens + (i * 8) as u64) as *const u64).read_unaligned();
-                if !ptr_ok(wrapper) {
-                    continue;
-                }
-                let kind = ((wrapper + 8) as *const u8).read();
-                let obj = (wrapper as *const u64).read_unaligned();
-                if kind > 1 || !focus_input_active(obj) {
-                    continue;
-                }
+            // Prefer the widest full-screen root bounds across all active screens so
+            // narrow vertical sidebars never compress cursor X coordinates.
+            let mut full_root: Option<[f32; 4]> = None;
+            let mut full_top_widget: u64 = 0;
+            for &(_, obj) in roots {
                 let Some(root_w) = widget_from_holder(((obj + 0x30) as *const u64).read_unaligned()) else {
                     continue;
                 };
-                if !widget_visible(root_w) {
+                if !menu_widget_visible(base, root_w) {
                     continue;
                 }
-                let (px, py) = match widget_bounds(base, top_root_widget(root_w)) {
-                    Some([rx, ry, rw, rh]) => (rx + nx * rw, ry + ny * rh),
-                    None => (nx, ny),
-                };
-                walk_focus(base, kind == 1, obj, obj, px, py, 0, &mut best);
+                let top_w = top_root_widget(base, root_w);
+                if let Some(b) = widget_bounds(base, top_w)
+                    && full_root.is_none_or(|cur| b[2] * b[3] > cur[2] * cur[3])
+                {
+                    full_root = Some(b);
+                    full_top_widget = top_w;
+                }
             }
-            let Some((_, hover)) = best else { return };
+            let mut best = None;
+            let mut targets_seen = 0usize;
+            for &(mgr, obj) in roots {
+                let Some(root_w) = widget_from_holder(((obj + 0x30) as *const u64).read_unaligned()) else {
+                    continue;
+                };
+                if !menu_widget_visible(base, root_w) {
+                    continue;
+                }
+                let root_b = full_root.or_else(|| widget_bounds(base, top_root_widget(base, root_w)));
+                let (px, py, rw) = match root_b {
+                    Some([rx, ry, rw, rh]) => (rx + nx * rw, ry + ny * rh, rw),
+                    None => (nx, ny, 0.0),
+                };
+                walk_focus(base, mgr, obj, obj, px, py, rw, 0, &mut best, &mut targets_seen);
+            }
+            // Scan top tab bar (`ESQUEMA DE CONTROLE | CONTROLE | JOGABILIDADE | TELA | ...`)
+            // only when the cursor is in the upper header strip and not over a regular menu row.
+            let mut on_tab_bar = false;
+            let mut tab_delta = 0i32;
+            if best.is_none()
+                && ny <= 0.175
+                && let Some(rb) = full_root
+            {
+                let px = rb[0] + nx * rb[2];
+                let py = rb[1] + ny * rb[3];
+                if full_top_widget != 0 {
+                    let mut budget = 384usize;
+                    if let Some((on_bar, delta, tab_count, active_idx)) =
+                        scan_top_tab_bar(base, full_top_widget, rb, px, py, 0, &mut budget)
+                    {
+                        static LOGGED_TOP_TABS: AtomicBool = AtomicBool::new(false);
+                        if !LOGGED_TOP_TABS.swap(true, Ordering::Relaxed) {
+                            tracing::info!(
+                                tab_count,
+                                active_idx = ?active_idx,
+                                on_bar,
+                                delta,
+                                "menu mouse: top tab bar detected in fwui tree"
+                            );
+                        }
+                        on_tab_bar = on_bar;
+                        tab_delta = delta;
+                    }
+                }
+                // Tight fallback for `[Tab]` (left icon) and `[Q / M5]` (right icon) prompts
+                // in the upper header strip when a screen uses a non-container tab header.
+                if !on_tab_bar && let Some(delta) = fallback_header_tab_delta(nx, ny) {
+                    on_tab_bar = true;
+                    tab_delta = delta;
+                }
+            }
+            let row_step = match best {
+                Some((_, Hover::ListItem { row_step, .. })) => row_step,
+                _ => 0,
+            };
+            esc_rig::set_hovered_actions(on_tab_bar, tab_delta, row_step);
+
+            static LOGGED_FIRST_MENU_HOVER: AtomicBool = AtomicBool::new(false);
+            static LOGGED_FIRST_MENU_HIT: AtomicBool = AtomicBool::new(false);
+            let describe = |b: Option<(f32, Hover)>| match b {
+                Some((_, Hover::ListItem { id0, mgr, row_step, .. })) => {
+                    format!("ListItem(id0={id0},mgr={mgr},step={row_step})")
+                }
+                Some((_, Hover::Widget { mgr, .. })) => format!("Widget(mgr={mgr})"),
+                None => "None".to_owned(),
+            };
+            if !LOGGED_FIRST_MENU_HOVER.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    source,
+                    roots = roots.len(),
+                    targets = targets_seen,
+                    nx = format_args!("{nx:.3}"),
+                    ny = format_args!("{ny:.3}"),
+                    root = ?full_root,
+                    hit = describe(best),
+                    "menu mouse: first Esc menu hover probe"
+                );
+            }
+            let Some((_, hover)) = best else {
+                mm::mark_hover_applied(hover_seq);
+                return;
+            };
+            if !LOGGED_FIRST_MENU_HIT.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    source,
+                    roots = roots.len(),
+                    targets = targets_seen,
+                    nx = format_args!("{nx:.3}"),
+                    ny = format_args!("{ny:.3}"),
+                    hit = describe(best),
+                    "menu mouse: first Esc menu button/item hit"
+                );
+            }
             let set_target = |mgr: bool, root: u64, widget: u64| {
+                if !node_vtable_ok(base, root, mgr)
+                    || !menu_widget_visible(base, widget)
+                    || !widget_behaviors_ok(widget)
+                {
+                    return;
+                }
                 let (at, how) = if mgr { (FWUI_MGR_SET_TARGET, 2) } else { (FWUI_CTRL_SET_TARGET, 3) };
                 let f: unsafe extern "C" fn(u64, *const HitTarget, u32) = std::mem::transmute(base + at);
                 let target = HitTarget::widget(widget);
@@ -1615,9 +2178,13 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
             };
             match hover {
                 Hover::Widget { mgr, root, widget } => set_target(mgr, root, widget),
-                Hover::ListItem { mgr, root, list, list_widget, id0 } => {
+                Hover::ListItem { mgr, root, list, list_widget, id0, .. } => {
                     if list != root {
                         set_target(mgr, root, list_widget);
+                    }
+                    if !node_vtable_ok(base, list, mgr) {
+                        mm::mark_hover_applied(hover_seq);
+                        return;
                     }
                     let (current, wanted, how, process) =
                         if mgr { (0x190, 0x178, 2, FWUI_MGR_PROCESS_FOCUS) } else { (0x19c, 0x180, 3, FWUI_CTRL_PROCESS_FOCUS) };
@@ -1629,8 +2196,142 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
                     }
                 }
             }
+            mm::mark_hover_applied(hover_seq);
         }
     });
+}
+
+/// Per-frame `ui_subsystem::Update` (`0x140cab2f0`, `rcx = ui_subsystem*`):
+/// walks all live `fwuiFocusService` instances captured via `OnEvent` (plus
+/// `[ui_subsystem + 0x2c8 + 0x1118]` when initialized) and updates hover focus
+/// smoothly on every Esc/Pause/Options frame.
+unsafe extern "C" fn ui_subsystem_update_before(regs: *mut Regs) {
+    if ui_mode() != UiMode::Menu {
+        return;
+    }
+    let Some(_guard) = HoverBusyGuard::acquire() else { return };
+    let Some((hover_seq, norm)) = mm::take_hover_if_moved() else { return };
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `callhook`'s saved registers.
+    let subsys = unsafe { (*regs).rcx };
+    if base == 0 {
+        mm::mark_hover_applied(hover_seq);
+        return;
+    }
+    reset_mem_cache();
+    let mut roots = [(false, 0u64); 64];
+    let mut len = 0usize;
+    let mut svcs_checked = 0usize;
+    let mut max_stack = 0usize;
+    // SAFETY: every service pointer is `mem_readable` + vtable-verified against `FWUI_FOCUS_SVC_VTABLE`.
+    unsafe {
+        for slot in &LIVE_FOCUS_SVCS {
+            let svc = slot.load(Ordering::Acquire) as u64;
+            if svc != 0 {
+                svcs_checked += 1;
+                max_stack = max_stack.max(collect_roots_from_svc(base, svc, &mut roots, &mut len));
+            }
+        }
+        if obj_ptr_ok(subsys) && mem_readable(subsys.wrapping_add(UI_MGR_OFFSET), 0x1140) {
+            let ui_mgr = subsys.wrapping_add(UI_MGR_OFFSET);
+            if ((ui_mgr + UI_MGR_INITIALIZED_OFF) as *const u8).read() == 1 {
+                let svc = ((ui_mgr + UI_MGR_FOCUS_SVC_OFF) as *const u64).read_unaligned();
+                if svc != 0 {
+                    svcs_checked += 1;
+                    max_stack = max_stack.max(collect_roots_from_svc(base, svc, &mut roots, &mut len));
+                }
+            }
+        }
+        static LOGGED_FIRST_TICK: AtomicBool = AtomicBool::new(false);
+        if !LOGGED_FIRST_TICK.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                svcs_checked,
+                max_stack,
+                roots = len,
+                "menu mouse: first ui_subsystem::Update tick in UiMode::Menu"
+            );
+        }
+        static LOGGED_FIRST_NONEMPTY_STACK: AtomicBool = AtomicBool::new(false);
+        if max_stack > 0 && !LOGGED_FIRST_NONEMPTY_STACK.swap(true, Ordering::Relaxed) {
+            // If a screen is on the stack but `roots == 0`, inspect raw screen header once.
+            let mut diag = String::new();
+            if len == 0 {
+                for slot in &LIVE_FOCUS_SVCS {
+                    let svc = slot.load(Ordering::Acquire) as u64;
+                    if !obj_ptr_ok(svc) || (svc as *const u64).read_unaligned() != (base + FWUI_FOCUS_SVC_VTABLE) as u64 {
+                        continue;
+                    }
+                    let sc = ((svc + 0x5c) as *const u32).read_unaligned() as usize;
+                    let st = ((svc + 0x60) as *const u64).read_unaligned();
+                    if (1..=64).contains(&sc) && obj_ptr_ok(st) {
+                        let scr = ((st + ((sc - 1) * 8) as u64) as *const u64).read_unaligned();
+                        if obj_ptr_ok(scr) {
+                            let pc = ((scr + 0x2c) as *const u32).read_unaligned();
+                            let pa = ((scr + 0x30) as *const u64).read_unaligned();
+                            let c0 = ((scr + 0x0c) as *const u32).read_unaligned();
+                            let c1 = ((scr + 0x1c) as *const u32).read_unaligned();
+                            let mut first = String::from("none");
+                            if pc > 0 && obj_ptr_ok(pa) {
+                                let w0 = (pa as *const u64).read_unaligned();
+                                if obj_ptr_ok(w0) {
+                                    let o0 = (w0 as *const u64).read_unaligned();
+                                    let k0 = ((w0 + 8) as *const u8).read();
+                                    let vt = if obj_ptr_ok(o0) { (o0 as *const u64).read_unaligned().wrapping_sub(base as u64) } else { 0 };
+                                    let act = if obj_ptr_ok(o0) { ((o0 + 0x3c) as *const u8).read() } else { 0 };
+                                    let inp = focus_input_active(o0);
+                                    first = format!("kind={k0},vtbl=+{vt:#x},act={act},inp={inp}");
+                                }
+                            }
+                            diag = format!("pc={pc},c0={c0},c1={c1},first=({first})");
+                            break;
+                        }
+                    }
+                }
+            }
+            tracing::info!(
+                svcs_checked,
+                max_stack,
+                roots = len,
+                diag,
+                "menu mouse: first active screen stack observed in ui_subsystem::Update"
+            );
+        }
+        apply_menu_hover_on_roots(base, &roots[..len], hover_seq, norm, "tick");
+    }
+}
+
+/// Screen-activation focus pass (`0x1422bf310`, `ecx` the count, `rdx` the screens):
+/// syncs hover immediately when a screen activates with `bl != 0`.
+unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
+    if ui_mode() != UiMode::Menu {
+        return;
+    }
+    let Some(_guard) = HoverBusyGuard::acquire() else { return };
+    let Some((hover_seq, norm)) = mm::take_hover_if_moved() else { return };
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `callhook`'s saved registers.
+    let regs = unsafe { &*regs };
+    let count = regs.rcx as u32 as usize;
+    let screens = regs.rdx;
+    if base == 0 || !(1..=64).contains(&count) || !obj_ptr_ok(screens) {
+        mm::mark_hover_applied(hover_seq);
+        return;
+    }
+    reset_mem_cache();
+    if !mem_readable(screens, count * 8) {
+        mm::mark_hover_applied(hover_seq);
+        return;
+    }
+    let mut roots = [(false, 0u64); 64];
+    let mut len = 0usize;
+    // SAFETY: live wrapper pointer array validated per element by `collect_wrapper`.
+    unsafe {
+        for i in 0..count {
+            let wrapper = ((screens + (i * 8) as u64) as *const u64).read_unaligned();
+            collect_wrapper(base, wrapper, &mut roots, &mut len);
+        }
+        apply_menu_hover_on_roots(base, &roots[..len], hover_seq, norm, "push");
+    }
 }
 
 /// The map's and the menus' hooks, after the look's.
@@ -1704,9 +2405,9 @@ unsafe fn install_menus(base: usize) {
             Err(e) => tracing::warn!("menu mouse: no map drag (no return stub: {e})"),
         }
     }
-    let fwui = same(FWUI_GET_BOUNDS, &FWUI_GET_BOUNDS_PROLOGUE)
-        && same(FWUI_IS_FOCUSABLE_1, &FWUI_IS_FOCUSABLE_1_PROLOGUE)
-        && same(FWUI_IS_FOCUSABLE_2, &FWUI_IS_FOCUSABLE_2_PROLOGUE)
+    let fwui = same(FWUI_AS_CONTAINER, &FWUI_AS_CONTAINER_PROLOGUE)
+        && same(FWUI_GET_BOUNDS, &FWUI_GET_BOUNDS_PROLOGUE)
+        && same(FWUI_WIDGET_IS_FOCUSABLE, &FWUI_WIDGET_IS_FOCUSABLE_PROLOGUE)
         && same(FWUI_DYN_LIST_WIDGET, &FWUI_DYN_LIST_WIDGET_PROLOGUE)
         && same(FWUI_LIST_ITEM_ID0, &FWUI_LIST_ITEM_ID0_PROLOGUE)
         && same(FWUI_CTRL_PROCESS_FOCUS, &FWUI_CTRL_PROCESS_FOCUS_PROLOGUE)
@@ -1716,16 +2417,179 @@ unsafe fn install_menus(base: usize) {
     if !fwui {
         tracing::warn!("menu mouse: no hover-to-select (the menus' code is not as expected)");
     } else {
-        match unsafe { callhook::hook_entry(base + UI_SCREENS_LOOP, &UI_SCREENS_LOOP_PROLOGUE, ui_screens_before) } {
-            Ok(()) => tracing::info!("menu mouse: hover-to-select on the title's menus hooked"),
-            Err(e) => tracing::warn!("menu mouse: no hover-to-select ({e})"),
+        let tick = unsafe {
+            callhook::hook_entry(
+                base + UI_SUBSYSTEM_UPDATE,
+                &UI_SUBSYSTEM_UPDATE_PROLOGUE,
+                ui_subsystem_update_before,
+            )
+        };
+        let on_event = unsafe {
+            callhook::hook_entry(
+                base + FWUI_FOCUS_SVC_ON_EVENT,
+                &FWUI_FOCUS_SVC_ON_EVENT_PROLOGUE,
+                focus_svc_on_event_before,
+            )
+        };
+        let dtor = unsafe {
+            callhook::hook_entry(
+                base + FWUI_FOCUS_SVC_DTOR,
+                &FWUI_FOCUS_SVC_DTOR_PROLOGUE,
+                focus_svc_dtor_before,
+            )
+        };
+        let push = unsafe { callhook::hook_entry(base + UI_SCREENS_LOOP, &UI_SCREENS_LOOP_PROLOGUE, ui_screens_before) };
+        match (tick, on_event, dtor, push) {
+            (Ok(()), Ok(()), Ok(()), Ok(())) => tracing::info!(
+                "menu mouse: hover-to-select on Esc menus hooked (per-frame 0xcab2f0 + svc OnEvent 0x583f9b0 / dtor 0x22bc100 + push 0x22bf310)"
+            ),
+            (t, ev, dt, p) => tracing::warn!(
+                tick = t.is_ok(),
+                on_event = ev.is_ok(),
+                dtor = dt.is_ok(),
+                push = p.is_ok(),
+                "menu mouse: partial Esc hover hooks installed"
+            ),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicPair, rect_inside, share_latched};
+    use super::{
+        AtomicPair, mem_readable, node_has_focusable_leaf, obj_ptr_ok, push_unique_root, rdata_vtable_ok,
+        rect_center_inside_y, rect_inside, resolve_top_tab_hit, settings_row_stepper_zone, share_latched,
+        should_filter_by_highlight, widget_behaviors_ok,
+    };
+
+    #[test]
+    fn mem_readable_and_rdata_vtable_reject_unmapped_leaf_crash_pointer() {
+        // Reproduces exact crash pointer `0x45000007f0` from `bta6.exe+0x907f29`
+        assert!(obj_ptr_ok(0x45_0000_07f0));
+        assert!(!mem_readable(0x45_0000_07f0, 0x160));
+        let stack_val = [0u64; 64];
+        assert!(mem_readable(stack_val.as_ptr() as u64, 0x160));
+
+        let fake_base: usize = 0x1_4000_0000;
+        assert!(rdata_vtable_ok(fake_base, 0x1_461b_9f10));
+        assert!(rdata_vtable_ok(fake_base, 0x1_4631_4eb0));
+        assert!(!rdata_vtable_ok(fake_base, 0x1_4000_1000)); // .text, not .rdata
+        assert!(!rdata_vtable_ok(fake_base, 0x9_38ce_4730)); // heap, not .rdata
+        assert!(!rdata_vtable_ok(fake_base, 0x1_461b_9f14)); // unaligned
+    }
+
+    #[test]
+    fn top_tab_bar_and_settings_stepper_hit_zones_compute_exact_deltas() {
+        let root_b = [0.0, 0.0, 3840.0, 2160.0];
+        let tabs = [
+            ([180.0, 150.0, 420.0, 65.0], false, 1usize),
+            ([620.0, 150.0, 280.0, 65.0], false, 1),
+            ([920.0, 150.0, 340.0, 65.0], true, 2), // active tab (index 2)
+            ([1280.0, 150.0, 220.0, 65.0], false, 1),
+            ([1520.0, 150.0, 260.0, 65.0], false, 1),
+        ];
+        // Click TELA (idx 3) from JOGABILIDADE (idx 2) -> +1 RB
+        assert_eq!(resolve_top_tab_hit(&tabs, root_b, 1350.0, 180.0), Some((true, 1, Some(2))));
+        // Click ESQUEMA DE CONTROLE (idx 0) from idx 2 -> -2 LB
+        assert_eq!(resolve_top_tab_hit(&tabs, root_b, 300.0, 180.0), Some((true, -2, Some(2))));
+        // Click [Tab] left icon -> -1 LB
+        assert_eq!(resolve_top_tab_hit(&tabs, root_b, 100.0, 180.0), Some((true, -1, Some(2))));
+        // Click [Q / M5] right icon -> +1 RB
+        assert_eq!(resolve_top_tab_hit(&tabs, root_b, 1850.0, 180.0), Some((true, 1, Some(2))));
+        // Cursor below tab bar -> not on tab bar
+        assert_eq!(resolve_top_tab_hit(&tabs, root_b, 300.0, 500.0), Some((false, 0, Some(2))));
+
+        // Settings row stepper zones (< and > on right edge)
+        let row = [60.0, 500.0, 1880.0, 110.0];
+        assert_eq!(settings_row_stepper_zone(row, 3840.0, 300.0, true), 0); // label -> A
+        assert_eq!(settings_row_stepper_zone(row, 3840.0, 60.0 + 1880.0 * 0.916, true), -1); // '<' -> LEFT
+        assert_eq!(settings_row_stepper_zone(row, 3840.0, 60.0 + 1880.0 * 0.965, true), 1); // '>' -> RIGHT
+        // Non-settings pause row never triggers stepper zone
+        assert_eq!(settings_row_stepper_zone(row, 3840.0, 60.0 + 1880.0 * 0.965, false), 0);
+    }
+
+    #[test]
+    fn obj_ptr_and_behavior_array_guards_reject_corrupt_pointers() {
+        assert!(!obj_ptr_ok(0));
+        assert!(!obj_ptr_ok(0x1000));
+        assert!(!obj_ptr_ok(0x1_0004)); // 4-byte aligned, not 8-byte aligned
+        assert!(!obj_ptr_ok(0x2cae_0838_770f_1a11)); // non-canonical garbage from crash dump
+        assert!(obj_ptr_ok(0x9_3510_5600));
+
+        // Synthetic widget buffer (at least 0x80 bytes) with safe vs corrupt [w + 0x78]
+        #[repr(align(16))]
+        struct Buf([u64; 32]);
+        let mut w = Buf([0; 32]);
+        // Null m_behaviors -> safe (game lookup returns NULL immediately)
+        assert!(unsafe { widget_behaviors_ok(w.0.as_ptr() as u64) });
+
+        // Corrupt m_behaviors reproducing the exact 0xC0000005 crash pattern:
+        // [node + 0x78] -> node + 0x88, where [node + 0x88] holds non-canonical garbage.
+        let base_ptr = w.0.as_ptr() as u64;
+        w.0[0x78 / 8] = base_ptr + 0x88;
+        w.0[0x88 / 8] = 0x2cae_0838_770f_1a11;
+        w.0[0x90 / 8] = 3; // non-zero count
+        assert!(!unsafe { widget_behaviors_ok(w.0.as_ptr() as u64) });
+
+        // Valid populated behavior array
+        let backing = [0u64; 4];
+        let beh_arr = [backing.as_ptr() as u64, 2u64];
+        w.0[0x78 / 8] = beh_arr.as_ptr() as u64;
+        assert!(unsafe { widget_behaviors_ok(w.0.as_ptr() as u64) });
+
+        // Out-of-bounds count rejected
+        let bad_count = [backing.as_ptr() as u64, 999u64];
+        w.0[0x78 / 8] = bad_count.as_ptr() as u64;
+        assert!(!unsafe { widget_behaviors_ok(w.0.as_ptr() as u64) });
+    }
+
+    #[test]
+    fn node_has_focusable_leaf_validates_vtables_and_recurses_safely() {
+        #[repr(align(16))]
+        struct Node([u8; 0x1c0]);
+        let vtbl: u64 = 0x1_461b_9f10;
+
+        // Leaf FocusController with [node + 0x1a8] == 1 -> focusable
+        let mut leaf = Node([0; 0x1c0]);
+        leaf.0[0..8].copy_from_slice(&vtbl.to_le_bytes());
+        leaf.0[0x1a8..0x1ac].copy_from_slice(&1u32.to_le_bytes());
+        assert!(unsafe { node_has_focusable_leaf(vtbl, leaf.0.as_ptr() as u64, false, 0) });
+        // Wrong vtable -> rejected cleanly
+        assert!(!unsafe { node_has_focusable_leaf(vtbl + 8, leaf.0.as_ptr() as u64, false, 0) });
+
+        // Parent FocusController with child pointing to leaf -> focusable
+        let children = [leaf.0.as_ptr() as u64];
+        let mut parent = Node([0; 0x1c0]);
+        parent.0[0..8].copy_from_slice(&vtbl.to_le_bytes());
+        parent.0[0x60..0x68].copy_from_slice(&(children.as_ptr() as u64).to_le_bytes());
+        parent.0[0x68..0x6a].copy_from_slice(&1u16.to_le_bytes());
+        assert!(unsafe { node_has_focusable_leaf(vtbl, parent.0.as_ptr() as u64, false, 0) });
+
+        // Root deduplication
+        let mut roots = [(false, 0u64); 64];
+        let mut len = 0;
+        push_unique_root(&mut roots, &mut len, false, 0x1_0000);
+        push_unique_root(&mut roots, &mut len, false, 0x1_0000);
+        push_unique_root(&mut roots, &mut len, true, 0x2_0000);
+        assert_eq!(len, 2);
+        assert_eq!(roots[0], (false, 0x1_0000));
+        assert_eq!(roots[1], (true, 0x2_0000));
+    }
+
+    #[test]
+    fn highlight_filter_never_locks_out_single_bar_pause_menus() {
+        // Pause submenus with a single moving highlight bar (`1` of `3` rows) must NOT filter.
+        assert!(!should_filter_by_highlight(1, 3));
+        assert!(!should_filter_by_highlight(0, 3));
+        // Settings lists where every selectable row has the highlight vtable (`4` of `6`) filter headers.
+        assert!(should_filter_by_highlight(4, 6));
+        // Lists where every visible row has the highlight vtable need no filtering.
+        assert!(!should_filter_by_highlight(4, 4));
+        // Relaxed center-Y clip accepts rows whose highlight border overhangs horizontally/vertically.
+        let clip = Some([100.0, 200.0, 400.0, 300.0]);
+        assert!(rect_center_inside_y([92.0, 195.0, 416.0, 40.0], clip));
+        assert!(!rect_center_inside_y([100.0, 150.0, 400.0, 40.0], clip));
+    }
 
     #[test]
     fn rect_inside_clips_partially_scrolled_rows_with_slack() {

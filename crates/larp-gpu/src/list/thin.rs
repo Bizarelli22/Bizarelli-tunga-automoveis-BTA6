@@ -622,7 +622,21 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let t_chunk = std::time::Instant::now();
+            let (calls, closed) = translate(back, &chunk, &self.abandoned);
+            let chunk_us = t_chunk.elapsed().as_micros() as u64;
+            if bta6_hydration::diagnostics::is_slow_thin_chunk(chunk_us) {
+                let vstate = crate::cardmem::vram_state().as_str();
+                tracing::warn!(
+                    chunk_ms = format_args!("{:.1}", chunk_us as f64 / 1e3),
+                    calls,
+                    kind = self.kind,
+                    closed,
+                    vram_state = vstate,
+                    cause = bta6_hydration::diagnostics::classify_slow_thin_chunk(calls, vstate),
+                    "bta6_hydration::diagnostics: slow thin chunk"
+                );
+            }
             prev = Some((chunk, closed));
         }
     }

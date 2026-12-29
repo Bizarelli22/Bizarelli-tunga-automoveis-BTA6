@@ -108,7 +108,9 @@ fn allocator_flags() -> u32 {
 // Keep compact 32 MiB top blocks on < 10 GiB GPUs (e.g. 8 GB RX 6600) so
 // stranded slack stays bounded and heap compaction triggers twice as soon (#871).
 const BLOCK: u64 = 64 << 20;
+#[cfg(test)]
 const BLOCK_COMPACT: u64 = 32 << 20;
+#[cfg(test)]
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
@@ -119,11 +121,12 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
-            BLOCK_COMPACT
-        }
-        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
-        _ => BLOCK,
+        Some(f) => bta6_hydration::vram::select_tex_block_bytes(
+            f.budget,
+            f.target().saturating_sub(f.used),
+            bta6_hydration::vram::tight_tile_heaps_enabled(),
+        ),
+        None => BLOCK,
     }
 }
 
@@ -514,15 +517,15 @@ mod tests {
         let mid11g = card(11 << 30, 1 << 30);
         let roomy14g = card(14 << 30, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, mid8g), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, mid8g_tight), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, small), bta6_hydration::vram::TEX_BLOCK_TIGHT_8GB);
+        assert_eq!(select_block_size(None, mid8g), bta6_hydration::vram::TEX_BLOCK_TIGHT_8GB);
+        assert_eq!(select_block_size(None, mid8g_tight), bta6_hydration::vram::TEX_BLOCK_TIGHT_8GB);
         assert_eq!(select_block_size(None, mid11g), BLOCK);
         assert_eq!(select_block_size(None, roomy14g), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(11 << 30, 8 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some(" 8 "), roomy14g), 8 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("7"), small), bta6_hydration::vram::TEX_BLOCK_TIGHT_8GB);
         assert_eq!(select_block_size(Some("257"), roomy14g), BLOCK_STREAMING);
     }
 }

@@ -138,10 +138,11 @@ impl Figures {
 pub(crate) use bta6_hydration::vram::VramState;
 use bta6_hydration::vram::{
     self as hydration_vram, POST_DRAIN_GROWTH_HOLD_MS,
-    next_vram_state, reserve_for_state, unplanned_shared_bytes,
+    hysteresis_v2_enabled, next_vram_state_with, reserve_for_state,
+    should_sample_shared_baseline, unplanned_shared_bytes,
 };
 #[cfg(test)]
-use bta6_hydration::vram::{RESERVE_TIGHT, should_drain_vram};
+use bta6_hydration::vram::{RESERVE_TIGHT, next_vram_state, should_drain_vram};
 
 /// The least margin between the budget and the target. (A sixteenth of the
 /// budget, at least 256 MB, held a 6 GB card at 4.7-4.8 GB of a budget of
@@ -202,6 +203,7 @@ fn vram_drain_recover_enabled() -> bool {
 }
 
 static SHARED_BASELINE: AtomicU64 = AtomicU64::new(u64::MAX);
+static WORLD_ENTER_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static DRAIN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DRAIN_EVENTS: AtomicU64 = AtomicU64::new(0);
 static LAST_DRAIN_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -264,18 +266,43 @@ fn refresh_look(l: &mut Look) {
         LAST_SHARED_MB.store(shared_used >> 20, Relaxed);
         let planned_pc = crate::hostmem::now().total(crate::hostmem::Place::Pc);
         let unplanned_shared = unplanned_shared_bytes(shared_used, planned_pc);
-        if frame >= 180 && shared_used > 0 {
+        let hyst_v2 = hysteresis_v2_enabled();
+        let world_entered = crate::planes::world_entered();
+        let world_frames = if world_entered {
+            let enter = match WORLD_ENTER_FRAME.compare_exchange(u64::MAX, frame, Relaxed, Relaxed) {
+                Ok(_) => frame,
+                Err(existing) => existing,
+            };
+            frame.saturating_sub(enter)
+        } else {
+            0
+        };
+        if should_sample_shared_baseline(
+            frame,
+            world_entered,
+            world_frames,
+            f.used,
+            f.budget,
+            shared_used,
+            hyst_v2,
+        ) {
             let _ = SHARED_BASELINE.fetch_min(unplanned_shared, Relaxed);
         }
         let baseline = SHARED_BASELINE.load(Relaxed);
         let prev = vram_state();
-        let next = next_vram_state(prev, f.used, f.budget, unplanned_shared, baseline);
+        let next = next_vram_state_with(prev, f.used, f.budget, unplanned_shared, baseline, hyst_v2);
         VRAM_STATE.store(next as u8, Relaxed);
         let draining = next == VramState::Drain;
         let was = DRAIN_ACTIVE.swap(draining, Relaxed);
         if draining && !was {
             DRAIN_EVENTS.fetch_add(1, Relaxed);
-            crate::ownedslab::drop_current_under_pressure();
+            if bta6_hydration::owned_slab::should_drop_partial_slab(
+                f.used,
+                f.target(),
+                bta6_hydration::owned_slab::owned_slab_v2_enabled(),
+            ) {
+                crate::ownedslab::drop_current_under_pressure();
+            }
             tracing::info!(
                 local_mb = f.used >> 20,
                 budget_mb = f.budget >> 20,
@@ -576,11 +603,33 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let free_heaps = bta6_hydration::diagnostics::format_free_heaps(&crate::heaps::card_free_breakdown());
+    let (owned_live_mb, owned_kept_mb) = crate::ownedslab::diag_mb();
+    let (small_live_mb, small_kept_mb) = crate::smallslab::diag_copies_mb();
+    let [copyheap_placed, copyheap_count, _] = crate::copyheaps::counts();
+    let copyheap_created_bytes = crate::copyheaps::created_bytes();
+    let (gov_skip_high, gov_skip_copyheap) = bta6_hydration::residency::suppressed_counts();
+    let copies_src = bta6_hydration::diagnostics::CopiesBreakdown {
+        owned_live_mb,
+        owned_kept_mb,
+        small_live_mb,
+        small_kept_mb,
+        copyheap_count,
+        copyheap_slab_bytes: crate::copyheaps::SLAB,
+        copyheap_created_bytes,
+        copyheap_placed,
+        high_prio_count: crate::residency::high_priority_count(),
+        gov_skip_high,
+        gov_skip_copyheap,
+    }
+    .format_summary();
     let [placed, placed_hosted, placed_bytes] = crate::resource::placed_census();
     let [ev_ok, ev_mb, sk_flags, sk_age, sk_refs, sk_busy] = crate::shadow::copies_lru_diag();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        free_heaps = %free_heaps,
+        copies_src = %copies_src,
         vram_state = vram_state().as_str(),
         shared_mb = LAST_SHARED_MB.load(Relaxed),
         copies_lru = %format_args!("ev={ev_ok}({ev_mb}MB) skip[flg={sk_flags},age={sk_age},ref={sk_refs},bsy={sk_busy}]"),

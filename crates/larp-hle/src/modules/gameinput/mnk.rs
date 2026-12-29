@@ -2718,6 +2718,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                 | wm::WM_MBUTTONDOWN
                 | wm::WM_XBUTTONDOWN
                 | wm::WM_MOUSEWHEEL
+                | 0x020E /* WM_MOUSEHWHEEL */
         )
     {
         super::note_input(super::LastInput::KeyboardMouse);

@@ -285,6 +285,14 @@ static POOLS: [Mutex<Slabs<ID3D12Heap>>; POOL_COUNT] = [
 
 static POOL_CVS: [Condvar; POOL_COUNT] = [Condvar::new(), Condvar::new(), Condvar::new()];
 
+/// Diagnostic snapshot `(live_mb, kept_mb)` for `Pool::Copies` small UAV slabs.
+pub(crate) fn diag_copies_mb() -> (u64, u64) {
+    (
+        COUNTS[0].live.load(Ordering::Relaxed) >> 20,
+        COUNTS[0].kept.load(Ordering::Relaxed) >> 20,
+    )
+}
+
 /// Attempts to place a small device-local UAV buffer (`<= 64 KiB`) into a
 /// fresh-zeroed 2 MiB slab heap for `pool`. Returns `None` to fall back to
 /// `CreateCommittedResource`.

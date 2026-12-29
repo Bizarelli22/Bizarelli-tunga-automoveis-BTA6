@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
+#[allow(dead_code)]
+#[path = "../../../crates/bta6-ui/src/visuals.rs"]
+pub mod visuals;
 pub use title::{Page, PresetId, SETTINGS};
 
 pub type Values = BTreeMap<String, String>;
@@ -180,6 +183,74 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("7952987A").join("settings.ini")
+}
+
+/// Shared `visual_tuning.ini` path read/written by both `bta6.exe` (`F10 -> Visual & Sombras`)
+/// and `BizasLauncher.exe` via the single `bta6-ui::visuals` SSoT module.
+pub fn visual_tuning_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("7952987A").join("visual_tuning.ini")
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisualTuningDto {
+    pub mask_falloff: f32,
+    pub stipple_damp: f32,
+    pub fsr_reactive_scale: f32,
+    pub fsr_shading_scale: f32,
+    pub exposure_ev: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub shadow_lift: f32,
+}
+
+impl From<visuals::VisualTuning> for VisualTuningDto {
+    fn from(v: visuals::VisualTuning) -> Self {
+        let v = v.clamped();
+        Self {
+            mask_falloff: v.mask_falloff,
+            stipple_damp: v.stipple_damp,
+            fsr_reactive_scale: v.fsr_reactive_scale,
+            fsr_shading_scale: v.fsr_shading_scale,
+            exposure_ev: v.exposure_ev,
+            contrast: v.contrast,
+            saturation: v.saturation,
+            shadow_lift: v.shadow_lift,
+        }
+    }
+}
+
+impl From<VisualTuningDto> for visuals::VisualTuning {
+    fn from(d: VisualTuningDto) -> Self {
+        Self {
+            mask_falloff: d.mask_falloff,
+            stipple_damp: d.stipple_damp,
+            fsr_reactive_scale: d.fsr_reactive_scale,
+            fsr_shading_scale: d.fsr_shading_scale,
+            exposure_ev: d.exposure_ev,
+            contrast: d.contrast,
+            saturation: d.saturation,
+            shadow_lift: d.shadow_lift,
+            bypass_compare: false,
+        }
+        .clamped()
+    }
+}
+
+pub fn load_visual_tuning(data_dir: &Path) -> Result<VisualTuningDto> {
+    let text = read_optional(&visual_tuning_path(data_dir))?;
+    Ok(VisualTuningDto::from(visuals::parse_ini(&text)))
+}
+
+pub fn save_visual_tuning(data_dir: &Path, dto: VisualTuningDto) -> Result<VisualTuningDto> {
+    let clamped = visuals::VisualTuning::from(dto);
+    let body = visuals::format_ini(&clamped);
+    atomic_write(&visual_tuning_path(data_dir), body.as_bytes())?;
+    Ok(VisualTuningDto::from(clamped))
+}
+
+pub fn reset_visual_tuning(data_dir: &Path) -> Result<VisualTuningDto> {
+    save_visual_tuning(data_dir, VisualTuningDto::from(visuals::VisualTuning::default()))
 }
 
 pub fn load(data_dir: &Path) -> Result<Values> {
@@ -558,5 +629,35 @@ mod tests {
             assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
         }
         assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+    }
+
+    #[test]
+    fn visual_tuning_round_trips_and_clamps_via_bta6_ui_ssot() {
+        let temp = tempfile::tempdir().unwrap();
+        let def = load_visual_tuning(temp.path()).unwrap();
+        assert!((def.mask_falloff - 2.85).abs() < 1e-4);
+        assert!((def.fsr_reactive_scale - 0.20).abs() < 1e-4);
+
+        let saved = save_visual_tuning(
+            temp.path(),
+            VisualTuningDto {
+                mask_falloff: 9.0, // clamped to 4.0
+                stipple_damp: 0.72,
+                fsr_reactive_scale: 0.28,
+                fsr_shading_scale: 0.50,
+                exposure_ev: -0.15,
+                contrast: 1.05,
+                saturation: 1.10,
+                shadow_lift: 0.04,
+            },
+        )
+        .unwrap();
+        assert!((saved.mask_falloff - 4.0).abs() < 1e-4);
+        assert!(visual_tuning_path(temp.path()).is_file());
+        let reloaded = load_visual_tuning(temp.path()).unwrap();
+        assert_eq!(reloaded, saved);
+
+        let reset = reset_visual_tuning(temp.path()).unwrap();
+        assert_eq!(reset, def);
     }
 }

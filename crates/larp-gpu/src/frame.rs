@@ -229,7 +229,7 @@ fn live_fg_display_multiplier() -> u32 {
 }
 
 use bta6_hydration::pacing::{
-    effective_clock_interval, parse_menu_cap_env, update_menu_state,
+    effective_clock_interval, parse_bg_cap_env, parse_menu_cap_env, update_menu_state,
 };
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -276,9 +276,41 @@ fn menu_cap_interval() -> Option<Duration> {
     })
 }
 
+fn bg_cap_interval() -> Option<Duration> {
+    static INTERVAL: OnceLock<Option<Duration>> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let raw = std::env::var("LARP_BG_CAP").ok();
+        let parsed = parse_bg_cap_env(raw.as_deref());
+        if let Some(iv) = parsed {
+            tracing::info!(bg_cap_fps = (1_000_000 / iv.as_micros().max(1)), "frame pacing: Alt+Tab background FPS cap enabled (LARP_BG_CAP)");
+        }
+        parsed
+    })
+}
+
+/// True when the game window is NOT the current Win32 foreground window.
+fn is_window_unfocused() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain Win32 query on the current foreground HWND.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return true;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid != std::process::id()
+    }
+}
+
 /// True when `unlimited` mode should yield to a healthy menu cap (frozen/pause
-/// screens) so the GPU stays cool instead of bursting to 240+ FPS.
+/// screens) or opt-in `LARP_BG_CAP` (unfocused Alt+Tab) so the GPU stays cool.
 fn unlimited_menu_cap_active() -> Option<Duration> {
+    if let Some(bg_iv) = bg_cap_interval()
+        && is_window_unfocused()
+    {
+        return Some(bg_iv);
+    }
     if is_unlimited() && IN_MENU_CAP.load(Ordering::Acquire) {
         menu_cap_interval()
     } else {

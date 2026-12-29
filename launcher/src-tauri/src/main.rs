@@ -87,6 +87,11 @@ fn hardware_info() -> hardware::Hardware {
 }
 
 #[tauri::command]
+fn vram_preflight() -> Option<hardware::VramPreflight> {
+    hardware::query_vram_preflight()
+}
+
+#[tauri::command]
 fn check_path(key: String, path: PathBuf) -> Reply<String> {
     reply(validate_path(&key, &path).map(|()| {
         if key == "gameDir" {
@@ -116,6 +121,34 @@ fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values>
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+}
+
+#[tauri::command]
+fn load_visual_tuning(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+) -> Reply<settings::VisualTuningDto> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::load_visual_tuning(&dir)))
+}
+
+#[tauri::command]
+fn save_visual_tuning(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    tuning: settings::VisualTuningDto,
+) -> Reply<settings::VisualTuningDto> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::save_visual_tuning(&dir, tuning)))
+}
+
+#[tauri::command]
+fn reset_visual_tuning(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+) -> Reply<settings::VisualTuningDto> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset_visual_tuning(&dir)))
 }
 
 #[tauri::command]
@@ -360,6 +393,23 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
 }
 
 #[tauri::command]
+fn snapshot_saves(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<String> {
+    let _settings = state.settings_io.lock().unwrap();
+    reply(pcsetup::snapshot_saves(&data_dir, &state.base.join("backups")))
+}
+
+#[tauri::command]
+fn list_save_snapshots(state: State<'_, Launcher>) -> Vec<pcsetup::SaveSnapshot> {
+    pcsetup::list_save_snapshots(&state.base.join("backups"))
+}
+
+#[tauri::command]
+fn restore_save_snapshot(state: State<'_, Launcher>, snapshot: PathBuf, data_dir: PathBuf) -> Reply<String> {
+    let _settings = state.settings_io.lock().unwrap();
+    reply(pcsetup::restore_save_snapshot(&snapshot, &data_dir))
+}
+
+#[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
         let url = COMMUNITY_LINKS
@@ -494,6 +544,42 @@ async fn warm_cache_prefetch(state: State<'_, Launcher>, config: Config) -> Repl
 #[used]
 static BUILD_ID: &str = concat!("BTA6-LAUNCHER-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
+/// Returns WebView2 browser arguments that disable Chromium's hardware GPU
+/// compositor so `BizasLauncher.exe` holds ~0 MB of dedicated VRAM while open
+/// or minimized behind `bta6.exe` (reclaiming ~324 MB on 8 GB GPUs).
+/// Opt-out via `BTA6_LAUNCHER_GPU=1`.
+#[cfg(any(windows, test))]
+fn webview_vram_free_args(gpu_opt_in: Option<&str>) -> Option<&'static str> {
+    if gpu_opt_in.is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+    }) {
+        None
+    } else {
+        Some("--disable-gpu --disable-gpu-compositing")
+    }
+}
+
+#[cfg(test)]
+mod webview_vram_tests {
+    use super::webview_vram_free_args;
+
+    #[test]
+    fn defaults_to_software_compositor_and_respects_opt_out() {
+        assert_eq!(
+            webview_vram_free_args(None),
+            Some("--disable-gpu --disable-gpu-compositing")
+        );
+        assert_eq!(
+            webview_vram_free_args(Some("0")),
+            Some("--disable-gpu --disable-gpu-compositing")
+        );
+        assert_eq!(webview_vram_free_args(Some("1")), None);
+        assert_eq!(webview_vram_free_args(Some("true")), None);
+        assert_eq!(webview_vram_free_args(Some("ON")), None);
+    }
+}
+
 fn main() {
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
@@ -520,9 +606,15 @@ fn main() {
                 runner: process::Runner::default(),
             });
             let window = &app.config().app.windows[0];
-            tauri::WebviewWindowBuilder::from_config(app, window)?
-                .data_directory(webview_data)
-                .build()?;
+            let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
+                .data_directory(webview_data);
+            #[cfg(windows)]
+            if let Some(args) =
+                webview_vram_free_args(std::env::var("BTA6_LAUNCHER_GPU").ok().as_deref())
+            {
+                builder = builder.additional_browser_args(args);
+            }
+            builder.build()?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -536,10 +628,14 @@ fn main() {
             safe_start_status,
             clear_safe_start,
             hardware_info,
+            vram_preflight,
             check_path,
             save_config,
             load_settings,
             save_settings,
+            load_visual_tuning,
+            save_visual_tuning,
+            reset_visual_tuning,
             apply_quality_preset,
             consume_launcher_sync,
             audit_settings_ini,
@@ -566,6 +662,9 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            snapshot_saves,
+            list_save_snapshots,
+            restore_save_snapshot,
             list_mods,
             toggle_mod,
             load_qol_config,

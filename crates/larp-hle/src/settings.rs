@@ -1480,8 +1480,11 @@ mod tests {
         assert!(opts.iter().find(|o| o.def.key == "resolution").unwrap().wanted.is_none());
     }
 
+    static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
+        let _serial = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
         let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
         let contents = "[picture]\nray_reconstruction = off\n";
@@ -1528,6 +1531,7 @@ mod tests {
 
     #[test]
     fn quality_preset_applies_in_single_batch_from_f10_menu() {
+        let _serial = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("larp-preset-menu-{}.ini", std::process::id()));
         let opts: Vec<Opt> = SETTINGS
             .iter()

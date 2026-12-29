@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/Bizarelli22/Bizarelli-tunga-automoveis-BTA6/releases/latest">
-    <img src="https://img.shields.io/badge/DOWNLOAD%20BIZA'S%20LAUNCHER-v2.8.0%20(Windows%20x64)-22c55e?style=for-the-badge&logo=windows" alt="Download Biza's Launcher v2.8.0" />
+    <img src="https://img.shields.io/badge/DOWNLOAD%20BIZA'S%20LAUNCHER-v2.9.0%20(Windows%20x64)-22c55e?style=for-the-badge&logo=windows" alt="Download Biza's Launcher v2.9.0" />
   </a>
 </p>
 
@@ -96,7 +96,11 @@ It focuses on **high unthrottled native frame rates with safe Frame Generation p
 
 ---
 
-## Core Features & Engineering Highlights (`v2.8.0`)
+## Core Features & Engineering Highlights (`v2.9.0`)
+
+- **Wave 22–26.2 WDDM Residency, Slab & Immortal-Pin VRAM Architecture (`crates/bta6-hydration`, `heaps.rs`, `ownedslab.rs`, `copyheaps.rs`, `sparse.rs`):** WDDM `HIGH` residency governor (`LARP_BTA6_RESIDENCY_GOVERNOR`), compact 8 GB heap quanta (`2/4/16 MiB`), out-of-lock `CreateHeap` adaptive `copy_slab` (`1 MiB / 256 KiB`) & `owned_slab` (`16→8→4 MiB` under `Drain`), 3D-world-anchored VRAM hysteresis v2, adaptive compaction backoff (`-63.8%` `NoRoom`), immortal `Pool::Bind` isolation (`CardBindScratch`, `1 MiB`, `100%` dense `BindS=0/42MB`) eliminating RT heap pinning, and `500 ms` pressure-aware sparse unmap — verified **`PASS_7_GATES`**: **`8/8` biomes `SIGNIFICANT_FASTER` (`+3.76` to `+10.60` native FPS)**, **`PeakVRAM -237 MB`**, **`FreeLayerMax 337 → 259 MB`**, **`SlowC = 0` in `8/8` biomes**.
+- **Crash-Proof 1-Click Native `Esc` Mouse Rigging & PC QoL (`crates/bta6-ui::esc_rig`, `mouselook.rs`, `menumouse.rs`):** Triple memory shielding (`FWUI_AS_CONTAINER` RTTI + 16-region cached `VirtualQuery` + `.rdata` vtable validation), instant 1-click confirmation (`150 ms` async-release grace + `WM_LBUTTONDBLCLK` + `0 ms` mouse-down on top tab bar & inline `< >` steppers), `F1` quick shortcut guide, `F6`/`F8` uncollision, opt-in `Alt+Tab` background cap (`LARP_BG_CAP`), and `BTA6 LAB` `F4` branding.
+- **Biza's Launcher v2.9.0 (`launcher/`):** Software WebView2 compositor freeing **`~324 MB` dedicated VRAM**, native DXGI VRAM Pre-Flight (`IDXGIAdapter3`), 1-click versioned Save Snapshots/Restore, bidirectional `visual_tuning.ini` SSoT sync, `Alt+Tab` cap selector, and 7 compound-effect/particle/reflection SSoT audit rules.
 
 - **Sovereign Modular Crates & Clean-Room Extensions (`ARCHITECTURE.md`):** Dedicated [`crates/bta6-hydration`](crates/bta6-hydration/) (VRAM hysteresis, post-FG/menu pacing, adaptive FPS, express streaming, RAM reclamation & temporal edge softening), [`crates/bta6-calibration`](crates/bta6-calibration/) (`4×3×2` hardware matrix + Zero-Placebo/Anti-Inversion SSoT shared with Biza's Launcher), [`crates/bta6-ui`](crates/bta6-ui/) (TrueType AA `F10`/`F9` UI, Side-Dock, live visual sliders & pointer bridge), [`mods/bta6-qol`](mods/bta6-qol/) (`BTA6_QoL.asi` full Rust source), and [`mods/bta6-lab`](mods/bta6-lab/) (native PC mouse/slider engine & 1-click Waypoint quick actions for `BTA6_Lab.asi`).
 - **Native PC Mouse & TrueType UI Across `F10`, `F9`, `F4` & `Esc` (`bta6-ui`, `bta6-lab`, `menumouse.rs`):** Crisp anti-aliased Windows TrueType typography (`Segoe UI` + `Cascadia Mono`), Side-Dock (`Center / Right / Left`), explicit **`● LIVE` / `⟳ RESTART`** badges, live **`Visual & Shadows`** tab with 9 real-time draggable sliders + `Compare Original (Bypass)` persisted in `visual_tuning.ini`, direct point-and-click/drag mouse + 1-click **Teleport to Waypoint / Undo** in `F4` (`BTA6_Lab.asi` `v0.15.0-alpha` + `ViceHook.dll` `v0.36.0`) with free `WASD` movement, and `20 ms` hover-settle accuracy on the `Esc` Pause Menu — all keeping 100% simultaneous keyboard & gamepad controls.

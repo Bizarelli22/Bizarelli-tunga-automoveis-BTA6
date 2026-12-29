@@ -94,6 +94,101 @@ pub fn evaluate_settings(
         recommended_fixes.insert("bvh_quality".into(), "low".into());
     }
 
+    // Compound-effect & particle stack rules (Wave 23.3): prevent negative VRAM/GPU
+    // multipliers while preserving near-block rain, wires, and visual fidelity.
+    if console == "series-s"
+        && matches!(
+            vals.get("particle_lighting_quality").map(String::as_str),
+            Some("high" | "ultra")
+        )
+    {
+        risky_issues.push(
+            "particle_lighting_quality em high/ultra multiplica custo de luz dinâmica em chuva/fumaça/faíscas sem melhorar a nitidez da chuva — reduza para low."
+                .to_owned(),
+        );
+        recommended_fixes.insert("particle_lighting_quality".into(), "low".into());
+    }
+    if console == "series-s"
+        && vals.get("shadow_particle_shadows").map(String::as_str) == Some("on")
+    {
+        risky_issues.push(
+            "shadow_particle_shadows = on empilha passe extra de sombra sobre partículas (chuva/fumaça) com alto custo de GPU — mantenha off."
+                .to_owned(),
+        );
+        recommended_fixes.insert("shadow_particle_shadows".into(), "off".into());
+    }
+    if console == "series-s"
+        && vals.get("reflection_quality").map(String::as_str) == Some("low")
+        && (vals
+            .get("water_reflection_res_x")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|w| w >= 1024)
+            || vals
+                .get("ssro_sample_count")
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|s| s >= 4)
+            || matches!(
+                vals.get("mirror_quality").map(String::as_str),
+                Some("high" | "ultra")
+            ))
+    {
+        risky_issues.push(
+            "Stack de reflexos desalinhado: reflection_quality=low com água >=1024, SSRO >=4 ou mirror high/ultra desperdiça VRAM/GPU em alvos separados — alinhe para 512/2/low."
+                .to_owned(),
+        );
+        recommended_fixes.insert("water_reflection_res_x".into(), "512".into());
+        recommended_fixes.insert("water_reflection_res_y".into(), "512".into());
+        recommended_fixes.insert("ssro_sample_count".into(), "2".into());
+        recommended_fixes.insert("mirror_quality".into(), "low".into());
+    }
+    if console == "series-s"
+        && matches!(
+            vals.get("hair_gpu_memory_budget").map(String::as_str),
+            Some("high" | "ultra")
+        )
+    {
+        risky_issues.push(
+            "hair_gpu_memory_budget em high/ultra no Series S (<=8 GB) reserva pool fixo excessivo de VRAM para cabelo mesmo com hair_quality baixo — use low."
+                .to_owned(),
+        );
+        recommended_fixes.insert("hair_gpu_memory_budget".into(), "low".into());
+    }
+    if console == "series-s"
+        && vals
+            .get("max_tex_upgrades_per_frame")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|n| n >= 20)
+    {
+        risky_issues.push(
+            "max_tex_upgrades_per_frame >= 20 em GPU <=8 GB gera thrashing de streaming (sobe mip e o pager derruba no frame seguinte) — limite em 10."
+                .to_owned(),
+        );
+        recommended_fixes.insert("max_tex_upgrades_per_frame".into(), "10".into());
+    }
+    if vals.get("reflex").map(String::as_str) == Some("on")
+        && vals.get("anti_lag").map(String::as_str) == Some("on")
+    {
+        risky_issues.push(
+            "Conflito de pacing: reflex = on e anti_lag = on simultâneos competem pelo controle de fila de quadros — ative apenas o da sua GPU."
+                .to_owned(),
+        );
+    }
+    if console == "series-s"
+        && vals
+            .get("volumetrics_raymarch_resolution_unclamped")
+            .map(String::as_str)
+            == Some("on")
+    {
+        risky_issues.push(
+            "volumetrics_raymarch_resolution_unclamped = on em GPU <=8 GB multiplica custo de neblina/chuva volumétrica sem ganho perceptível — mantenha off."
+                .to_owned(),
+        );
+        recommended_fixes.insert(
+            "volumetrics_raymarch_resolution_unclamped".into(),
+            "off".into(),
+        );
+    }
+
     AuditOutcome {
         risky_issues,
         recommended_fixes,
@@ -122,5 +217,32 @@ mod tests {
         assert_eq!(out.recommended_fixes.get("manual_mip_bias").map(String::as_str), Some("default"));
         assert_eq!(out.recommended_fixes.get("shadow_alpha_shadow_quality").map(String::as_str), Some("high"));
         assert_eq!(out.recommended_fixes.get("bvh_quality").map(String::as_str), Some("low"));
+    }
+
+    #[test]
+    fn detects_compound_particle_reflection_hair_streaming_and_pacing_traps() {
+        let vals = BTreeMap::from([
+            ("particle_quality".into(), "medium".into()),
+            ("particle_lighting_quality".into(), "high".into()),
+            ("shadow_particle_shadows".into(), "on".into()),
+            ("reflection_quality".into(), "low".into()),
+            ("water_reflection_res_x".into(), "1024".into()),
+            ("ssro_sample_count".into(), "4".into()),
+            ("hair_gpu_memory_budget".into(), "high".into()),
+            ("max_tex_upgrades_per_frame".into(), "20".into()),
+            ("reflex".into(), "on".into()),
+            ("anti_lag".into(), "on".into()),
+            ("volumetrics_raymarch_resolution_unclamped".into(), "on".into()),
+        ]);
+        let out = evaluate_settings(&vals, "series-s", "1920x1080");
+        assert_eq!(out.risky_issues.len(), 7);
+        assert_eq!(out.recommended_fixes.get("particle_lighting_quality").map(String::as_str), Some("low"));
+        assert_eq!(out.recommended_fixes.get("shadow_particle_shadows").map(String::as_str), Some("off"));
+        assert_eq!(out.recommended_fixes.get("water_reflection_res_x").map(String::as_str), Some("512"));
+        assert_eq!(out.recommended_fixes.get("hair_gpu_memory_budget").map(String::as_str), Some("low"));
+        assert_eq!(out.recommended_fixes.get("max_tex_upgrades_per_frame").map(String::as_str), Some("10"));
+        assert_eq!(out.recommended_fixes.get("volumetrics_raymarch_resolution_unclamped").map(String::as_str), Some("off"));
+        // Preserves faithful rain (particle_quality=medium is NOT downgraded!).
+        assert!(!out.recommended_fixes.contains_key("particle_quality"));
     }
 }

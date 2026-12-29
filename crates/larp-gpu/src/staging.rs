@@ -122,7 +122,8 @@ impl<B> Staging<B> {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if crate::cardmem::is_draining() || arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                let cap = if crate::cardmem::is_draining() { 1 } else { MAX_IDLE_ARENAS };
+                if arena.usage.expired(finished, now) || idle >= cap {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;

@@ -64,6 +64,21 @@ pub fn update_menu_state(prev_drawn: u64, drawn_now: u64, streak: &mut u64) -> b
     }
 }
 
+/// Parses opt-in `LARP_BG_CAP` (unfocused Alt+Tab background FPS cap):
+/// `None` by default (so automated background QA never throttles), or clamped
+/// `10..=60` FPS when explicitly requested (e.g. `LARP_BG_CAP=20` or `30`).
+#[inline]
+pub fn parse_bg_cap_env(raw: Option<&str>) -> Option<Duration> {
+    match raw.map(str::trim) {
+        None | Some("" | "0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => None,
+        Some(v) => v
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map(|n| Duration::from_micros(1_000_000 / u64::from(n.clamp(10, 60)))),
+    }
+}
+
 /// Converts an optional post-FG FPS ceiling into XeLL microseconds (`0` = unlocked).
 #[inline]
 pub const fn fg_ceiling_us(max_fps: Option<u32>) -> u32 {
@@ -110,5 +125,16 @@ mod tests {
         assert_eq!(parse_menu_cap_env(Some("120")), Some(Duration::from_micros(8_333)));
         assert_eq!(parse_menu_cap_env(Some("10")), Some(Duration::from_micros(33_333)));
         assert_eq!(parse_menu_cap_env(Some("500")), Some(Duration::from_micros(6_944)));
+    }
+
+    #[test]
+    fn parse_bg_cap_env_is_opt_in_and_clamped() {
+        assert_eq!(parse_bg_cap_env(None), None);
+        assert_eq!(parse_bg_cap_env(Some("0")), None);
+        assert_eq!(parse_bg_cap_env(Some("off")), None);
+        assert_eq!(parse_bg_cap_env(Some("20")), Some(Duration::from_micros(50_000)));
+        assert_eq!(parse_bg_cap_env(Some("30")), Some(Duration::from_micros(33_333)));
+        assert_eq!(parse_bg_cap_env(Some("5")), Some(Duration::from_micros(100_000)));
+        assert_eq!(parse_bg_cap_env(Some("240")), Some(Duration::from_micros(16_666)));
     }
 }

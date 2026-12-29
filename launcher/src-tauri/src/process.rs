@@ -277,6 +277,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
     "LARP_HOST_WAVE",
+    "LARP_BG_CAP",
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
@@ -547,6 +548,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.host_wave_mode == "32" {
         child.env("LARP_HOST_WAVE", "32");
+    }
+    if let Some(bg_cap) = launch.bg_fps_cap
+        && bg_cap > 0
+    {
+        child.env("LARP_BG_CAP", bg_cap.clamp(10, 60).to_string());
     }
     if sync_vulkan_backend(root, &launch.graphics_backend)? {
         // Keep vkd3d-proton pipeline cache inside BTA6's isolated blobs-<host> directory.

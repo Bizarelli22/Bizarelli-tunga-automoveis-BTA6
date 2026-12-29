@@ -13303,12 +13303,16 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        // Place long-lived per-list indirect scratch (typically 64 KiB) in
-        // `CardTilesFixed` (4 MiB) instead of `Kind::Card` (32/64 MiB) so a
-        // 64 KiB permanent buffer never pins a 32 MiB RT-scratch heap.
+        // Isolate immortal per-list indirect scratch (typically 64 KiB) into
+        // `CardBindScratch` (`1 MiB` on `<= 8 GB`) so session-long buffers never
+        // pin biome-scoped `2 MiB` RT BLAS heaps in `CardTilesFixed` (`T-W26-4`).
         let host = host()?;
         let kind = if alloc <= (1 << 20) {
-            crate::heaps::Kind::CardTilesFixed
+            if bta6_hydration::vram::bind_scratch_isolate_enabled() {
+                crate::heaps::Kind::CardBindScratch
+            } else {
+                crate::heaps::Kind::CardTilesFixed
+            }
         } else {
             crate::heaps::Kind::Card
         };

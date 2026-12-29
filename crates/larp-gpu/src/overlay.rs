@@ -115,9 +115,10 @@ enum Place {
     Corner = 1,
     Top = 2,
     Toast = 3,
+    Bottom = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Toast, Place::Bottom];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -126,7 +127,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Expiry timestamp (ms since process start) for `Place::Toast`.
 static TOAST_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -192,6 +193,38 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+static ESC_MOUSE_HINT_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// Shows or hides a minimal bottom-center `F1` shortcut pill while the native
+/// `Esc` Pause/Options menu is open (`Place::Bottom` — completely separated
+/// from `Place::Top` shader compilation banners).
+pub fn set_esc_mouse_hint(active: bool) {
+    let prev = ESC_MOUSE_HINT_SHOWN.swap(active, Ordering::AcqRel);
+    if active == prev {
+        return;
+    }
+    if !active {
+        take_away(Place::Bottom);
+        return;
+    }
+    let tag = " BTA6 ";
+    let body = " Pressione F1 para atalhos ";
+    let cols = (tag.chars().count() + body.chars().count() + 2) as u16;
+    put(
+        Place::Bottom,
+        Panel {
+            columns: cols,
+            rows: vec![Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span { column: 1, text: tag.to_owned(), tone: Tone::Now },
+                    Span { column: 1 + tag.chars().count() as u16, text: body.to_owned(), tone: Tone::Text },
+                ],
+            }],
+        },
+    );
 }
 
 /// Shows a discreet auto-hiding BTA6 toast pill in the top-right corner for `duration_ms`.
@@ -1111,7 +1144,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1282,7 +1315,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top | Place::Toast => corner_look(panel, width, height),
+            Place::Corner | Place::Top | Place::Toast | Place::Bottom => corner_look(panel, width, height),
         };
         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
             let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
@@ -1334,6 +1367,7 @@ mod copy {
             Place::Corner => [inset, inset],
             Place::Top => [(width - f.Width) / 2, inset],
             Place::Toast => [width.saturating_sub(f.Width + inset), inset],
+            Place::Bottom => [(width - f.Width) / 2, height.saturating_sub(f.Height + inset)],
         };
         Some(PanelCopy { buffer: buffer.clone(), footprint: *footprint, offset, blend: blend.clone() })
     }

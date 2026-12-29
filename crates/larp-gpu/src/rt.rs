@@ -746,7 +746,7 @@ fn buffer_in_kind(
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
-            crate::residency::prioritize_high(&host.device, b);
+            crate::residency::prioritize_high_rt(&host.device, b);
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {
@@ -1947,8 +1947,8 @@ fn slab_heap_kind(size: u64, enabled: bool, transient: bool) -> Option<crate::he
             None
         }
     } else if size <= SLAB {
-        // Permanent compacted slabs (shared 2/4 MiB or own 1..=4 MiB) pack cleanly in 4 MiB
-        // `CardTilesFixed` heaps, never pinning 32 MiB `Kind::Card` RT-scratch heaps.
+        // Permanent compacted slabs (shared 2/4 MiB or own 1..=4 MiB) pack cleanly in
+        // `CardTilesFixed` heaps (shared with 64 KiB `BLOCK_CHUNK` tiles that backfill tails).
         Some(crate::heaps::Kind::CardTilesFixed)
     } else {
         // Large permanent own-BLAS (> 4 MiB): commit 1:1 with zero heap tail waste.
@@ -7550,7 +7550,7 @@ mod triangles_shader_tests {
     #[test]
     fn rt_slab_heap_kind_isolates_shared_slabs_only() {
         use super::{SLAB, TIGHT_SLAB, slab_heap_kind};
-        // Permanent compacted slabs (<= 4 MiB) pack cleanly in 4 MiB CardTilesFixed heaps.
+        // Permanent compacted slabs (<= 4 MiB) pack cleanly in CardTilesFixed heaps.
         assert_eq!(slab_heap_kind(SLAB, true, false), Some(crate::heaps::Kind::CardTilesFixed));
         assert_eq!(slab_heap_kind(TIGHT_SLAB, true, false), Some(crate::heaps::Kind::CardTilesFixed));
         assert_eq!(slab_heap_kind(1 << 20, true, false), Some(crate::heaps::Kind::CardTilesFixed));

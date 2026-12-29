@@ -393,17 +393,23 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// Diagnostics: F6 captures the next frame with its targets
-/// (`larp_gpu::capture::key`); F8, while the pass recorder is on
-/// (`larp_gpu::passrec`), starts or stops its continuous recording. The
-/// title is not given a key taken here.
+/// Diagnostics: Ctrl+Shift+F6 captures the next frame with its targets
+/// (`larp_gpu::capture::key`); Ctrl+Shift+F8, while the pass recorder is on
+/// (`larp_gpu::passrec`), starts or stops its continuous recording. Requiring
+/// Ctrl+Shift prevents silent hotkey collisions with PC gameplay `F6` (cursor
+/// lock) and `F8` (camera auto-center).
 #[cfg(feature = "diagnostics")]
 fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const KEYS: [u8; 2] = [0x75, 0x77];
+    const CTRL_KEYS: [u8; 3] = [0x11, 0xA2, 0xA3];
+    const SHIFT_KEYS: [u8; 3] = [0x10, 0xA0, 0xA1];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = [true, larp_gpu::passrec::on()];
+    let chord = keys.iter().any(|k| CTRL_KEYS.contains(&k.virtual_key))
+        && keys.iter().any(|k| SHIFT_KEYS.contains(&k.virtual_key));
+    let taken = [chord, chord && larp_gpu::passrec::on()];
     for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
+            HELD[i].store(false, Ordering::Relaxed);
             continue;
         }
         let held = keys.iter().any(|k| k.virtual_key == key);
@@ -417,6 +423,79 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     }
     keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
     keys
+}
+
+/// Quick BTA6 Hotkey Guide toggled by `F1` (`0x70`) when `F10` and `F4` are
+/// closed; dismissed cleanly by `F1`, `Esc` (`0x1B`), or opening `F10`/`F4`.
+fn help_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F1: u8 = 0x70;
+    const ESC: u8 = 0x1B;
+    const F10: u8 = 0x79;
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    let f1_held = keys.iter().any(|k| k.virtual_key == F1);
+    let pressed = HELD.swap(f1_held, Ordering::Relaxed) != f1_held && f1_held;
+    let f10_or_lab = mnk::MENU_OPEN.load(Ordering::Relaxed) || external_lab_open();
+
+    if f10_or_lab {
+        OPEN.store(false, Ordering::Relaxed);
+        keys.retain(|k| k.virtual_key != F1);
+        return keys;
+    }
+
+    if OPEN.load(Ordering::Relaxed) && (pressed || keys.iter().any(|k| k.virtual_key == ESC || k.virtual_key == F10)) {
+        OPEN.store(false, Ordering::Relaxed);
+        larp_gpu::overlay::hide();
+        keys.retain(|k| k.virtual_key != F1 && k.virtual_key != ESC);
+        return keys;
+    }
+
+    if pressed {
+        OPEN.store(true, Ordering::Relaxed);
+        larp_gpu::overlay::show(bta6_hotkey_guide_panel());
+    }
+    keys.retain(|k| k.virtual_key != F1);
+    keys
+}
+
+fn bta6_hotkey_guide_panel() -> larp_gpu::overlay::Panel {
+    use larp_gpu::overlay::{Band, Panel, Row, Span, Tone};
+    let mut rows = vec![
+        Row {
+            band: Band::Title,
+            spans: vec![
+                Span { column: 2, text: "BTA6 · GUIA RAPIDO DE ATALHOS PC".to_owned(), tone: Tone::Heading },
+                Span { column: 64, text: "[F1 / Esc fechar]".to_owned(), tone: Tone::Dim },
+            ],
+        },
+        Row { band: Band::Rule, spans: vec![] },
+    ];
+    let entries: &[(&str, &str)] = &[
+        ("F1", "Abre / fecha este Guia de Atalhos BTA6"),
+        ("F2 / F3", "Modo Fantasma / HUD Limpo (BTA6 LAB)"),
+        ("F4", "Painel BTA6 LAB (Mouse + WASD + Controle + Waypoint)"),
+        ("F5", "Forcar Modo A Pe (desativa overrides de veiculo)"),
+        ("F6", "Destravar / Travar cursor do mouse"),
+        ("F7", "Alternar 1a Pessoa nativa"),
+        ("F8", "Alternar Auto-Center da camera em veiculos"),
+        ("F9", "Telemetria BTA6 (Compacto -> Expandido -> Off)"),
+        ("F10", "Central BTA6 (Visual & Sombras ao vivo, Controles, Upscaler)"),
+        ("F11", "Noclip / Camera Livre (BTA6 LAB)"),
+        ("F12", "Spooner / Editor e Remocao de Objetos (BTA6 LAB)"),
+        ("Esc Mouse", "Clique=A | Arraste <-/->=Sliders | Shift+Roda=Passo | Ctrl+Roda=Abas"),
+        ("Esc Extra", "Botao do Meio=X (Restaurar) | Botao Direito=Voltar"),
+    ];
+    for (k, desc) in entries {
+        rows.push(Row {
+            band: Band::Plain,
+            spans: vec![
+                Span { column: 2, text: format!("{k:<11}"), tone: Tone::Value },
+                Span { column: 14, text: (*desc).to_owned(), tone: Tone::Text },
+            ],
+        });
+    }
+    Panel { columns: 84, rows }
 }
 
 /// Whether the external BTA6 Lab overlay (`F4`) currently holds exclusive input focus.
@@ -921,7 +1000,7 @@ impl Hub {
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
         }
-        let (pad, keys) = held_at_menu(menu_input(host_pad, perf_key(keys)));
+        let (pad, keys) = held_at_menu(menu_input(host_pad, help_key(perf_key(keys))));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

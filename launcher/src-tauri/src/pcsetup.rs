@@ -1191,6 +1191,100 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     Ok(copied)
 }
 
+/// A versioned local backup snapshot of BTA6 saves stored on `F:`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSnapshot {
+    pub name: String,
+    pub path: String,
+    pub files: usize,
+    pub modified_unix: u64,
+}
+
+/// Creates a timestamped backup snapshot of `<data_dir>/7952987A/saves` under
+/// `<backups_root>/saves/save-<unix_ts>`, leaving live saves untouched.
+pub fn snapshot_saves(data_dir: &Path, backups_root: &Path) -> Result<String> {
+    let from = data_dir.join(TITLE).join("saves");
+    if !from.is_dir() {
+        bail!("Nenhum save encontrado em {}", from.display());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let dest = backups_root.join("saves").join(format!("save-{stamp}"));
+    let copied = copy_tree(&from, &dest).context("Criando snapshot de saves")?;
+    Ok(format!("Snapshot salvo ({copied} arquivos) em {}", dest.display()))
+}
+
+/// Lists existing save snapshots under `<backups_root>/saves/`, newest first.
+pub fn list_save_snapshots(backups_root: &Path) -> Vec<SaveSnapshot> {
+    let root = backups_root.join("saves");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let files = count_files(&path);
+        let modified_unix = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        out.push(SaveSnapshot {
+            name,
+            path: path.display().to_string(),
+            files,
+            modified_unix,
+        });
+    }
+    out.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix).then_with(|| b.name.cmp(&a.name)));
+    out
+}
+
+/// Restores a snapshot directory into `<data_dir>/7952987A/saves`, safely
+/// archiving the current live saves to `saves-pre-restore-<unix_ts>` first.
+pub fn restore_save_snapshot(snapshot: &Path, data_dir: &Path) -> Result<String> {
+    if !snapshot.is_dir() {
+        bail!("Snapshot não encontrado em {}", snapshot.display());
+    }
+    let title = data_dir.join(TITLE);
+    fs::create_dir_all(&title)?;
+    let to = title.join("saves");
+    let mut note = String::new();
+    if to.exists() {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let backup = title.join(format!("saves-pre-restore-{stamp}"));
+        fs::rename(&to, &backup).with_context(|| format!("Arquivando {}", to.display()))?;
+        note = format!(" Saves anteriores preservados em {}.", backup.display());
+    }
+    let copied = copy_tree(snapshot, &to).context("Restaurando snapshot de saves")?;
+    Ok(format!("Snapshot restaurado ({copied} arquivos).{note}"))
+}
+
+fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut n = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            n += count_files(&p);
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Copies the saves of `source` (a `data` folder) into VODKA's `data_dir`,
 /// after moving VODKA's own saves to `saves-backup-<time>` beside them.
 pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
@@ -1215,6 +1309,28 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_snapshot_and_restore_roundtrip_preserves_previous_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let backups = tmp.path().join("backups");
+        let saves = data.join(TITLE).join("saves");
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("slot1.sav"), b"v1-progress").unwrap();
+
+        let msg = snapshot_saves(&data, &backups).unwrap();
+        assert!(msg.contains("1 arquivos"));
+        let snaps = list_save_snapshots(&backups);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].files, 1);
+
+        // Mutate live save, then restore snapshot.
+        fs::write(saves.join("slot1.sav"), b"corrupted").unwrap();
+        let restored = restore_save_snapshot(Path::new(&snaps[0].path), &data).unwrap();
+        assert!(restored.contains("1 arquivos"));
+        assert_eq!(fs::read(saves.join("slot1.sav")).unwrap(), b"v1-progress");
+    }
 
     #[test]
     fn presets_follow_vram() {
