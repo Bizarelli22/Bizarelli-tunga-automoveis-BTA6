@@ -3863,20 +3863,20 @@ const VISUAL_TUNING_SLIDERS: Array<{
   {
     key: 'fsrReactiveScale',
     label: 'FSR 3.1 Reatividade Temporal',
-    desc: 'Controla o quanto FSR descarta histórico em cabelo/sombras (menor = mais suave; padrão 0.20).',
+    desc: 'Controla o descarte de histórico em contornos/cabelo (maior = menos rastro/ghost; padrão 0.55).',
     min: 0.05,
     max: 1.0,
     step: 0.01,
-    def: 0.2,
+    def: 0.55,
   },
   {
     key: 'fsrShadingScale',
-    label: 'FSR 3.1 Sensibilidade de Sombreamento',
-    desc: 'Equilíbrio entre estabilidade de sombra e resposta de iluminação (padrão 0.45).',
+    label: 'FSR 3.1 Sensibilidade de Disoclusão / Sombreamento',
+    desc: 'Descarte de histórico atrás de contornos em movimento (1.00 = padrão AMD anti-ghost).',
     min: 0.2,
     max: 1.5,
     step: 0.05,
-    def: 0.45,
+    def: 1.0,
   },
   {
     key: 'exposureEv',
@@ -4937,7 +4937,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'palette-reset': {
       const activePreset = detectActivePreset(config.theme)
       const custom = hasCustomTokenOverrides(config.theme)
-      config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('ember')
+      config.theme = custom ? buildThemeForPreset(activePreset) : buildThemeForPreset('biza')
       applyThemeToDocument(config.theme)
       drawPaletteDrawer()
       updatePaletteTrigger()

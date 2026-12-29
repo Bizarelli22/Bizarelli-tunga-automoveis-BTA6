@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 127] = [
+const RUNTIME_ONLY: [&str; 128] = [
     "LARP_DESCRIPTOR_COARSE_STRIPES",
     "LARP_RT_FULL_TLAS",
     "LARP_ALLOW_TAA_OFF",
@@ -171,6 +171,7 @@ const RUNTIME_ONLY: [&str; 127] = [
     "LARP_BTA6_RESIDENCY_GOVERNOR",
     "LARP_BTA6_TIGHT_TILE_HEAPS",
     "LARP_BTA6_COPY_SLAB_ADAPTIVE",
+    "LARP_BG_CAP",
     "LARP_RESIDENCY_PRIORITY",
     "LARP_RESIDENCY_IDLE_LOW",
     "LARP_RT_COMPACT_PRESSURE_BOOST",
@@ -182,7 +183,7 @@ const RUNTIME_ONLY: [&str; 127] = [
     "LARP_VRAM_DRAIN_RECOVER",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_BTA6_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

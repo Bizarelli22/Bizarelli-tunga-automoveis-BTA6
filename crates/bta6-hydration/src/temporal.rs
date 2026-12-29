@@ -4,22 +4,23 @@
 //! Solves stochastic stippling on hair, hair-cast shadows, water reflections, and
 //! sub-pixel power lines **without** blurring opaque faces, eyes, silhouettes, or
 //! distant horizons:
-//! - `DEFAULT_FSR31_REACTIVE_SCALE = 0.20`: strictly multiplicative on the title's
-//!   native per-pixel reactive mask `R(x, y)`. Opaque faces/horizons carry `R = 0.0`
-//!   (`0.0 * 0.20 = 0.0`, mathematically zero bleed), while stochastic hair/water
-//!   retains enough temporal history to fuse blue-noise dots into smooth edges.
-//! - `DEFAULT_FSR31_SHADING_CHANGE_SCALE = 0.45`: prevents analytical FSR 3.1.x
-//!   from discarding history on noisy RT shadow penumbras & water reflections while
-//!   staying safely above the motion-smear floor (`0.40`).
+//! - `DEFAULT_FSR31_REACTIVE_SCALE = 0.55`: balanced multiplier on the title's
+//!   native per-pixel reactive mask `R(x, y)`. Preserves crisp disocclusion on
+//!   moving character/vehicle silhouettes while Reactive-Masked RCAS (`sharpen.rs`)
+//!   handles spatial hair/water stipple protection with zero temporal trails.
+//! - `DEFAULT_FSR31_SHADING_CHANGE_SCALE = 1.00`: keeps AMD's official global
+//!   shading-change disocclusion sensitivity so moving contours never leave
+//!   ghosting trails against contrasting backgrounds (previous `0.45` caused
+//!   contour ghosting on disoccluded pixels).
 //! - `velocity_factor` and `accumulation_per_frame` intentionally stay at AMD's
 //!   official defaults (`None` override) so moving faces and camera pans never
 //!   experience global temporal blur.
 
 /// Default `KEY_REACTIVENESS_SCALE` for analytical FSR 3.1.x (`0.00 ms` GPU).
-pub const DEFAULT_FSR31_REACTIVE_SCALE: f32 = 0.20;
+pub const DEFAULT_FSR31_REACTIVE_SCALE: f32 = 0.55;
 
 /// Default `KEY_SHADING_CHANGE_SCALE` for analytical FSR 3.1.x (`0.00 ms` GPU).
-pub const DEFAULT_FSR31_SHADING_CHANGE_SCALE: f32 = 0.45;
+pub const DEFAULT_FSR31_SHADING_CHANGE_SCALE: f32 = 1.00;
 
 /// Steepness of the quadratic reactive-mask falloff applied inside Masked RCAS/CAS:
 /// `R = 0.0` -> `1.0` (100% sharpening on faces/silos/horizon);
@@ -70,10 +71,10 @@ mod tests {
     #[test]
     fn fsr31_defaults_stay_within_anti_ghosting_and_anti_smear_guardrails() {
         const {
-            assert!(DEFAULT_FSR31_REACTIVE_SCALE >= 0.15 && DEFAULT_FSR31_REACTIVE_SCALE <= 0.35);
+            assert!(DEFAULT_FSR31_REACTIVE_SCALE >= 0.40 && DEFAULT_FSR31_REACTIVE_SCALE <= 0.85);
             assert!(
-                DEFAULT_FSR31_SHADING_CHANGE_SCALE >= 0.40
-                    && DEFAULT_FSR31_SHADING_CHANGE_SCALE <= 0.60
+                DEFAULT_FSR31_SHADING_CHANGE_SCALE >= 0.85
+                    && DEFAULT_FSR31_SHADING_CHANGE_SCALE <= 1.25
             );
         }
         assert!(parse_masked_sharpen_env(None));

@@ -636,7 +636,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let def = load_visual_tuning(temp.path()).unwrap();
         assert!((def.mask_falloff - 2.85).abs() < 1e-4);
-        assert!((def.fsr_reactive_scale - 0.20).abs() < 1e-4);
+        assert!((def.fsr_reactive_scale - 0.55).abs() < 1e-4);
+        assert!((def.fsr_shading_scale - 1.00).abs() < 1e-4);
 
         let saved = save_visual_tuning(
             temp.path(),

@@ -1496,7 +1496,7 @@ select:disabled {
 :root[data-theme="biza"] .workspace {
   position: relative;
   background:
-    linear-gradient(105deg, rgba(8, 10, 14, 0.88) 0%, rgba(8, 10, 14, 0.72) 55%, rgba(8, 10, 14, 0.86) 100%),
+    linear-gradient(105deg, rgba(8, 10, 14, 0.76) 0%, rgba(8, 10, 14, 0.46) 55%, rgba(8, 10, 14, 0.74) 100%),
     url("/biza-cover.jpg") center / cover no-repeat;
 }
 
@@ -1644,7 +1644,7 @@ select:disabled {
 
 :root[data-theme="biza"] .quick-card,
 :root[data-theme="biza"] .card {
-  background: rgba(13, 19, 32, 0.86);
+  background: rgba(13, 19, 32, 0.72);
   border-color: rgba(51, 69, 105, 0.55);
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(34, 211, 238, 0.09);
 }

@@ -134,14 +134,11 @@ fn sync_live_tuning(api: &ffx::Api, context: &mut ffx::Context) {
 }
 
 fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context, running_version: Option<&str>) {
-    // Delegate FSR 3.1.x selective stochastic defaults to sovereign `bta6-hydration::temporal`:
-    // - `reactiveness_scale = 0.20` (0.0 * 0.20 = 0.0 on opaque faces/silos/horizon;
-    //   smooths stochastic hair, water reflections, and sub-pixel wires).
-    // - `shading_change_scale = 0.45` (stops discarding history on noisy RT shadow penumbras
-    //   & water reflections while staying above the motion-smear floor).
-    // - `velocity_factor` & `accumulation_per_frame` intentionally untouched (AMD official)
-    //   so moving faces and camera pans never experience global temporal blur.
+    // Delegate FSR 3.1.x defaults to `bta6_ui::visuals::current()` (which loads
+    // `visual_tuning.ini` or sovereign anti-ghost defaults `0.55` / `1.00`), while
+    // keeping explicit `LARP_FSR_*` environment overrides strictly authoritative.
     let is_fsr31 = running_version.is_some_and(|v| v.starts_with("3.1"));
+    let vis = bta6_ui::visuals::current();
     let specs: [(&str, u64, f32, f32, Option<f32>); 5] = [
         ("LARP_FSR_VELOCITY_FACTOR", KEY_VELOCITY_FACTOR, 0.0, 1.0, None),
         (
@@ -149,14 +146,14 @@ fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context, running_ve
             KEY_REACTIVENESS_SCALE,
             0.0,
             4.0,
-            if is_fsr31 { Some(bta6_hydration::temporal::DEFAULT_FSR31_REACTIVE_SCALE) } else { None },
+            if is_fsr31 { Some(vis.fsr_reactive_scale) } else { None },
         ),
         (
             "LARP_FSR_SHADING_CHANGE_SCALE",
             KEY_SHADING_CHANGE_SCALE,
             0.0,
             4.0,
-            if is_fsr31 { Some(bta6_hydration::temporal::DEFAULT_FSR31_SHADING_CHANGE_SCALE) } else { None },
+            if is_fsr31 { Some(vis.fsr_shading_scale) } else { None },
         ),
         ("LARP_FSR_ACCUMULATION_PER_FRAME", KEY_ACCUMULATION_ADDED_PER_FRAME, 0.05, 1.0, None),
         ("LARP_FSR_MIN_DISOCCLUSION", KEY_MIN_DISOCCLUSION_ACCUMULATION, -1.0, 1.0, None),
@@ -189,6 +186,10 @@ fn apply_tuning_overrides(api: &ffx::Api, context: &mut ffx::Context, running_ve
             tracing::warn!(env = env_name, key, value = val, result = rc, "FSR tuning: runtime rejected KeyValue override");
         }
     }
+    // Anchor `LAST_LIVE_FSR_GEN` after context creation so startup `visual_tuning.ini`
+    // does not clobber explicit `LARP_FSR_*` env overrides on the first dispatch,
+    // while any subsequent live F10 slider drag immediately pushes via `sync_live_tuning`.
+    LAST_LIVE_FSR_GEN.store(bta6_ui::visuals::fsr_tuning_generation(), Relaxed);
 }
 
 const _: () = {

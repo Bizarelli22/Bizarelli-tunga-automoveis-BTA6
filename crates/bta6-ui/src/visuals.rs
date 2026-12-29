@@ -17,9 +17,9 @@ pub struct VisualTuning {
     pub mask_falloff: f32,
     /// Single-pixel checkerboard/stipple damper inside RCAS (`0.0 = off`, `0.88 = BTA6 default`, `1.0 = max`).
     pub stipple_damp: f32,
-    /// Live FSR 3.1.x `KEY_REACTIVENESS_SCALE` (`0.05..=1.00`, default `0.20`).
+    /// Live FSR 3.1.x `KEY_REACTIVENESS_SCALE` (`0.05..=1.00`, default `0.55`).
     pub fsr_reactive_scale: f32,
-    /// Live FSR 3.1.x `KEY_SHADING_CHANGE_SCALE` (`0.20..=1.50`, default `0.45`).
+    /// Live FSR 3.1.x `KEY_SHADING_CHANGE_SCALE` (`0.20..=1.50`, default `1.00`).
     pub fsr_shading_scale: f32,
     /// Subtle post-upscale exposure trim in EV (`-1.00..=+1.00`, default `0.00`).
     pub exposure_ev: f32,
@@ -39,8 +39,8 @@ impl Default for VisualTuning {
         Self {
             mask_falloff: 2.85,
             stipple_damp: 0.88,
-            fsr_reactive_scale: 0.20,
-            fsr_shading_scale: 0.45,
+            fsr_reactive_scale: 0.55,
+            fsr_shading_scale: 1.00,
             exposure_ev: 0.0,
             contrast: 1.0,
             saturation: 1.0,
@@ -86,8 +86,8 @@ impl VisualTuning {
 
 static MASK_FALLOFF: AtomicU32 = AtomicU32::new(2.85_f32.to_bits());
 static STIPPLE_DAMP: AtomicU32 = AtomicU32::new(0.88_f32.to_bits());
-static FSR_REACTIVE: AtomicU32 = AtomicU32::new(0.20_f32.to_bits());
-static FSR_SHADING: AtomicU32 = AtomicU32::new(0.45_f32.to_bits());
+static FSR_REACTIVE: AtomicU32 = AtomicU32::new(0.55_f32.to_bits());
+static FSR_SHADING: AtomicU32 = AtomicU32::new(1.00_f32.to_bits());
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
 static CONTRAST: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 static SATURATION: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
