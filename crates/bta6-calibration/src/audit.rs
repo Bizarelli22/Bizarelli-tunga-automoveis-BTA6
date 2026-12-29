@@ -126,19 +126,19 @@ pub fn evaluate_settings(
             || vals
                 .get("ssro_sample_count")
                 .and_then(|v| v.parse::<u32>().ok())
-                .is_some_and(|s| s >= 4)
+                .is_some_and(|s| s >= 8)
             || matches!(
                 vals.get("mirror_quality").map(String::as_str),
                 Some("high" | "ultra")
             ))
     {
         risky_issues.push(
-            "Stack de reflexos desalinhado: reflection_quality=low com água >=1024, SSRO >=4 ou mirror high/ultra desperdiça VRAM/GPU em alvos separados — alinhe para 512/2/low."
+            "Stack de reflexos desalinhado: reflection_quality=low com água >=1024, SSRO=8 ou mirror high/ultra desperdiça VRAM/GPU em alvos separados — alinhe para 512/4/low (SSRO 4 mantém contato limpo em pés/carros sem VRAM extra)."
                 .to_owned(),
         );
         recommended_fixes.insert("water_reflection_res_x".into(), "512".into());
         recommended_fixes.insert("water_reflection_res_y".into(), "512".into());
-        recommended_fixes.insert("ssro_sample_count".into(), "2".into());
+        recommended_fixes.insert("ssro_sample_count".into(), "4".into());
         recommended_fixes.insert("mirror_quality".into(), "low".into());
     }
     if console == "series-s"
@@ -227,7 +227,7 @@ mod tests {
             ("shadow_particle_shadows".into(), "on".into()),
             ("reflection_quality".into(), "low".into()),
             ("water_reflection_res_x".into(), "1024".into()),
-            ("ssro_sample_count".into(), "4".into()),
+            ("ssro_sample_count".into(), "8".into()),
             ("hair_gpu_memory_budget".into(), "high".into()),
             ("max_tex_upgrades_per_frame".into(), "20".into()),
             ("reflex".into(), "on".into()),
@@ -239,7 +239,18 @@ mod tests {
         assert_eq!(out.recommended_fixes.get("particle_lighting_quality").map(String::as_str), Some("low"));
         assert_eq!(out.recommended_fixes.get("shadow_particle_shadows").map(String::as_str), Some("off"));
         assert_eq!(out.recommended_fixes.get("water_reflection_res_x").map(String::as_str), Some("512"));
+        assert_eq!(out.recommended_fixes.get("ssro_sample_count").map(String::as_str), Some("4"));
         assert_eq!(out.recommended_fixes.get("hair_gpu_memory_budget").map(String::as_str), Some("low"));
+        // Preserves faithful rain and clean contact occlusion (SSRO=4 with reflection=low is allowed!).
+        let ssro4_ok = evaluate_settings(
+            &BTreeMap::from([
+                ("reflection_quality".into(), "low".into()),
+                ("ssro_sample_count".into(), "4".into()),
+            ]),
+            "series-s",
+            "1920x1080",
+        );
+        assert!(ssro4_ok.risky_issues.is_empty());
         assert_eq!(out.recommended_fixes.get("max_tex_upgrades_per_frame").map(String::as_str), Some("10"));
         assert_eq!(out.recommended_fixes.get("volumetrics_raymarch_resolution_unclamped").map(String::as_str), Some("off"));
         // Preserves faithful rain (particle_quality=medium is NOT downgraded!).

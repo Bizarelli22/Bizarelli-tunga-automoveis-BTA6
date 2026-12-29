@@ -282,6 +282,24 @@ pub(crate) fn amd_proxy_wanted_at_boot() -> bool {
     ASKED.load(Relaxed) > 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 2)
 }
 
+/// Raw live frame-generation count last set via `ask()` (`0 = off`, `1..=3 = 2x..4x`).
+pub(crate) fn live_asked_count() -> u32 {
+    ASKED.load(Relaxed)
+}
+
+/// Set once the user actively toggles Frame Generation in the live F10 menu so
+/// live Off/2x/3x/4x changes take precedence even when the launcher seeded
+/// `LARP_XESS_FG` at process startup.
+static LIVE_MENU_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_live_override() {
+    LIVE_MENU_OVERRIDE.store(true, Relaxed);
+}
+
+pub(crate) fn live_override_active() -> bool {
+    LIVE_MENU_OVERRIDE.load(Relaxed)
+}
+
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
 /// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {
@@ -300,11 +318,14 @@ pub fn status() -> String {
             Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
             None => String::new(),
         };
+        if (live_override_active() || !crate::xefg::env_forced()) && live_asked_count() == 0 {
+            return "Intel XeSS frame generation paused live (Off in F10); switch back to 2x anytime without restarting.".to_owned();
+        }
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
+                format!("Intel XeSS {version} {shown}x active{cap_note} (live Off/On toggle supported; switching generator requires restart).")
             }
-            None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
+            None => format!("Intel XeSS frame generation ready{cap_note}, waiting for 3D upscaler frames (switching generator requires restart)."),
         };
     }
     let asked = asked();

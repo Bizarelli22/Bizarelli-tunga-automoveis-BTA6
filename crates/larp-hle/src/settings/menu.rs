@@ -627,12 +627,27 @@ fn pick(index: usize) -> Pick {
 }
 
 /// Whether the menu leaves out choice `index` (as [`index`] counts) of
-/// `def`: Native / DLAA on a Series S, where the title asserts at a native
-/// render size (`larp_gpu::dlss` answers it as Quality there anyway).
+/// `def`:
+/// 1. Native / DLAA on a Series S, where the title asserts at a native render
+///    size (`larp_gpu::dlss` answers it as Quality there anyway).
+/// 2. Redundant `default (X)` slot (`index == 0`) whenever the layer's own
+///    default label `X` already exists verbatim in `def.choices` (e.g.
+///    `default (off)` beside `off` on Frame generation, Upscaler, Sharpening,
+///    Ray reconstruction, Reflex, Anti-Lag, First person).
 fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
-    matches!(def.target, Target::UpscalerScale)
+    if matches!(def.target, Target::UpscalerScale)
         && pick(index).is_some_and(|i| def.choices[i].value >= 0.98)
         && larp_gpu::console::current() == larp_gpu::console::Console::SeriesS
+    {
+        return true;
+    }
+    if index == 0
+        && let Some(ours) = def.target.layer_default()
+        && def.choices.iter().any(|c| c.text.eq_ignore_ascii_case(ours))
+    {
+        return true;
+    }
+    false
 }
 
 /// The next choice from `from` by `step` (1 or `n - 1`) of `n`, past those
@@ -1763,6 +1778,9 @@ fn change(s: &mut State, o: usize, to: Pick) {
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
+            if matches!(def.target, Target::FrameGeneration) {
+                larp_gpu::dlssfg::mark_live_override();
+            }
             super::ours(def.target, to.map(|i| def.choices[i].value));
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()

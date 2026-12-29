@@ -141,6 +141,36 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
+/// Whether `LARP_XESS_FG` explicitly pinned the XeSS-FG multiplier via environment.
+pub(crate) fn env_forced() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        std::env::var("LARP_XESS_FG")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+/// Resolves the live XeSS-FG interpolated-frame count (`0 = paused live`, `1..=3 = 2x..4x`).
+/// Once the user toggles Frame Generation in the live F10 menu (`live_override = true`),
+/// the F10 choice always wins — even when the launcher seeded `LARP_XESS_FG` at startup.
+#[inline]
+fn live_interpolated_target(
+    env_forced: bool,
+    live_override: bool,
+    startup_interpolated: u32,
+    live_asked_count: u32,
+    max_interpolated: u32,
+) -> u32 {
+    if env_forced && !live_override {
+        startup_interpolated.min(max_interpolated.max(1))
+    } else if live_asked_count == 0 {
+        0
+    } else {
+        live_asked_count.min(max_interpolated.max(1))
+    }
+}
+
 /// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
 /// 2 to 4; anything else: off).
 fn asked() -> u32 {
@@ -349,6 +379,8 @@ struct Running {
     xell: Handle,
     id: u32,
     flags: u32,
+    max_interpolated: u32,
+    startup_interpolated: u32,
     actual_mult: u32,
     enabled: bool,
     tagged: bool,
@@ -548,6 +580,8 @@ pub(crate) fn swap_chain(
         xell,
         id: 0,
         flags,
+        max_interpolated: props.max_supported_interpolations.max(1),
+        startup_interpolated: interpolated,
         actual_mult: actual,
         enabled: false,
         tagged: false,
@@ -598,6 +632,28 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    let live_interp = live_interpolated_target(
+        env_forced(),
+        crate::dlssfg::live_override_active(),
+        r.startup_interpolated,
+        crate::dlssfg::live_asked_count(),
+        r.max_interpolated,
+    );
+    if live_interp == 0 {
+        let _ = crate::dlssfg::take_for_xefg();
+        if r.enabled {
+            tracing::info!("XeSS frame generation: paused live from F10 (frame_generation = off)");
+        }
+        set_enabled(api, r, false);
+        return None;
+    }
+    let want_mult = live_interp.saturating_add(1);
+    if want_mult != r.actual_mult {
+        // SAFETY: live XeSS FG context; updating interpolated count live from F10.
+        unsafe { (api.set_interpolated)(r.fg, live_interp) };
+        r.actual_mult = want_mult;
+        tracing::info!(multiplier = want_mult, "XeSS frame generation: updated live multiplier from F10");
+    }
     if r.error_cooldown > 0 {
         r.error_cooldown -= 1;
         let _ = crate::dlssfg::take_for_xefg();
@@ -744,6 +800,21 @@ pub(crate) fn after_present() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_xefg_toggle_honors_f10_off_and_clamps_multiplier_unless_env_forced() {
+        // Before live F10 override, launcher-seeded LARP_XESS_FG keeps startup multiplier.
+        assert_eq!(live_interpolated_target(true, false, 1, 0, 1), 1);
+        // Once user toggles Frame Generation = Off in F10 (live_override=true), it disables immediately even with LARP_XESS_FG!
+        assert_eq!(live_interpolated_target(true, true, 1, 0, 1), 0);
+        assert_eq!(live_interpolated_target(false, false, 1, 0, 1), 0);
+        // User toggles back to 2x (count=1) or 4x (count=3) on non-Intel GPU (max=1 -> 2x).
+        assert_eq!(live_interpolated_target(true, true, 1, 1, 1), 1);
+        assert_eq!(live_interpolated_target(true, true, 1, 3, 1), 1);
+        // Intel Arc GPU (max=3) honors live 3x (count=2) and 4x (count=3).
+        assert_eq!(live_interpolated_target(true, true, 1, 2, 3), 2);
+        assert_eq!(live_interpolated_target(true, true, 1, 3, 3), 3);
+    }
 
     #[test]
     fn xell_safety_ceiling_caps_displayed_fps_because_xell_scales_by_multiplier() {
